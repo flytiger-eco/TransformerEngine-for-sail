@@ -648,6 +648,10 @@ def get_attention_backend(
     flash_attention_backend = None
     use_fused_attention = int(os.environ.get("NVTE_FUSED_ATTN", "1"))
     use_unfused_attention = int(os.environ.get("NVTE_UNFUSED_ATTN", "1"))
+    is_sail_ppu = torch.cuda.get_device_name().startswith("ZW-")
+    if is_sail_ppu and use_fused_attention:
+        logger.debug("Disabling FusedAttention because PPU cuDNN does not support it")
+        use_fused_attention = False
     if not use_flash_attention_2 and FlashAttentionUtils.is_installed:
         logger.debug("Disabling FlashAttention 2 due to NVTE_FLASH_ATTN=0 or NVTE_FLASH_ATTN_V2=0")
     if not use_flash_attention_3 and FlashAttentionUtils.v3_is_installed:
@@ -655,7 +659,7 @@ def get_attention_backend(
     if not use_flash_attention_4 and FlashAttentionUtils.v4_is_installed:
         logger.debug("Disabling FlashAttention 4 due to NVTE_FLASH_ATTN=0 or NVTE_FLASH_ATTN_V4=0")
     if not use_fused_attention:
-        logger.debug("Disabling FusedAttention due to NVTE_FUSED_ATTN=0")
+        logger.debug("FusedAttention is disabled")
     if not use_unfused_attention:
         logger.debug("Disabling UnfusedDotProductAttention due to NVTE_UNFUSED_ATTN=0")
 
@@ -679,7 +683,7 @@ def get_attention_backend(
         if use_fused_attention:
             logger.debug("Disabling FusedAttention for compute capability < sm80")
             use_fused_attention = False
-    if device_compute_capability != (9, 0):
+    if not is_sail_ppu and device_compute_capability != (9, 0):
         if use_flash_attention_3 and FlashAttentionUtils.v3_is_installed:
             logger.debug("Disabling FlashAttention 3 for compute capability != sm90")
         use_flash_attention_3 = False

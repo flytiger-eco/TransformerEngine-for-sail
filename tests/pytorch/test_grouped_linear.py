@@ -412,8 +412,12 @@ def test_grouped_linear_accuracy(
 
 
 @pytest.mark.skipif(
-    torch.cuda.get_device_capability() != (9, 0),
-    reason="Only enable CUTLASS grouped gemm on Hopper",
+    torch.cuda.get_device_capability() != (9, 0)
+    and not (
+        torch.cuda.get_device_name().startswith("ZW-")
+        and torch.cuda.get_device_capability() in ((8, 0), (8, 9))
+    ),
+    reason="CUTLASS grouped GEMM requires Hopper or a supported SAIL PPU",
 )
 @pytest.mark.parametrize("dtype", param_types, ids=str)
 @pytest.mark.parametrize("num_gemms", [3, 6])
