@@ -502,7 +502,7 @@ def strided_batched_gemm(
 
 def general_grouped_gemm(
     A: List[torch.Tensor],
-    B: List[torch.Tensor],
+    B: List[torch.Tensor] | torch.Tensor,
     out: List[torch.Tensor],
     quantization_params: List[Optional[Quantizer]],
     out_dtype: torch.dtype,
@@ -526,7 +526,9 @@ def general_grouped_gemm(
     transb = layout[1] == "T"
 
     A = [_unwrap_tensor(a, "rowwise" if transa else "columnwise") for a in A]
-    B = [_unwrap_tensor(b, "columnwise" if transb else "rowwise") for b in B]
+    single_input = isinstance(B, torch.Tensor)
+    if not single_input:
+        B = [_unwrap_tensor(b, "columnwise" if transb else "rowwise") for b in B]
 
     empty_tensor = _empty_tensor()
     empty_tensors = [empty_tensor] * num_gemms
@@ -540,7 +542,11 @@ def general_grouped_gemm(
 
     if grad and use_bias:
         grad_bias = [
-            torch.empty(B[i].size(1), dtype=out[0].dtype, device=te_device_type())
+            torch.empty(
+                B.size(1) if single_input else B[i].size(1),
+                dtype=out[0].dtype,
+                device=te_device_type(),
+            )
             for i in range(num_gemms)
         ]
     else:
@@ -553,9 +559,12 @@ def general_grouped_gemm(
 
     # Determine whether to repeatedly call general_gemm
     use_general_gemm_impl = False
+    operands = itertools.chain(A, (B,) if single_input else B)
     if isinstance(quantization_params[0], DebugQuantizer):
         use_general_gemm_impl = True
-    elif any(_is_nvfp4_row_scaled_tensor(tensor) for tensor in itertools.chain(A, B)):
+    elif any(_is_nvfp4_row_scaled_tensor(tensor) for tensor in operands):
+        if single_input:
+            raise NotImplementedError("Row-scaled NVFP4 grouped GEMM requires split inputs.")
         has_unsupported_epilogue = gelu or (grad and use_bias) or D_dtype is not None
         if (
             has_unsupported_epilogue
@@ -582,6 +591,10 @@ def general_grouped_gemm(
 
     # Repeatedly call general_gemm if needed
     if use_general_gemm_impl:
+        if single_input:
+            if m_splits is None or transb:
+                raise ValueError("Flat grouped GEMM input requires m_splits and non-transposed B.")
+            B = B.split(m_splits)
         out_views = out
         if single_output:
             start_idx = 0
@@ -617,7 +630,10 @@ def general_grouped_gemm(
             for o in out
         ]  # this should differ with respect to single output
 
-    bias = tex.te_general_grouped_gemm(
+    gemm_func = (
+        tex.te_general_grouped_gemm_single_input if single_input else tex.te_general_grouped_gemm
+    )
+    bias = gemm_func(
         A,
         transa,
         B,
