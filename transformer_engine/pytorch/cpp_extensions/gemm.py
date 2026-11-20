@@ -56,11 +56,18 @@ def get_cublas_workspace_size_bytes() -> None:
     return 4_194_304
 
 
-@functools.lru_cache(maxsize=None)
 def get_cublas_workspace(device: int, ub: bool, grouped_gemm: bool) -> torch.Tensor:
-    """Returns workspace for cublas GEMM."""
+    """Returns workspace for cublas GEMM, isolated by caller stream for grouped GEMM."""
     assert not (ub and grouped_gemm), "UB is unsupported for grouped GEMM."
+    stream = torch.cuda.current_stream(device).cuda_stream if grouped_gemm else None
+    return _get_cublas_workspace(device, ub, grouped_gemm, stream)
 
+
+@functools.lru_cache(maxsize=None)
+def _get_cublas_workspace(
+    device: int, ub: bool, grouped_gemm: bool, stream: Optional[int]
+) -> torch.Tensor:
+    """Cache mutable grouped descriptors per stream; keep ordinary/UB cache keys unchanged."""
     if ub:
         return torch.empty(
             get_cublas_workspace_size_bytes() * _NUM_MAX_UB_STREAMS,
@@ -758,30 +765,24 @@ def get_grouped_gemm_setup_workspace_size(num_tensors: int) -> int:
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fp32_ones_tensor(num_tensors: int, device: torch.device) -> torch.Tensor:
-    """Cached ones tensor."""
-    return torch.ones(num_tensors, dtype=torch.float32, device=device)
+def _grouped_gemm_scalar(value: int, count: int, device: torch.device, stream: int) -> torch.Tensor:
+    """Initialize and reuse default scalars on the same stream as their consumer."""
+    return torch.full((count,), value, dtype=torch.float32, device=device)
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fp32_zeros_tensor(num_tensors: int, device: torch.device) -> torch.Tensor:
-    """Cached zeros tensor."""
-    return torch.zeros(num_tensors, dtype=torch.float32, device=device)
+def _get_grouped_gemm_setup_workspace(
+    device: int, num_tensors: int, stream: int
+) -> torch.Tensor:
+    """Persistent per-stream setup workspace for grouped-tensor GEMM."""
+    with torch.cuda.device(device):
+        size = get_grouped_gemm_setup_workspace_size(num_tensors)
+    return torch.empty(size, dtype=torch.uint8, device=device)
 
 
 @functools.lru_cache(maxsize=None)
-def _get_grouped_gemm_setup_workspace(device: int, num_tensors: int) -> torch.Tensor:
-    """Persistent setup workspace (per-group pointer/dim arrays) for grouped-tensor GEMM."""
-    return torch.empty(
-        get_grouped_gemm_setup_workspace_size(num_tensors),
-        dtype=torch.uint8,
-        device=device,
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def _get_grouped_cublas_workspace(device: int, layout: str) -> torch.Tensor:
-    """Persistent cuBLAS workspace for the grouped-tensor GEMM path, one per GEMM layout.
+def _get_grouped_cublas_workspace(device: int, layout: str, stream: int) -> torch.Tensor:
+    """Persistent cuBLAS workspace for grouped-tensor GEMM, one per stream and layout.
 
     Grouped cuBlasLt GEMM kernels in cuBLAS versions <= 13.7 leave behind stale descriptors in the
     workspace that cause back-to-back GEMM kernels to crash/deadlock on 2nd CUDA-graph replay. As a
@@ -791,6 +792,43 @@ def _get_grouped_cublas_workspace(device: int, layout: str) -> torch.Tensor:
     """
     assert layout in ("TN", "NN", "NT"), f"unexpected grouped GEMM layout {layout}"
     return torch.empty(get_cublas_workspace_size_bytes(), dtype=torch.uint8, device=device)
+
+
+def _has_unaligned_bf16_stride(operand) -> bool:
+    if isinstance(operand, list):
+        return any(tensor.shape[-1] % 8 != 0 for tensor in operand)
+    return operand.last_dims is None and operand.logical_shape[-1] % 8 != 0
+
+
+def _grouped_gemm_unaligned_bf16(
+    A, B, out, *, layout, accumulate, use_split_accumulator, bias, bias_scale
+):
+    # SM89 RTC requires 16-byte BF16 strides. Materialize expert views only on
+    # the unaligned path, keeping the packed parameter and its autograd edge.
+    a_parts = A if isinstance(A, list) else A.split_into_quantized_tensors()
+    b_parts = B.split_into_quantized_tensors()
+    out_parts = out if isinstance(out, list) else out.split_into_quantized_tensors()
+    general_grouped_gemm(
+        a_parts,
+        b_parts,
+        out_parts,
+        [None] * len(out_parts),
+        out_parts[0].dtype,
+        layout=layout,
+        accumulate=accumulate,
+        use_split_accumulator=use_split_accumulator,
+    )
+    if bias is not None:
+        bias_parts = bias.split_into_quantized_tensors()
+        if bias_scale is None:
+            for dst, src in zip(out_parts, bias_parts):
+                dst.add_(src)
+        else:
+            for dst, src, scale in zip(
+                out_parts, bias_parts, bias_scale.split([dst.size(0) for dst in out_parts])
+            ):
+                dst.add_((src.float() * scale.reshape(-1, 1)).to(dst.dtype))
+    return out
 
 
 def general_grouped_gemm_for_grouped_tensor(
@@ -877,28 +915,44 @@ def general_grouped_gemm_for_grouped_tensor(
     rowwise = B.rowwise_data
     device = rowwise.device if rowwise is not None else B.columnwise_data.device
 
+    device_capability = get_device_compute_capability(device)
+    if (
+        device_capability == (8, 9)
+        and B.quantizer is None
+        and rowwise is not None
+        and rowwise.dtype == torch.bfloat16
+        and alpha is None
+        and beta is None
+        and any(_has_unaligned_bf16_stride(tensor) for tensor in (A, B, out))
+    ):
+        return _grouped_gemm_unaligned_bf16(
+            A, B, out,
+            layout=layout,
+            accumulate=accumulate,
+            use_split_accumulator=use_split_accumulator,
+            bias=bias,
+            bias_scale=bias_scale,
+        )
+
     # Hopper (SM90) uses a single shared alpha/beta scalar;
     # Blackwell+ (SM100) supports per-group alpha/beta arrays.
-    per_group = get_device_compute_capability(device) >= (10, 0)
+    per_group = device_capability >= (10, 0)
     num_alphabeta = num_tensors if per_group else 1
 
+    stream = torch.cuda.current_stream(device).cuda_stream
     if alpha is None:
-        alpha = _get_fp32_ones_tensor(num_alphabeta, device)
+        alpha = _grouped_gemm_scalar(1, num_alphabeta, device, stream)
     if beta is None:
-        if accumulate:
-            beta = _get_fp32_ones_tensor(num_alphabeta, device)
-        else:
-            beta = _get_fp32_zeros_tensor(num_alphabeta, device)
+        beta = _grouped_gemm_scalar(int(accumulate), num_alphabeta, device, stream)
 
     if not alpha.is_cuda or not beta.is_cuda:
         raise ValueError("alpha and beta must be CUDA tensors.")
 
-    workspace_setup = _get_grouped_gemm_setup_workspace(device.index, num_tensors)
-    # Each grouped-GEMM layout gets its own persistent cuBLAS workspace: two grouped
-    # GEMMs sharing one workspace can deadlock under CUDA-graph replay (see
-    # _get_grouped_cublas_workspace). wgrad (NT) is the case seen in TE; fprop (TN) and
-    # dgrad (NN) have also been reported to conflict, so all three layouts are isolated.
-    workspace_cublas = _get_grouped_cublas_workspace(device.index, layout)
+    workspace_setup = _get_grouped_gemm_setup_workspace(device.index, num_tensors, stream)
+    # Isolate mutable descriptors across caller streams as well as GEMM layouts.
+    # Sharing layouts can deadlock under CUDA-graph replay (see
+    # _get_grouped_cublas_workspace); TN, NN and NT must remain isolated.
+    workspace_cublas = _get_grouped_cublas_workspace(device.index, layout, stream)
 
     sm_count = get_sm_count()
     sm_count = sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count)))

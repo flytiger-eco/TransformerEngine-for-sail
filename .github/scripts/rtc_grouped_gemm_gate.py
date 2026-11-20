@@ -33,9 +33,12 @@ SCOPE_PATHS = (
     "transformer_engine/common/util/rtc.h",
     "transformer_engine/common/include/transformer_engine/gemm.h",
     "transformer_engine/common/CMakeLists.txt",
+    "transformer_engine/common/common.h",
     "transformer_engine/pytorch/cpp_extensions/gemm.py",
     "transformer_engine/pytorch/csrc/extensions/gemm.cpp",
+    "transformer_engine/pytorch/csrc/type_converters.cpp",
     "transformer_engine/pytorch/module/grouped_linear.py",
+    "transformer_engine/pytorch/ops/basic/grouped_linear.py",
     "3rdparty/actlize",
     "3rdparty/actlize/**",
     "3rdparty/cudafy-for-sail",
@@ -82,69 +85,67 @@ def load_cases(path):
     return cases
 
 
+def validate_result(result, api, tag, samples, *, head=False):
+    if result.get("tag") != tag or result.get("api") != api:
+        raise ValueError(f"Case tag or API does not match {api}")
+    names = result.get("kernels")
+    if not names or not all(
+        isinstance(name, str) and name.startswith("nvte_grouped_gemm3_")
+        and ("_grouped_tensor" in name) == (api == "grouped_tensor") for name in names
+    ):
+        raise ValueError(f"{api} RTC kernel is missing or the wrong path was selected")
+    if head and "n_expand:4" in tag.split(",") and any("_ne4" not in name for name in names):
+        raise ValueError(f"{api} did not select the required N_expand=4 path for this case")
+    if not 0 <= result["max_relative_error"] < 4e-3:
+        raise ValueError(f"{api} numerical comparison failed")
+    for values, median in (("samples_us", "median_us"), ("e2e_samples_us", "e2e_us")):
+        times = result[values]
+        if not isinstance(times, list) or len(times) != samples or not all(
+            type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times
+        ) or result[median] != statistics.median(times):
+            raise ValueError(f"{api} has an invalid {median} measurement")
+
+
 def measure(args):
     cases = load_cases(args.cases)
     out = Path(args.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
     results, errors = [], []
-    env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
-    # Isolate base and head caches; sweeps within each arm reuse that arm's cubin.
-    env["NVTE_GG_RTC_CACHE_DIR"] = str(out.parent / "rtc-cache")
+    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+               NVTE_GG_RTC_CACHE_DIR=str(out.parent / "rtc-cache"))
+    apis = ("ordinary",) if args.arm == "base" else ("ordinary", "grouped_tensor")
+    if args.sweep % 2:
+        apis = apis[::-1]
     for index, tag in enumerate(cases, 1):
         if args.only_case and index != args.only_case:
             continue
-        log = out / f"case-{index:02d}.log"
-        result_file = out / f"case-{index:02d}.json"
-        print(f"[RTC CI] case {index}/{len(cases)}: {tag}", flush=True)
-        command = [
-            args.python,
-            str(Path(args.replay).resolve()),
-            "--tag",
-            tag,
-            "--ci-output",
-            str(result_file),
-            "--warmup",
-            str(args.warmup),
-            "--iters",
-            str(args.iters),
-            "--profile-samples",
-            str(args.samples),
-        ]
-        try:
-            with log.open("w", encoding="utf-8") as stream:
-                completed = subprocess.run(
-                    command, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=args.timeout
-                )
-            if completed.returncode:
-                raise RuntimeError(f"Worker exited with code {completed.returncode}; see {log.name}")
-            # Check the launch tag for actual dimensions, backend, tile, and stages, not just overrides.
-            live = re.findall(r"\[TE\] --format=[^\r\n]+", log.read_text(encoding="utf-8"))
-            if not live or any(line != tag for line in live):
-                raise RuntimeError(f"Launch tag is missing or does not match the case; see {log.name}")
-            result = json.loads(result_file.read_text(encoding="utf-8"))
-            if result["tag"] != tag:
-                raise RuntimeError("Result tag mismatch")
-            expected_prefix = os.environ.get("RTC_CI_EXPECTED_PREFIX")
-            if expected_prefix and not Path(result["te_path"]).is_relative_to(expected_prefix):
-                raise RuntimeError(f"Imported TE from the wrong path: {result['te_path']}")
-            result["id"] = index
-            results.append(result)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            RuntimeError,
-            subprocess.TimeoutExpired,
-        ) as error:
-            errors.append({"id": index, "tag": tag, "error": str(error)})
-            print(f"[RTC CI] ERROR: {error}", flush=True)
-        # Checkpoint each case so completed tests and raw logs survive a pod timeout.
+        row = {"id": index}
+        for api in apis:
+            log = out / f"case-{index:02d}.{api}.log"
+            result_file = log.with_suffix(".json")
+            print(f"[RTC CI] case {index}/{len(cases)} {api}: {tag}", flush=True)
+            try:
+                result_file.unlink(missing_ok=True)
+                with log.open("w", encoding="utf-8") as stream:
+                    subprocess.run([
+                        args.python, str(Path(args.replay).resolve()), "--tag", tag, "--api", api,
+                        "--ci-output", str(result_file), "--warmup", str(args.warmup),
+                        "--iters", str(args.iters), "--profile-samples", str(args.samples),
+                    ], env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=args.timeout,
+                       check=True)
+                result = json.loads(result_file.read_text())
+                validate_result(result, api, tag, args.samples, head=args.arm == "head")
+                prefix = env.get("RTC_CI_EXPECTED_PREFIX")
+                if prefix and not Path(result["te_path"]).resolve().is_relative_to(Path(prefix).resolve()):
+                    raise ValueError(f"Imported TE from the wrong path: {result['te_path']}")
+                row[api] = result
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                message = f"{exc} ({log.name})"
+                errors.append({"id": index, "tag": tag, "api": api, "error": message})
+                print(f"[RTC CI] ERROR: {message}", flush=True)
+        results.append(row)
         payload = {
-            "results": results,
-            "errors": errors,
+            "results": results, "errors": errors,
             "case_digest": hashlib.sha256("\n".join(cases).encode()).hexdigest(),
             "settings": {"iters": args.iters, "samples": args.samples, "warmup": args.warmup},
         }
@@ -153,51 +154,49 @@ def measure(args):
 
 
 def compare(cases, measurements, tolerance):
-    """Use the median paired speedup per case so aggregate gains cannot mask regressions."""
-    if not 0 <= tolerance < 1 or not measurements:
+    """Compare adjacent arms within each sweep before aggregating across sweeps."""
+    if not measurements or not cases or not 0 <= tolerance < 1:
         raise ValueError("Paired measurements are required and tolerance must be in [0, 1)")
-    rows = []
     digest = hashlib.sha256("\n".join(cases).encode()).hexdigest()
-    for base, head in measurements:
-        for arm in (base, head):
-            if arm.get("errors") or arm.get("case_digest") != digest:
-                raise ValueError(f"Measurement failed or case list differs: {arm.get('errors')}")
-            if [r.get("id") for r in arm["results"]] != list(range(1, len(cases) + 1)):
+    settings = measurements[0][0]["settings"]
+    if not all(type(settings[key]) is int and settings[key] > 0 for key in ("samples", "iters", "warmup")):
+        raise ValueError("Invalid measurement settings")
+    for pair in measurements:
+        for arm in pair:
+            if arm["errors"] != [] or arm["case_digest"] != digest or arm["settings"] != settings:
+                raise ValueError(f"Measurement failed or settings differ: {arm['errors']}")
+            if [r["id"] for r in arm["results"]] != list(range(1, len(cases) + 1)):
                 raise ValueError("Missing, duplicated, or out-of-order results")
-        if base.get("settings") != head.get("settings"):
-            raise ValueError("Base and head measurement settings differ")
+    rows = []
     for index, tag in enumerate(cases):
-        base_times, head_times, ratios = [], [], []
+        sweeps = []
+        environment = None
         for base, head in measurements:
             b, h = base["results"][index], head["results"][index]
-            if b["tag"] != tag or h["tag"] != tag:
-                raise ValueError("Case tag mismatch")
-            for key in ("device", "capability", "torch"):
-                if b.get(key) != h.get(key):
-                    raise ValueError(f"Base and head environments differ: {key}")
-            bt, ht = b["median_us"], h["median_us"]
-            if not all(math.isfinite(t) and t > 0 for t in (bt, ht)):
-                raise ValueError("Invalid timing measurement")
-            base_times.append(bt)
-            head_times.append(ht)
-            ratios.append(ht / bt)
-        ratio = statistics.median(ratios)
-        rows.append(
-            {
-                "id": index + 1,
-                "tag": tag,
-                "base_us": statistics.median(base_times),
-                "head_us": statistics.median(head_times),
-                "latency_ratio": ratio,
-                "speedup": 1 / ratio,
-                "regression": ratio > 1 + tolerance,
-            }
-        )
+            trio = b["ordinary"], h["ordinary"], h["grouped_tensor"]
+            for arm, result in zip(("base", "head", "grouped_tensor"), trio):
+                api = "grouped_tensor" if arm == "grouped_tensor" else "ordinary"
+                validate_result(result, api, tag, settings["samples"], head=arm != "base")
+                current = tuple(result[key] for key in ("device", "device_uuid", "capability", "torch"))
+                if not all(current) or (environment is not None and environment != current):
+                    raise ValueError("Runtime environments differ across base, head, APIs, or sweeps")
+                environment = current
+            sweeps.append(trio)
+
+        row = {"id": index + 1, "tag": tag}
+        for metric, suffix in (("median_us", ""), ("e2e_us", "_e2e")):
+            for arm, times in zip(("base", "head", "grouped"), zip(*sweeps)):
+                row[f"{arm}{suffix}_us"] = statistics.median(t[metric] for t in times)
+            row[f"ordinary{suffix}_ratio"] = statistics.median(h[metric] / b[metric] for b, h, g in sweeps)
+            row[f"grouped{suffix}_ratio"] = statistics.median(g[metric] / h[metric] for b, h, g in sweeps)
+        row["regression"] = max(row["ordinary_ratio"], row["ordinary_e2e_ratio"],
+                                row["grouped_e2e_ratio"]) > 1 + tolerance
+        rows.append(row)
     return rows
 
 
 def plot_report(gate, output):
-    """Plot latency and paired changes headlessly; do not use ratios of unpaired medians."""
+    """Plot device and end-to-end latency for the three groups."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -218,25 +217,14 @@ def plot_report(gate, output):
             axes[1].text(0.5, 0.5, "See the report and case/build logs.", ha="center", fontsize=14)
         else:
             ids = [row["id"] for row in rows]
-            axes[0].bar([i - 0.2 for i in ids], [r["base_us"] for r in rows], 0.4, label="base")
-            axes[0].bar([i + 0.2 for i in ids], [r["head_us"] for r in rows], 0.4, label="head")
-            axes[0].set_ylabel("RTC kernel latency (μs)")
-            axes[0].legend()
-            changes = [(row["latency_ratio"] - 1) * 100 for row in rows]
-            colors = [
-                "#d62728" if r["regression"] else "#2ca02c" if c < 0 else "#7f7f7f"
-                for r, c in zip(rows, changes)
-            ]
-            axes[1].bar(ids, changes, color=colors)
-            axes[1].axhline(0, color="black", linewidth=0.8)
-            axes[1].axhline(
-                gate["tolerance"] * 100,
-                color="#d62728",
-                linestyle="--",
-                label=f"+{gate['tolerance']:.0%} tolerance",
-            )
-            axes[1].set_ylabel("Paired head/base latency change (%)")
-            axes[1].legend()
+            for axis, suffix, label in zip(axes, ("", "_e2e"), ("Device", "End-to-end")):
+                for offset, arm, name in ((-0.26, "base", "Base ordinary"),
+                                          (0, "head", "PR ordinary"),
+                                          (0.26, "grouped", "PR GroupedTensor")):
+                    axis.bar([i + offset for i in ids], [r[f"{arm}{suffix}_us"] for r in rows],
+                             0.26, label=name)
+                axis.set_ylabel(f"{label} latency (μs)")
+                axis.legend()
             for axis in axes:
                 axis.set_xticks(ids, [f"{i:02d}" for i in ids])
                 axis.set_xlabel("case (lower latency is better)")
@@ -280,27 +268,32 @@ def report(args):
     (out / "gate.json").write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
     lines = [
         "### TE RTC GroupGemm performance gate (890P)",
-        f"Verdict: **{verdict}**. Policy: `{args.policy}`. Per-case latency tolerance: {args.tolerance:.0%}.",
-        f"Base `{args.base_sha}` vs. head `{args.head_sha}`: {args.sweeps} paired sweeps.",
-        "Timing covers only the RTC GEMM kernel, excluding JIT, FP32 checks, and CPU dispatch.",
-        "Numerical errors, backend or launch-tag mismatches (tile/stages), and missing data always fail the check.",
+        "",
+        f"**{verdict}**. Policy: `{args.policy}`. Per-case latency tolerance: {args.tolerance:.0%}.",
+        f"Compared base `{args.base_sha}` with PR `{args.head_sha}` over {args.sweeps} paired sweeps.",
+        "",
+        "Device time includes RTC GEMM and any launched metadata kernels. End-to-end time also includes Python submission and synchronization at the end of each batch.",
+        "All three groups use the same inputs and tile. Speedups use paired latency ratios; above 1× means faster.",
         "",
     ]
     if error:
-        lines += [f"Measurement incomplete or validation failed: `{error}`", "See the build and per-case logs."]
+        lines += ["Measurement or validation failed.", "", f"`{error}`", "", "See the build and per-case logs."]
     else:
-        geometric_speedup = math.exp(statistics.mean(math.log(r["speedup"]) for r in rows))
+        case_ids = ", ".join(f"{row['id']:02d}" for row in regressions)
         lines += [
-            f"Geometric mean speedup: {geometric_speedup:.3f}x. Regressions: {len(regressions)}/{len(rows)}.",
-            "",
-            "| Case | Base μs | Head μs | Speedup | Result |",
-            "|---|---:|---:|---:|---|",
+            f"{len(regressions)}/{len(rows)} cases exceed tolerance" + (f" ({case_ids})." if case_ids else "."),
+            "Device and end-to-end latency compare the standard API. GroupedTensor end-to-end latency is relative to the PR's standard API.",
         ]
-        for row in rows:
-            lines.append(
-                f"| {row['id']:02d} | {row['base_us']:.2f} | {row['head_us']:.2f} | "
-                f"{row['speedup']:.3f}x | {'Regression' if row['regression'] else 'Pass'} |"
-            )
+        for suffix, title in (("", "Device"), ("_e2e", "End-to-end")):
+            lines += ["", f"**{title}**", "",
+                      "| Case | Base standard μs | PR standard μs | PR GroupedTensor μs | Standard speedup | Additional API speedup |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            for row in rows:
+                lines.append(
+                    f"| {row['id']:02d} | {row[f'base{suffix}_us']:.2f} | {row[f'head{suffix}_us']:.2f} | "
+                    f"{row[f'grouped{suffix}_us']:.2f} | {1/row[f'ordinary{suffix}_ratio']:.3f}× | "
+                    f"{1/row[f'grouped{suffix}_ratio']:.3f}× |"
+                )
         lines += [
             "",
             "<details><summary>Full case list</summary>",
@@ -331,6 +324,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("measure")
+    run.add_argument("--sweep", type=int, default=0, help="Reverse the API measurement order on odd sweeps")
+    run.add_argument("--arm", choices=("base", "head"), default="head")
     run.add_argument("--python", default=sys.executable)
     run.add_argument("--replay", default=str(DEFAULT_REPLAY))
     run.add_argument("--output", required=True)

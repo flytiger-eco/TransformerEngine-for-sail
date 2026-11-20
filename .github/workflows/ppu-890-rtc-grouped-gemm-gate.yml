@@ -1,6 +1,6 @@
 name: ppu-890-rtc-grouped-gemm-gate
 
-# Run 27 cases on relevant PRs; regressions over 5% block perf, refactor, and manual runs.
+# Run both APIs on relevant PRs; regressions over 5% block perf, refactor, and manual runs.
 # Numerical errors, RTC fallback, tile mismatches, and infrastructure failures always block.
 # The paths filter skips unrelated PRs. Do not require this workflow for every PR.
 on:
@@ -21,9 +21,12 @@ on:
       - 'transformer_engine/common/util/rtc.h'
       - 'transformer_engine/common/include/transformer_engine/gemm.h'
       - 'transformer_engine/common/CMakeLists.txt'
+      - 'transformer_engine/common/common.h'
       - 'transformer_engine/pytorch/cpp_extensions/gemm.py'
       - 'transformer_engine/pytorch/csrc/extensions/gemm.cpp'
+      - 'transformer_engine/pytorch/csrc/type_converters.cpp'
       - 'transformer_engine/pytorch/module/grouped_linear.py'
+      - 'transformer_engine/pytorch/ops/basic/grouped_linear.py'
       - '3rdparty/actlize'
       - '3rdparty/actlize/**'
       - '3rdparty/cudafy-for-sail'
@@ -411,7 +414,7 @@ jobs:
                     await github.rest.git.createRef({...context.repo, ref: `refs/heads/${branch}`, sha: commit.data.sha});
                   }
                   const imageUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/raw/${commit.data.sha}/${imagePath}`;
-                  image = `\n![RTC GroupGemm latency chart](${imageUrl})\n`;
+                  image = `\n![RTC GroupGemm device and end-to-end latency chart](${imageUrl})\n`;
                   published = true;
                 } catch (error) {
                   if (![409, 422].includes(error.status) || attempt === 4) throw error;
