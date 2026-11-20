@@ -1081,6 +1081,28 @@ class GroupedLinear(BasicOperation):
             dtype,
             self.split_alignment,
         )
+        # Packed BF16 weights use GroupedTensor metadata; the binding selects
+        # the GEMM implementation. Keep the existing graph-safe support otherwise.
+        packed_weights_supported = (
+            self.single_grouped_weight
+            and get_device_compute_capability(device) == (8, 9)
+            and dtype == torch.bfloat16
+            and isinstance(weight_param, GroupedTensorStorage)
+            and not is_quantized_tensor(input_)
+            and not self.has_bias
+            and not self._scale_bias
+            and not with_quantized_compute
+            and not self._with_quantized_weight
+            and weight_param.quantizer is None
+            and not FP8GlobalStateManager.is_fp8_calibration()
+            and prev_op_grad_output_quantizer is None
+            and next_op_input_quantizer is None
+            and not is_cpu_offload_enabled()
+        )
+        if packed_weights_supported:
+            with torch.cuda.device(device):
+                packed_weights_supported = not torch.cuda.is_current_stream_capturing()
+        use_grouped_tensor_path = use_grouped_tensor_path or packed_weights_supported
         if (self.single_grouped_weight or self.single_grouped_bias) and not use_grouped_tensor_path:
             raise RuntimeError(
                 "Single grouped parameters require the native grouped-tensor GroupedLinear path, "

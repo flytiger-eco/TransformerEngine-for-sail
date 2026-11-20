@@ -2452,6 +2452,18 @@ class GroupedLinear(TransformerEngineBaseModule):
                     _recipe,
                     self.activation_dtype,
                 )
+                if (
+                    not use_grouped_tensor_path
+                    and self.single_grouped_weight
+                    and isinstance(weight_tensors[0], GroupedTensorStorage)
+                    and weight_tensors[0].quantizer is None
+                    and not self.fp8
+                    and not self.save_original_input
+                    and self.activation_dtype == torch.bfloat16
+                    and get_device_compute_capability(inp.device) == (8, 9)
+                ):
+                    with torch.cuda.device(inp.device):
+                        use_grouped_tensor_path = not torch.cuda.is_current_stream_capturing()
             if (
                 self.use_grouped_tensor
                 and not use_grouped_tensor_path
