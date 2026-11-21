@@ -202,29 +202,6 @@ def _is_module_grouped_tensor_path_supported(
     return False
 
 
-_USE_FLAT_INPUT = os.getenv("NVTE_GG_FLAT_INPUT", "0") == "1"
-
-# Opt-in output-buffer reuse. Without a caller-provided buffer every forward
-# allocates a fresh output, which costs an at::empty on the host path. Reusing
-# the previous allocation removes it, but aliases consecutive outputs, so it is
-# only safe when the caller consumes each output before the next forward
-# (inference / steady-state benchmarking). Off by default.
-_REUSE_OUTPUT = os.getenv("NVTE_GG_REUSE_OUTPUT", "0") == "1"
-_OUTPUT_BUFFERS = {}
-
-
-def _reuse_output(rows: int, cols: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    key = (device, dtype, rows, cols)
-    buffer = _OUTPUT_BUFFERS.get(key)
-    if buffer is not None and buffer._use_count() == 1:
-        return buffer
-    if len(_OUTPUT_BUFFERS) >= 8:
-        _OUTPUT_BUFFERS.clear()
-    buffer = torch.empty((rows, cols), dtype=dtype, device=device)
-    _OUTPUT_BUFFERS[key] = buffer
-    return buffer
-
-
 @dataclass(slots=True)
 class GroupedLinearFwdArgs:
     """Forward configuration and operands."""
@@ -409,8 +386,7 @@ def _grouped_linear_forward_impl(
     inp_view = inp.reshape(-1, in_features)
     flat_input = None
     if (
-        _USE_FLAT_INPUT
-        and not (fp8 or debug or args.fp8_calibration or cpu_offloading)
+        not (fp8 or debug or args.fp8_calibration or cpu_offloading)
         and activation_dtype in (torch.bfloat16, torch.float16)
         and type(inp_view) is torch.Tensor
     ):
@@ -1577,10 +1553,6 @@ class _GroupedLinear(torch.autograd.Function):
         dtype, and device. Validation reads host-side metadata only, with no device sync.
         """
         if buffer is None:
-            # Reusing a buffer aliases consecutive forward outputs, which would
-            # corrupt any autograd graph that keeps them alive.
-            if _REUSE_OUTPUT and not torch.is_grad_enabled():
-                return _reuse_output(rows, cols, dtype, device)
             return torch.empty((rows, cols), dtype=dtype, device=device)
         expected_shape = (rows, cols)
         if buffer.shape != expected_shape:
