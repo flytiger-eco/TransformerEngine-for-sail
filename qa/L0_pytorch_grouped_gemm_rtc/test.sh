@@ -98,7 +98,7 @@ print(f"[RTC CI] setuptools={setuptools.__version__} ({setuptools.__file__})")
 PY
     # TE uses package metadata to locate C++ headers, not the frontend Python or DSL runtime.
     # Pin the required version to avoid extra CUDA bindings or replacing SDK dependencies.
-    "$py" -m pip install --upgrade --no-deps --only-binary=:all: nvidia-cudnn-frontend==1.25.0
+    "$py" -m pip install --upgrade --no-deps --only-binary=:all: nvidia-cudnn-frontend==1.31.0
     "$py" - <<'PY'
 from importlib.metadata import distribution
 from pathlib import Path
@@ -120,7 +120,7 @@ prefix = Path(sys.prefix)
 sdk = {"version": version("torch"), "path": str(Path(torch.__file__).resolve())}
 (prefix / "rtc-ci-sdk.json").write_text(json.dumps(sdk), encoding="utf-8")
 (prefix / "rtc-ci-sdk-constraints.txt").write_text(
-    f"torch=={sdk['version']}\npackaging==24.2\nnvidia-cudnn-frontend==1.25.0\n",
+    f"torch=={sdk['version']}\npackaging==24.2\nnvidia-cudnn-frontend==1.31.0\n",
     encoding="utf-8",
 )
 print(f"[RTC CI] Keeping SDK torch: {sdk}")
@@ -207,6 +207,9 @@ build_arm head "$SOURCE" "$HEAD_SHA" "${WHEEL_REUSE:+$WHEEL_REUSE/build-$HEAD_SH
 
 # Use the same harness and cases from head for both arms, not the older tests from base.
 cd "$SCRATCH"
+if [[ "${5:-grouped-gemm}" == "mega-moe" ]]; then
+    exec bash "$SOURCE/qa/L0_pytorch_mega_moe_rtc/test.sh" "$SOURCE" "$SCRATCH" "$OUT"
+fi
 for sweep in 0 1 2 3; do
     if (( sweep % 2 == 0 )); then
         arms=(base head)
