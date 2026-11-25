@@ -113,7 +113,7 @@ def measure(args):
     results, errors = [], []
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
                NVTE_GG_RTC_CACHE_DIR=str(out.parent / "rtc-cache"))
-    apis = ("ordinary",) if args.arm == "base" else ("ordinary", "grouped_tensor")
+    apis = ("ordinary", "grouped_tensor")
     if args.sweep % 2:
         apis = apis[::-1]
     for index, tag in enumerate(cases, 1):
@@ -145,7 +145,7 @@ def measure(args):
                 print(f"[RTC CI] ERROR: {message}", flush=True)
         results.append(row)
         payload = {
-            "results": results, "errors": errors,
+            "results": results, "errors": errors, "apis": list(apis),
             "case_digest": hashlib.sha256("\n".join(cases).encode()).hexdigest(),
             "settings": {"iters": args.iters, "samples": args.samples, "warmup": args.warmup},
         }
@@ -171,6 +171,7 @@ def compare(cases, measurements, tolerance):
     for index, tag in enumerate(cases):
         sweeps = []
         environment = None
+        base_grouped = []
         for base, head in measurements:
             b, h = base["results"][index], head["results"][index]
             trio = b["ordinary"], h["ordinary"], h["grouped_tensor"]
@@ -181,10 +182,21 @@ def compare(cases, measurements, tolerance):
                 if not all(current) or (environment is not None and environment != current):
                     raise ValueError("Runtime environments differ across base, head, APIs, or sweeps")
                 environment = current
+            if "grouped_tensor" in b or "grouped_tensor" in base.get("apis", ()):
+                result = b["grouped_tensor"]
+                validate_result(result, "grouped_tensor", tag, settings["samples"])
+                if tuple(result[key] for key in ("device", "device_uuid", "capability", "torch")) != environment:
+                    raise ValueError("Base GroupedTensor runtime environment mismatch")
+                base_grouped.append(result)
             sweeps.append(trio)
+        if base_grouped and len(base_grouped) != len(sweeps):
+            raise ValueError("Base GroupedTensor measurements are missing from some sweeps")
 
         row = {"id": index + 1, "tag": tag}
         for metric, suffix in (("median_us", ""), ("e2e_us", "_e2e")):
+            row[f"base_grouped{suffix}_us"] = (
+                statistics.median(result[metric] for result in base_grouped) if base_grouped else None
+            )
             for arm, times in zip(("base", "head", "grouped"), zip(*sweeps)):
                 row[f"{arm}{suffix}_us"] = statistics.median(t[metric] for t in times)
             row[f"ordinary{suffix}_ratio"] = statistics.median(h[metric] / b[metric] for b, h, g in sweeps)
@@ -196,7 +208,7 @@ def compare(cases, measurements, tolerance):
 
 
 def plot_report(gate, output):
-    """Plot device and end-to-end latency for the three groups."""
+    """Plot device and end-to-end latency for both APIs on base and head."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -218,11 +230,15 @@ def plot_report(gate, output):
         else:
             ids = [row["id"] for row in rows]
             for axis, suffix, label in zip(axes, ("", "_e2e"), ("Device", "End-to-end")):
-                for offset, arm, name in ((-0.26, "base", "Base ordinary"),
-                                          (0, "head", "PR ordinary"),
-                                          (0.26, "grouped", "PR GroupedTensor")):
-                    axis.bar([i + offset for i in ids], [r[f"{arm}{suffix}_us"] for r in rows],
-                             0.26, label=name)
+                series = [("base", "Base ordinary"), ("head", "PR ordinary"),
+                          ("base_grouped", "Base GroupedTensor"), ("grouped", "PR GroupedTensor")]
+                for i, (arm, name) in enumerate(series):
+                    values = [r[f"{arm}{suffix}_us"] for r in rows]
+                    points = [(case + (i - 1.5) * 0.2, value) for case, value in zip(ids, values)
+                              if value is not None]
+                    if points:
+                        x, y = zip(*points)
+                        axis.bar(x, y, 0.2, label=name)
                 axis.set_ylabel(f"{label} latency (μs)")
                 axis.legend()
             for axis in axes:
@@ -273,7 +289,7 @@ def report(args):
         f"Compared base `{args.base_sha}` with PR `{args.head_sha}` over {args.sweeps} paired sweeps.",
         "",
         "Device time includes RTC GEMM and any launched metadata kernels. End-to-end time also includes Python submission and synchronization at the end of each batch.",
-        "All three groups use the same inputs and tile. Speedups use paired latency ratios; above 1× means faster.",
+        "All groups use the same inputs and tile. Speedups use paired latency ratios; above 1× means faster.",
         "",
     ]
     if error:
@@ -286,12 +302,14 @@ def report(args):
         ]
         for suffix, title in (("", "Device"), ("_e2e", "End-to-end")):
             lines += ["", f"**{title}**", "",
-                      "| Case | Base standard μs | PR standard μs | PR GroupedTensor μs | Standard speedup | Additional API speedup |",
-                      "|---|---:|---:|---:|---:|---:|"]
+                      "| Case | Base standard μs | PR standard μs | Base GroupedTensor μs | PR GroupedTensor μs | Standard speedup | Additional API speedup |",
+                      "|---|---:|---:|---:|---:|---:|---:|"]
             for row in rows:
+                baseline = row[f"base_grouped{suffix}_us"]
+                baseline_text = "Not measured" if baseline is None else f"{baseline:.2f}"
                 lines.append(
                     f"| {row['id']:02d} | {row[f'base{suffix}_us']:.2f} | {row[f'head{suffix}_us']:.2f} | "
-                    f"{row[f'grouped{suffix}_us']:.2f} | {1/row[f'ordinary{suffix}_ratio']:.3f}× | "
+                    f"{baseline_text} | {row[f'grouped{suffix}_us']:.2f} | {1/row[f'ordinary{suffix}_ratio']:.3f}× | "
                     f"{1/row[f'grouped{suffix}_ratio']:.3f}× |"
                 )
         lines += [
