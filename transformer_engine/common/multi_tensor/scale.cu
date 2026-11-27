@@ -22,6 +22,12 @@ namespace multi_tensor_scale {
 #define BLOCK_SIZE 512
 #define ILP 4
 
+#ifdef __HGGCCC__
+constexpr int kScaleElementsPerThread = ILP;
+#else
+constexpr int kScaleElementsPerThread = 0;
+#endif
+
 template <typename T>
 __device__ __forceinline__ bool is_aligned(T *p) {
   return ((uint64_t)p) % (ILP * sizeof(T)) == 0;
@@ -58,13 +64,18 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
   // Public chunk sizes are positive int values. Keep the tensor offset 64-bit.
   const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
+  const unsigned int strip = kScaleElementsPerThread ? blockIdx.y : 0;
+  const unsigned int strips = kScaleElementsPerThread ? gridDim.y : 1;
+  const unsigned int first_thread = strip * blockDim.x + threadIdx.x;
+  const unsigned int stride = strips * blockDim.x;
+
   bool finite = true;
   alignas(ILP * alignof(in_t)) in_t r_in[ILP];
   alignas(ILP * alignof(out_t)) out_t r_out[ILP];
 
   if (is_aligned(in) && is_aligned(out)) {
     const unsigned int vectors = count / ILP;
-    for (unsigned int i_start = threadIdx.x; i_start < vectors; i_start += blockDim.x) {
+    for (unsigned int i_start = first_thread; i_start < vectors; i_start += stride) {
       // load
       load_store(r_in, in, 0, i_start);
 #pragma unroll
@@ -75,14 +86,15 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
       // store
       load_store(out, r_out, i_start, 0);
     }
-    const unsigned int tail = vectors * ILP + threadIdx.x;
+    const unsigned int tail = vectors * ILP + first_thread;
     if (tail < count) {
       const float value = static_cast<float>(in[tail]);
       out[tail] = value * scale;
       finite = finite && isfinite(value);
     }
   } else {
-    for (unsigned int i_start = 0; i_start < count; i_start += blockDim.x * ILP) {
+    for (unsigned int i_start = strip * blockDim.x * ILP; i_start < count;
+         i_start += stride * ILP) {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         r_in[ii] = 0.f;
@@ -133,8 +145,9 @@ void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<2>(BLOCK_SIZE, chunk_size, is_infinite, tensor_lists,
-                                ScaleFunctor<p_in_type, g_in_type>(), stream, scale);))
+          multi_tensor_apply<2, false, kScaleElementsPerThread>(
+              BLOCK_SIZE, chunk_size, is_infinite, tensor_lists, ScaleFunctor<p_in_type, g_in_type>(),
+              stream, scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -145,8 +158,9 @@ void multi_tensor_scale_tensor_cuda(int chunk_size, Tensor is_infinite,
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           tensor_lists[1][0]->dtype(), g_in_type,
-          multi_tensor_apply<2>(BLOCK_SIZE, chunk_size, is_infinite, tensor_lists,
-                                ScalePtrFunctor<p_in_type, g_in_type>(), stream, scale);))
+          multi_tensor_apply<2, false, kScaleElementsPerThread>(
+              BLOCK_SIZE, chunk_size, is_infinite, tensor_lists,
+              ScalePtrFunctor<p_in_type, g_in_type>(), stream, scale);))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
