@@ -28,6 +28,23 @@ CASES = {
 }
 
 
+def graph_time_us(run):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(32):
+            run()
+    graph.replay()
+    samples = []
+    for _ in range(11):
+        begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        begin.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        samples.append(begin.elapsed_time(end) * 1000 / 32)
+    return statistics.median(samples)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("profile", "time"))
@@ -52,20 +69,7 @@ def main():
             torch.testing.assert_close(y, (x.float() * 0.75).to(otype), rtol=0, atol=0)
         assert flag.item() == 0
         if args.mode == "time":
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                for _ in range(32):
-                    run()
-            graph.replay()
-            samples = []
-            for _ in range(11):
-                begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
-                begin.record()
-                graph.replay()
-                end.record()
-                end.synchronize()
-                samples.append(begin.elapsed_time(end) * 1000 / 32)
-            print(f"{name},{statistics.median(samples):.3f}", flush=True)
+            print(f"{name},{graph_time_us(run):.3f}", flush=True)
         else:
             print(name, flush=True)
 

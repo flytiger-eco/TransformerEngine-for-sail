@@ -44,6 +44,26 @@ __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop
   callable(chunk_size, noop_flag, tl, args...);
 }
 
+#ifdef __HGGCCC__
+constexpr bool kMultiTensorStriping = true;
+#else
+constexpr bool kMultiTensorStriping = false;
+#endif
+
+struct MultiTensorThreadRange {
+  unsigned int begin;
+  unsigned int stride;
+};
+
+// Thread offsets within a logical chunk, before adding the lane's threadIdx.x.
+template <bool striped = true>
+__device__ __forceinline__ MultiTensorThreadRange multi_tensor_thread_range() {
+  if constexpr (kMultiTensorStriping && striped) {
+    return {blockIdx.y * blockDim.x, gridDim.y * blockDim.x};
+  }
+  return {0, blockDim.x};
+}
+
 // Opt-in pointwise functors may distribute one logical chunk across grid.y blocks.
 template <int depth, bool USE_FP8 = false, int elements_per_thread = 0, typename T,
           typename... ArgTypes>
@@ -87,7 +107,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
       tl.block_to_tensor[loc_block_info] = loc_tensor_info - 1;
       tl.block_to_chunk[loc_block_info] = chunk;
       loc_block_info++;
-      if constexpr (elements_per_thread > 0) {
+      if constexpr (kMultiTensorStriping && elements_per_thread > 0) {
         const int64_t remaining = tl.sizes[loc_tensor_info - 1] - chunk * chunk_size;
         launch_elements += std::min(remaining, chunk_size);
       }
@@ -98,7 +118,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
       bool last_chunk = (t == num_tensors_per_list - 1 && chunk == chunks_this_tensor - 1);
       if (tensors_full || blocks_full || last_chunk) {
         dim3 grid(loc_block_info);
-        if constexpr (elements_per_thread > 0) {
+        if constexpr (kMultiTensorStriping && elements_per_thread > 0) {
           const int64_t tile = block_size * elements_per_thread * loc_block_info;
           // Bound the work per block without issuing thousands of tiny CTAs for a
           // launch that already has many logical chunks.

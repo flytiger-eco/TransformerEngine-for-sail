@@ -99,15 +99,16 @@ struct AdamFunctorMaster {
       fp8_data.max = 0;
     }
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+    const auto threads = multi_tensor_thread_range<!is_fp8_type>();
+    for (unsigned int i_start = threads.begin * ILP; i_start < n && i_start < chunk_size;
+         i_start += threads.stride * ILP) {
       MATH_T r_g[ILP];
       MATH_T r_p[ILP];
       MATH_T r_m[ILP];
       MATH_T r_v[ILP];
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
         if (i < n && i < chunk_size) {
           r_g[ii] = static_cast<MATH_T>(g[i]);
           r_p[ii] = static_cast<MATH_T>(p_master[i]);
@@ -144,7 +145,7 @@ struct AdamFunctorMaster {
 
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
         if (i < n && i < chunk_size) {
           p_master[i] = static_cast<FULL_T>(r_p[ii]);
           m[i] = static_cast<MOMENT_T>(r_m[ii]);
@@ -325,15 +326,16 @@ struct AdamFunctor {
 
     n -= chunk_idx * chunk_size;
 
-    // see note in multi_tensor_scale_kernel.cu
-    for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+    const auto threads = multi_tensor_thread_range();
+    for (unsigned int i_start = threads.begin * ILP; i_start < n && i_start < chunk_size;
+         i_start += threads.stride * ILP) {
       MATH_T r_g[ILP];
       MATH_T r_p[ILP];
       MATH_T r_m[ILP];
       MATH_T r_v[ILP];
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
         if (i < n && i < chunk_size) {
           r_g[ii] = static_cast<MATH_T>(g[i]);
           r_p[ii] = static_cast<MATH_T>(p[i]);
@@ -369,7 +371,7 @@ struct AdamFunctor {
       }
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
         if (i < n && i < chunk_size) {
           p[i] = static_cast<PARAM_T>(r_p[ii]);
           m[i] = static_cast<MOMENT_T>(r_m[ii]);
@@ -651,7 +653,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<4>(
+                  multi_tensor_apply<4, false, ILP>(
                       (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int64_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
@@ -664,7 +666,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<5>(
+                  multi_tensor_apply<5, false, ILP>(
                       (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int64_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
@@ -679,7 +681,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<4>(
+                  multi_tensor_apply<4, false, ILP>(
                       BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int32_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
@@ -692,7 +694,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
               g_in_type_te, g_in_type,
               TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                   moment_type_te, moment_type,
-                  multi_tensor_apply<5>(
+                  multi_tensor_apply<5, false, ILP>(
                       BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int32_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
