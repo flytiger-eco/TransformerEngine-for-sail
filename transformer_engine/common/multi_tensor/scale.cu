@@ -54,16 +54,17 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
   out_t *out = reinterpret_cast<out_t *>(tl.addresses[1][tensor_loc]);
   out += chunk_idx * chunk_size;
 
-  n -= chunk_idx * chunk_size;
+  const int64_t remaining = n - chunk_idx * chunk_size;
+  // Public chunk sizes are positive int values. Keep the tensor offset 64-bit.
+  const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
   bool finite = true;
-  in_t r_in[ILP];
-  out_t r_out[ILP];
+  alignas(ILP * alignof(in_t)) in_t r_in[ILP];
+  alignas(ILP * alignof(out_t)) out_t r_out[ILP];
 
-  // to make things simple, we put aligned case in a different code path
-  if (n % ILP == 0 && chunk_size % ILP == 0 && is_aligned(in) && is_aligned(out)) {
-    for (int i_start = threadIdx.x; i_start * ILP < n && i_start * ILP < chunk_size;
-         i_start += blockDim.x) {
+  if (is_aligned(in) && is_aligned(out)) {
+    const unsigned int vectors = count / ILP;
+    for (unsigned int i_start = threadIdx.x; i_start < vectors; i_start += blockDim.x) {
       // load
       load_store(r_in, in, 0, i_start);
 #pragma unroll
@@ -74,14 +75,19 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
       // store
       load_store(out, r_out, i_start, 0);
     }
+    const unsigned int tail = vectors * ILP + threadIdx.x;
+    if (tail < count) {
+      const float value = static_cast<float>(in[tail]);
+      out[tail] = value * scale;
+      finite = finite && isfinite(value);
+    }
   } else {
-    // Non-divergent exit condition for __syncthreads, not necessary here
-    for (int i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+    for (unsigned int i_start = 0; i_start < count; i_start += blockDim.x * ILP) {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         r_in[ii] = 0.f;
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) r_in[ii] = in[i];
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < count) r_in[ii] = in[i];
       }
       // From a pure memory dependency perspective, there's likely no point unrolling
       // the write loop, since writes just fire off once their LDGs arrive.
@@ -94,8 +100,8 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
       }
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) out[i] = r_out[ii];
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < count) out[i] = r_out[ii];
       }
     }
   }

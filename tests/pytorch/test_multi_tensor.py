@@ -404,3 +404,32 @@ def test_multi_tensor_compute_scale_inv_e8m0(input_size_pair, applier, repeat):
             ((mantissa > 0) & (exponent != 0xFE)) & ~((exponent == 0) & (mantissa <= 0x400000))
         ).to(torch.int)
         torch.testing.assert_close(exponent.to(torch.uint8), scale_inv)
+
+
+@pytest.mark.parametrize("in_type", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("out_type", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("offsets", [(0, 0), (1, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("device_scale", [False, True])
+def test_multi_tensor_scale_tail_guards(in_type, out_type, offsets, device_scale):
+    # Each chunk residue, a partial vector, and an output guard on either side.
+    device = "cuda"
+    lengths = [1, 2, 3, 4, 5, 332, 333, 334, 1335]
+    xs, ys, guarded_outputs = [], [], []
+    for n in lengths:
+        x = torch.arange(n + 4, device=device).to(in_type)[offsets[0] : offsets[0] + n]
+        storage = torch.full((n + 9,), -17, dtype=out_type, device=device)
+        start = 4 + offsets[1]
+        xs.append(x)
+        ys.append(storage[start : start + n])
+        guarded_outputs.append((storage, start))
+    flag = torch.zeros(1, dtype=torch.int32, device=device)
+    op = tex.multi_tensor_scale_tensor if device_scale else tex.multi_tensor_scale
+    scale = torch.tensor(-0.75, device=device) if device_scale else -0.75
+    for inject_inf in (False, True):
+        if inject_inf:
+            xs[-1][-1] = float("inf")
+        MultiTensorApply(333)(op, flag, [xs, ys], scale)
+        assert flag.item() == int(inject_inf)
+        for x, y, (storage, start) in zip(xs, ys, guarded_outputs):
+            torch.testing.assert_close(y, (x.float() * -0.75).to(out_type), rtol=0, atol=0)
+            assert (storage[:start] == -17).all() and (storage[start + y.numel() :] == -17).all()
