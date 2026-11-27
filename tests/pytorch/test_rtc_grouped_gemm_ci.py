@@ -435,7 +435,7 @@ def test_runtime_dependencies_match_project():
 
     requirements = declared(ROOT / "setup.py", "install_reqs")
     requirements |= declared(ROOT / "build_tools/pytorch.py", None)
-    required = requirements - {"torch>=2.1", "packaging", "nvidia-cudnn-frontend>=1.31.0"}
+    required = requirements - {"torch>=2.8", "packaging", "nvidia-cudnn-frontend>=1.31.0"}
     script = (ROOT / "qa/L0_pytorch_grouped_gemm_rtc/test.sh").read_text()
     runtime = shlex.split(re.search(r'--constraint "[^"\n]+" \\\n(.*?)\n', script).group(1))
     assert set(runtime) == required
