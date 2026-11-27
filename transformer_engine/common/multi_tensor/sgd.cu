@@ -62,13 +62,14 @@ struct SGDFunctor {
       model_weights_out += chunk_idx * chunk_size;
     }
 
-    n -= chunk_idx * chunk_size;
+    const auto remaining = n - chunk_idx * chunk_size;
+    const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
     const auto threads = multi_tensor_thread_range();
     float incoming_grads[ILP];
     float incoming_weights[ILP];
     float incoming_moms[ILP];
-    for (unsigned int i_start = threads.begin * ILP; i_start < n && i_start < chunk_size;
+    for (unsigned int i_start = threads.begin * ILP; i_start < count;
          i_start += threads.stride * ILP) {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
@@ -76,7 +77,7 @@ struct SGDFunctor {
         incoming_weights[ii] = 0;
         incoming_moms[ii] = 0;
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           incoming_grads[ii] = static_cast<float>(grad_in[i]) * scale;
           incoming_weights[ii] = static_cast<float>(weight_in[i]);
           incoming_moms[ii] = static_cast<float>(mom_in[i]);
@@ -91,7 +92,7 @@ struct SGDFunctor {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           // apply weight decay before momentum if necessary
           if (wd != 0.f && !wd_after_momentum) incoming_grads[ii] += wd * incoming_weights[ii];
 

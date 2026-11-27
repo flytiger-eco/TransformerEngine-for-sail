@@ -88,7 +88,8 @@ struct AdamFunctorMaster {
     FULL_T *p_master = reinterpret_cast<FULL_T *>(tl.addresses[4][tensor_loc]);
     p_master += chunk_idx * chunk_size;
 
-    n -= chunk_idx * chunk_size;
+    const auto remaining = n - chunk_idx * chunk_size;
+    const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
     if constexpr (is_fp8_type) {
       float *scale_ptr = reinterpret_cast<float *>(tl.fp8_meta_addresses[0][tensor_loc]);
@@ -100,7 +101,7 @@ struct AdamFunctorMaster {
     }
 
     const auto threads = multi_tensor_thread_range<!is_fp8_type>();
-    for (unsigned int i_start = threads.begin * ILP; i_start < n && i_start < chunk_size;
+    for (unsigned int i_start = threads.begin * ILP; i_start < count;
          i_start += threads.stride * ILP) {
       MATH_T r_g[ILP];
       MATH_T r_p[ILP];
@@ -109,7 +110,7 @@ struct AdamFunctorMaster {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           r_g[ii] = static_cast<MATH_T>(g[i]);
           r_p[ii] = static_cast<MATH_T>(p_master[i]);
           r_m[ii] = static_cast<MATH_T>(m[i]);
@@ -146,7 +147,7 @@ struct AdamFunctorMaster {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           p_master[i] = static_cast<FULL_T>(r_p[ii]);
           m[i] = static_cast<MOMENT_T>(r_m[ii]);
           v[i] = static_cast<MOMENT_T>(r_v[ii]);
@@ -324,10 +325,11 @@ struct AdamFunctor {
     MOMENT_T *v = reinterpret_cast<MOMENT_T *>(tl.addresses[3][tensor_loc]);
     v += chunk_idx * chunk_size;
 
-    n -= chunk_idx * chunk_size;
+    const auto remaining = n - chunk_idx * chunk_size;
+    const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
     const auto threads = multi_tensor_thread_range();
-    for (unsigned int i_start = threads.begin * ILP; i_start < n && i_start < chunk_size;
+    for (unsigned int i_start = threads.begin * ILP; i_start < count;
          i_start += threads.stride * ILP) {
       MATH_T r_g[ILP];
       MATH_T r_p[ILP];
@@ -336,7 +338,7 @@ struct AdamFunctor {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           r_g[ii] = static_cast<MATH_T>(g[i]);
           r_p[ii] = static_cast<MATH_T>(p[i]);
           r_m[ii] = static_cast<MATH_T>(m[i]);
@@ -372,7 +374,7 @@ struct AdamFunctor {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        if (i < count) {
           p[i] = static_cast<PARAM_T>(r_p[ii]);
           m[i] = static_cast<MOMENT_T>(r_m[ii]);
           v[i] = static_cast<MOMENT_T>(r_v[ii]);
