@@ -236,11 +236,12 @@ bool is_supported_by_CC_100() {
 
 std::vector<std::vector<Tensor *>> convert_tensor_array(NVTETensor **nvte_tensors,
                                                         size_t outer_size, size_t inner_size) {
-  std::vector<std::vector<Tensor *>> ret;
+  std::vector<std::vector<Tensor *>> ret(outer_size);
   for (size_t i = 0; i < outer_size; ++i) {
-    ret.emplace_back();
+    auto &list = ret[i];
+    list.reserve(inner_size);
     for (size_t j = 0; j < inner_size; ++j) {
-      ret.back().push_back(convertNVTETensor(nvte_tensors[i][j]));
+      list.push_back(convertNVTETensor(nvte_tensors[i][j]));
     }
   }
   return ret;

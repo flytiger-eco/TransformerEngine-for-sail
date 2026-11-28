@@ -46,7 +46,7 @@ __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop
 template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
 void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
                         const transformer_engine::Tensor &noop_flag,
-                        std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
+                        const std::vector<std::vector<transformer_engine::Tensor *>> &tensor_lists,
                         T callable, cudaStream_t stream, ArgTypes... args) {
   const size_t num_tensor_lists = tensor_lists.size();
   const size_t num_tensors_per_list = tensor_lists[0].size();
@@ -65,7 +65,8 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
   int loc_block_info = 0;
   int loc_tensor_info = 0;
   for (int t = 0; t < num_tensors_per_list; t++) {
-    tl.sizes[loc_tensor_info] = tensor_lists[0][t]->numel();
+    const auto numel = tensor_lists[0][t]->numel();
+    tl.sizes[loc_tensor_info] = numel;
     for (int d = 0; d < depth; d++)
       tl.addresses[d][loc_tensor_info] = tensor_lists[d][t]->data.dptr;
     if constexpr (USE_FP8) {
@@ -74,7 +75,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
     }
     loc_tensor_info++;
 
-    auto chunks_this_tensor = (tensor_lists[0][t]->numel() + chunk_size - 1) / chunk_size;
+    auto chunks_this_tensor = (numel + chunk_size - 1) / chunk_size;
     NVTE_CHECK(chunks_this_tensor > 0,
                "multi_tensor_apply expects tensors with at least one chunk; zero-sized tensors "
                "must be filtered before launch because they skip the chunk loop");

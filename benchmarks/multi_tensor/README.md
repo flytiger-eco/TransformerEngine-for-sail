@@ -26,3 +26,17 @@ python -m pytest -q tests/pytorch/test_multi_tensor.py tests/pytorch/test_fused_
 原始 UT 在 `force_pow_2_scales=True`、epsilon 为零时报告精确比较失败。固定随机种子 314，用 600,000 个 amax 对照 CPU FP64 除法并舍入到 FP32，基线 kernel 的 scale、scale_inv 在普通和二次幂两种模式均逐元素一致。PPU 上 FP32 `ldexp(1, 17)` 却产生 131071.9921875，数学值为 131072。遍历正常 FP32 的指数范围 −126 到 127，用 FP64 执行 ldexp 再转为 FP32，254 个结果均与 CPU 一致。
 
 参考实现据此改用 FP64 重建二次幂，再转回原 dtype。原 UT 的零容差和 kernel 数学逻辑均保留。用基线二进制重新运行整个 `test_multi_tensor.py`，结果为 1968 passed、822 skipped。跳过项包括原套件显式跳过的 dtype／原地组合和设备能力条件。
+
+## 第一步：减少公共 launcher 的主机打包开销
+
+C API 转换前已知外层和内层的长度。按该长度分配指针列表，launcher 通过 const 引用读取，且每个张量仅调用一次 `numel()`。这省去了逐次扩容、整组指针的第二份副本和一次逻辑形状计算。批次边界、kernel 参数和 float 运算次序保持一致，因此预期变化应集中在 host 提交耗时。
+
+| FP32 张量列表 | 基线提交 µs | 本步提交 µs | 基线同步总耗时 µs | 本步同步总耗时 µs |
+|---|---:|---:|---:|---:|
+| 1 × 1 | 1.334 | 1.350 | 8.378 | 8.492 |
+| 64 × 32 | 2.348 | 2.122 | 8.836 | 8.782 |
+| 1024 × 32 | 33.948 | 31.092 | 123.843 | 123.766 |
+
+64 和 1024 个小张量的提交耗时分别降低 9.6% 和 8.4%。同步总耗时主要受设备执行限制。六组 ACU 的 grid、动态指令数、向量 load/store 次数均逐项相同。最短 kernel 的单次 ACU 时间从 8.00 到 9.90 µs，普通同步计时为 8.836 到 8.782 µs，因此不将该 ACU 时间波动归入优化收益。修正参考值后，两份完整 UT 文件合计 1999 passed、824 skipped。
+
+各版本的 11 组普通计时和 6 组 ACU 指标见 [实测 CSV](results/zw-m890p.csv)。`acu_ns` 为单次采集时间，load/store 次数使用 ACU 的向量内存指令计数，字节数为 LSU 侧访问字节。完整报告留在本工作树的 `build/multi-tensor-evidence/{base,host}`。
