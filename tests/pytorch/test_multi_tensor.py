@@ -30,7 +30,7 @@ mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
 @pytest.mark.parametrize("in_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("offsets", [(0, 0), (1, 0), (0, 1), (1, 1)])
-@pytest.mark.parametrize("chunk", [333, 2048])
+@pytest.mark.parametrize("chunk", [333, 2048, 65536])
 def test_scale_chunk_boundaries(in_dtype, out_dtype, offsets, chunk):
     # A storage guard on either side detects writes past the logical view.
     inputs, outputs, buffers = [], [], []
