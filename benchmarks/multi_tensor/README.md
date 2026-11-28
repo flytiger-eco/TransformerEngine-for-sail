@@ -72,3 +72,37 @@ C API 转换前已知外层和内层的长度。按该长度分配指针列表�
 对齐的 16 × 65,537，ACU 的 achieved occupancy 从 17.96% 上升到 76.91%。动态指令从 252,336 增至 391,328，更多 block 带来的并行度抵消了额外指令。此例的主机提交耗时从 1.546 增至 1.628 µs。16 × 1,048,577 仍为 272 个 block，三种 dtype 配对的同步时间变化均小于 0.3 µs。
 
 边界 UT 增加默认 65,536 的 chunk，覆盖短列表重分块。两份完整 UT 共 2107 passed、824 skipped。完整报告在 `build/multi-tensor-evidence/tile`。用 `check_consumers.py` 从 Python 入口验证 1D、2D、3D 混合形状，基线及三个优化版本的 ScaleTensor 输出和标志、全局及逐张量 L2、量化 scale 与倒数、Adam/SGD 参数与张量状态的 SHA-256 逐项相同。
+
+## 第四步：将短列表分块用于其他逐元素算子
+
+第三步的五组混合形状为 `(3,)`、`(11,21)`、`(16,4096)`、`(1,65537)` 和 `(7,3,37)`。从 Python 入口抓取 ACU 时，普通 Adam、SGD 和 ComputeScaleAndScaleInv 都只有 6 个 block，主要工作落在两个长张量上。三者按元素独立计算，无需操作块间部分和。将已验证的分块策略移入公共 launcher，由 functor 显式选择启用，并使用各自列表深度的张量槽上限。带部分和输出的 L2、FP8 master Adam 等路径继续使用调用方分块。
+
+| Python 入口与数据类型 | 第三步 → 第四步 ACU µs | 完整 Python 调用同步 µs |
+|---|---:|---:|
+| 计算量化 scale 和倒数，FP32 amax | 198.03 → 22.73 | 149.73 → 18.60 |
+| FusedAdam，BF16 参数和梯度、FP32 moments | 104.02 → 14.21 | 62.76 → 34.93 |
+| FusedSGD，FP32、momentum=0.9 | 101.03 → 13.22 | 63.65 → 21.34 |
+| L2，全局和逐张量，BF16 | 69.32 → 71.34 | 49.56 → 49.49 |
+
+前三项由 6 个 block 变为 36 个，仍然各一次 launch。L2 保持 6 个 block 和 55,582 条执行指令。Python 时间使用正式入口，在另一张同型号空闲卡上按“第三步、第四步、第四步、第三步”交错复测。表中列出各自第一轮的批中位数；ACU 时间仅涵盖被选中的 kernel，其 replay 与普通运行的测量条件不同。[逐版本 ACU 和两轮 Python 计时](results/consumers-zw-m890p.csv)
+
+五个版本的五组输出指纹逐项一致，其中 Adam 与 SGD 经过四次更新。第四步通过两份完整 UT，共 2107 passed、824 skipped。保留零容差断言。性能数据覆盖一台 ZW-M890P，混合形状的加速比对应上述五个张量；大张量和稀疏短列表应分别解读。
+
+### 复现与取证
+
+从基线和每个优化提交分别构建核心库。实测在隔离的 Python 3.12 环境中使用以下构建配置，NCCL 头文件取自容器的 PCCL wrapper。测试运行于各版本各自的 `libtransformer_engine.so`。新工作树根目录中的核心库也已更新为最终版，并从该目录再次运行两份完整 UT。824 个跳过项中，576 项为原地跨 dtype，192 项为原套件主动跳过的 FP16/BF16 互转，56 项受 MXFP8 设备能力限制。
+
+```bash
+export NVTE_FRAMEWORK=pytorch NVTE_CUDA_ARCHS=90 NVTE_WITH_NCCL_EP=0
+export CPATH="/usr/local/pccl/nccl_wrapper/include:/usr/local/pccl/include:${CPATH:-}"
+export LIBRARY_PATH="/usr/local/pccl/nccl_wrapper/lib:/usr/local/pccl/lib:${LIBRARY_PATH:-}"
+export NVTE_BUILD_MAX_JOBS=24 MAX_JOBS=24
+python setup.py build_ext --inplace
+python -m pytest -q -rs tests/pytorch/test_multi_tensor.py tests/pytorch/test_fused_optimizer.py
+PYTHONPATH=. python benchmarks/multi_tensor/check_consumers.py --timing
+PYTHONPATH=. CUDA_LAUNCH_BLOCKING=1 acu --profile-from-start off --set full \
+  -k 'regex:multi_tensor_apply_kernel' -c 5 -o consumers.acurep \
+  python benchmarks/multi_tensor/check_consumers.py --profile
+```
+
+本次有效原始报告在新工作树的 `build/multi-tensor-evidence` 中。五个 Scale 阶段目录 `base/host/vector/tile/shared` 各含 6 份 ACU 报告；`consumers/` 含 5 份多算子报告，每份包含上表算子和 device-scale 入口共 5 个 kernel。共 35 份有效报告、55 次 kernel 采集。原始基线 UT 日志保留了修正参考实现之前的 101 个失败，均来自同一二次幂参考计算。

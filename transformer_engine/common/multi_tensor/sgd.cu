@@ -34,7 +34,7 @@ namespace multi_tensor_sgd {
  * wd_after_momentum : apply weight decay _after_ momentum instead of before
  **/
 template <int N, typename T_grad, typename T_weight>
-struct SGDFunctor {
+struct SGDFunctor : RechunkableFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int* noop_gmem,
                                              TensorListMetadata<N>& tl,  // NOLINT(*)
                                              float wd, float momentum, float dampening, float lr,

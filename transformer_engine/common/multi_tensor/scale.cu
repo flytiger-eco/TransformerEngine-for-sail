@@ -10,7 +10,6 @@
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
 
-#include <algorithm>
 #include <iostream>
 #include <sstream>
 
@@ -106,7 +105,7 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
 }
 
 template <typename in_t, typename out_t>
-struct ScaleFunctor {
+struct ScaleFunctor : RechunkableFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *is_infinite_gmem,
                                              TensorListMetadata<2> &tl,  // NOLINT(*)
                                              float scale) {
@@ -115,7 +114,7 @@ struct ScaleFunctor {
 };
 
 template <typename in_t, typename out_t>
-struct ScalePtrFunctor {
+struct ScalePtrFunctor : RechunkableFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *is_infinite_gmem,
                                              TensorListMetadata<2> &tl,  // NOLINT(*)
                                              float *scale_ptr) {
@@ -123,31 +122,9 @@ struct ScalePtrFunctor {
   }
 };
 
-// Short lists can leave a large chunk on just one block. Size the tile so
-// the entire list still fits in one launch, even if all tensors are as large
-// as the longest. Reductions use their caller-provided chunk layout.
-static int scale_chunk_size(int requested, const std::vector<Tensor *> &inputs) {
-  constexpr size_t tile = BLOCK_SIZE * ILP;
-  constexpr size_t target_blocks = depth_to_max_blocks[1] / 2;
-  if (requested <= static_cast<int>(tile) || inputs.empty() ||
-      inputs.size() >= depth_to_max_tensors[1]) {
-    return requested;
-  }
-  const size_t blocks_per_tensor = target_blocks / inputs.size();
-  size_t largest = 0;
-  for (const auto *input : inputs) {
-    largest = std::max(largest, input->numel());
-    if (largest >= blocks_per_tensor * requested) return requested;
-  }
-  const size_t elements_per_tile_group = blocks_per_tensor * tile;
-  const size_t tiles = (largest + elements_per_tile_group - 1) / elements_per_tile_group;
-  return std::min<size_t>(requested, std::max<size_t>(1, tiles) * tile);
-}
-
 void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
                              std::vector<std::vector<Tensor *>> tensor_lists, float scale,
                              cudaStream_t stream) {
-  chunk_size = scale_chunk_size(chunk_size, tensor_lists[0]);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -160,7 +137,6 @@ void multi_tensor_scale_cuda(int chunk_size, Tensor is_infinite,
 void multi_tensor_scale_tensor_cuda(int chunk_size, Tensor is_infinite,
                                     std::vector<std::vector<Tensor *>> tensor_lists, float *scale,
                                     cudaStream_t stream) {
-  chunk_size = scale_chunk_size(chunk_size, tensor_lists[0]);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), p_in_type,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(

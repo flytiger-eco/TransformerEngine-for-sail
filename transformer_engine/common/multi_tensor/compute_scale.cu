@@ -23,7 +23,7 @@ namespace multi_tensor_compute_scale {
 
 #define BLOCK_SIZE 256
 
-struct ComputeScaleAndScaleInvFunctor {
+struct ComputeScaleAndScaleInvFunctor : RechunkableFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<3> &tl,  // NOLINT(*)
                                              float max_fp8, bool force_pow_2_scales,
