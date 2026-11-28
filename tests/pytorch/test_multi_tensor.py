@@ -27,6 +27,43 @@ appliers = [MultiTensorApply(2048 * 32), MultiTensorApply(333), MultiTensorApply
 mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
 
 
+@pytest.mark.parametrize("in_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("offsets", [(0, 0), (1, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("chunk", [333, 2048])
+def test_scale_chunk_boundaries(in_dtype, out_dtype, offsets, chunk):
+    # A storage guard on either side detects writes past the logical view.
+    inputs, outputs, buffers = [], [], []
+    for size in (1, 2, 3, chunk - 1, chunk, chunk + 1, 2 * chunk + 2, 2 * chunk + 3):
+        data = torch.arange(size + 8, device="cuda").remainder(127).sub(63).to(in_dtype)
+        buf = torch.full((size + 8,), -97, device="cuda", dtype=out_dtype)
+        inputs.append(data[4 + offsets[0] : 4 + offsets[0] + size])
+        outputs.append(buf[4 + offsets[1] : 4 + offsets[1] + size])
+        buffers.append(buf)
+
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    applier = MultiTensorApply(chunk)
+    for op, scale in (
+        (tex.multi_tensor_scale, -0.75),
+        (tex.multi_tensor_scale_tensor, torch.tensor(-0.75, device="cuda")),
+    ):
+        for special in (None, float("nan"), float("inf")):
+            if special is not None:
+                inputs[-1][-1] = special
+            flag.zero_()
+            for buf in buffers:
+                buf.fill_(-97)
+            applier(op, flag, [inputs, outputs], scale)
+            assert flag.item() == int(special is not None)
+            for x, y, buf in zip(inputs, outputs, buffers):
+                expected = (x.float() * -0.75).to(out_dtype)
+                torch.testing.assert_close(y, expected, atol=0, rtol=0, equal_nan=True)
+                start = y.storage_offset()
+                assert torch.all(buf[:start] == -97)
+                assert torch.all(buf[start + y.numel() :] == -97)
+        inputs[-1][-1] = 1
+
+
 @pytest.mark.parametrize("input_size_pair", input_size_pairs)
 @pytest.mark.parametrize("applier", appliers)
 @pytest.mark.parametrize("repeat", [1, 55])
