@@ -1,0 +1,28 @@
+# MultiTensorApply 在 ZW-M890P 上的执行与测量
+
+基线为 `origin/v2.18-SAIL` 的 `a56ba8ba`。实验使用 ZW-M890P、CUDA 13.0 兼容 SDK、ACU v2.2.1_20261030 和 PPU PyTorch 2.10.0。各版从同一工作树构建，保留独立的核心库，以便逐版重跑。
+
+## 执行流程
+
+1. PyTorch 的 `MultiTensorApply` 取出 DTensor 的本地分片，校验列表长度，按第一列的有效槽位同步过滤空张量。默认 chunk 为 65,536 个元素。C++ 扩展把 ATen 张量包装成 TE 句柄，在当前 CUDA stream 上调用 C API。
+2. C API 把句柄转换为按角色排列的指针列表。各算子选择 dtype 对应的 functor，然后调用公共模板。Host 把张量地址、元素数、block 对应的张量槽位和 chunk 序号写入按值传给 kernel 的元数据。
+3. 每个 block 处理一个 chunk。一批最多 320 个 block，张量个数还受列表深度限制，深度 1 到 6 的上限依次为 110、64、48、36、30、24。单个张量跨批时，其地址、大小及可选的 FP8 信息移到下一批的首槽，chunk 序号继续递增。
+4. Scale 按元素乘以标量或 device 上的缩放值，并在输入出现非有限值时置位。L2 和 Unscale L2 先分块归约，再由 cleanup 汇总，输出缓冲区的布局依赖 320 个 block 上限。ComputeScale 处理 amax 和量化尺度。Adam、SGD 更新参数与状态，部分 Adam 路径还携带 master weight 或 FP8 元数据。
+
+## 对照方法
+
+`scale_bench.cpp` 直接调用生产 C API。它在计时前创建句柄、填充变化的有限数值并预热五次。在 31 批、每批五次提交中分别取批中位数。计时从第一次提交开始，`submit_us` 截至最后一次 API 返回，`elapsed_us` 截至设备同步完成，均换算为每次调用的微秒数。该口径包含 host 打包和 launch，不包含 Python 包装。重复使用缓冲区，缓存状态与训练负载可能不同。
+
+在工作树根目录执行下列命令。第二个参数使用尚不存在的目录，父目录需已创建。先按环境要求取得空闲卡的 profiling 计数器。脚本对六个单次 launch 的形状分别跳过五次预热，采集第六次匹配 kernel 的 ACU full 报告和原始 CSV。对多次 launch 的边界形状用同步计时覆盖整个调用。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 taskset -c 100 bash benchmarks/multi_tensor/profile_scale.sh \
+  /path/to/built/core-library-directory build/multi-tensor-evidence/base
+python -m pytest -q tests/pytorch/test_multi_tensor.py tests/pytorch/test_fused_optimizer.py
+```
+
+## 基线精度校准
+
+原始 UT 在 `force_pow_2_scales=True`、epsilon 为零时报告精确比较失败。固定随机种子 314，用 600,000 个 amax 对照 CPU FP64 除法并舍入到 FP32，基线 kernel 的 scale、scale_inv 在普通和二次幂两种模式均逐元素一致。PPU 上 FP32 `ldexp(1, 17)` 却产生 131071.9921875，数学值为 131072。遍历正常 FP32 的指数范围 −126 到 127，用 FP64 执行 ldexp 再转为 FP32，254 个结果均与 CPU 一致。
+
+参考实现据此改用 FP64 重建二次幂，再转回原 dtype。原 UT 的零容差和 kernel 数学逻辑均保留。用基线二进制重新运行整个 `test_multi_tensor.py`，结果为 1968 passed、822 skipped。跳过项包括原套件显式跳过的 dtype／原地组合和设备能力条件。
