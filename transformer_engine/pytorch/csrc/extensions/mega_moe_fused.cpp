@@ -205,10 +205,11 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
 }  // namespace
 
 // Internal entry point. route/expert come from the collectively validated router.
-static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &route,
-                           const Tensor &expert, const Weights &peers, int rank, int capacity,
-                           bool pull, bool transpose, bool scatter_only, int topk,
-                           const std::optional<Tensor> &links) {
+static rtc::MegaMoETrainArgs train_args(const Tensor &a, const Weights &w, const Tensor &route,
+                                       const Tensor &expert, const Weights &peers, int rank,
+                                       int capacity, bool pull, bool transpose,
+                                       bool scatter_only, int topk,
+                                       const std::optional<Tensor> &links) {
   TORCH_CHECK(topk == 6 || topk == 8, "Unsupported MegaMoE training top-k");
   TORCH_CHECK(!scatter_only || !pull, "Scatter-only mode needs a return operation");
   TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.dim() == 2 &&
@@ -218,7 +219,6 @@ static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &rout
                   (peers.size() == 8 || peers.size() == rtc::MegaMoETrainArgs::kMaxPeers) &&
                   capacity > 0 && a.size(0) <= INT_MAX && a.size(1) > 0 && a.size(1) <= INT_MAX,
               "Invalid MegaMoE training operands");
-  c10::cuda::CUDAGuard guard(a.device());
   TORCH_CHECK(route.device() == a.device() && route.is_contiguous() &&
                   route.scalar_type() == at::kLong && expert.device() == a.device() &&
                   expert.is_contiguous() && expert.scalar_type() == at::kInt &&
@@ -248,10 +248,7 @@ static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &rout
                 peers[r].size(1) == (pull ? p.k : p.n));
     p.peer[r] = peers[r].data_ptr();
   }
-  auto d = scatter_only ? Tensor() : at::empty({a.size(0), p.n}, a.options());
-  auto flags = at::zeros({pull ? 2 : 0}, expert.options());
   p.a = a.data_ptr();
-  p.d = scatter_only ? nullptr : d.data_ptr();
   p.route = route.data_ptr<int64_t>();
   p.expert = expert.data_ptr<int>();
   if (links) {
@@ -261,12 +258,62 @@ static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &rout
                 "Invalid source-token fanout");
     p.links = links->data_ptr<int>();
   }
+  return p;
+}
+
+static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &route,
+                           const Tensor &expert, const Weights &peers, int rank, int capacity,
+                           bool pull, bool transpose, bool scatter_only, int topk,
+                           const std::optional<Tensor> &links) {
+  auto p = train_args(a, w, route, expert, peers, rank, capacity, pull, transpose, scatter_only,
+                      topk, links);
+  c10::cuda::CUDAGuard guard(a.device());
+  auto d = scatter_only ? Tensor() : at::empty({a.size(0), p.n}, a.options());
+  auto flags = at::zeros({pull ? 2 : 0}, expert.options());
+  p.d = scatter_only ? nullptr : d.data_ptr();
   p.ready = flags.data_ptr<int>();
   rtc::mega_moe_train_linear(p, pull, transpose, at::cuda::getCurrentCUDAStream());
   return d;
 }
 
+// FC1 pull with the activation computed inside the paired-B epilogue.
+static std::tuple<Tensor, Tensor, Tensor> train_fc1(
+    const Tensor &a, const Weights &w, const Tensor &route, const Tensor &expert,
+    const Weights &peers, int rank, int capacity, const Tensor &prob, int topk,
+    const std::optional<Tensor> &links, bool mask_padding, bool save_raw) {
+  auto p = train_args(a, w, route, expert, peers, rank, capacity, true, true, false, topk, links);
+  TORCH_CHECK(prob.device() == a.device() && prob.scalar_type() == at::kFloat &&
+                  prob.is_contiguous() && prob.dim() == 1 && prob.numel() == a.size(0),
+              "FC1 probability must be contiguous FP32 with one value per owner row");
+  TORCH_CHECK(p.n % 512 == 0, "FC1 activation needs paired N columns");
+  if (mask_padding) {
+    TORCH_CHECK(static_cast<const int64_t *>(p.route) != nullptr &&
+                    route.numel() == a.size(0),
+                "Masked FC1 activation needs owner routes");
+  }
+  c10::cuda::CUDAGuard guard(a.device());
+  auto z = at::empty({a.size(0), p.n}, a.options());
+  auto raw = save_raw ? at::empty({a.size(0), p.n / 2}, a.options().dtype(at::kFloat))
+                      : at::empty({0}, a.options().dtype(at::kFloat));
+  auto y = at::empty({a.size(0), p.n / 2}, a.options());
+  auto flags = at::zeros({2}, expert.options());
+  p.d = z.data_ptr();
+  p.prob = prob.data_ptr<float>();
+  p.raw = save_raw ? raw.data_ptr<float>() : nullptr;
+  p.y = y.data_ptr();
+  p.mask_padding = mask_padding ? 1 : 0;
+  p.ready = flags.data_ptr<int>();
+  rtc::mega_moe_train_linear(p, true, true, at::cuda::getCurrentCUDAStream());
+  return {z, raw, y};
+}
+
 void init_mega_moe_fused_bindings(pybind11::module &m) {
+  m.def("_mega_moe_train_fc1", &train_fc1, pybind11::arg("a"), pybind11::arg("w"),
+        pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
+        pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("prob"),
+        pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
+        pybind11::arg("mask_padding") = false, pybind11::arg("save_raw") = false,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_mega_moe_train_linear", &train_linear, pybind11::arg("a"), pybind11::arg("w"),
         pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("pull"),
