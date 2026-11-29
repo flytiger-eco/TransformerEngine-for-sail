@@ -44,8 +44,10 @@ def scale_from_amax_tensor(
         exp = exp - 1
         # No subnormals and zero.
         assert (exp > -127).all()
-        unity = torch.tensor([1.0], device=exp.device)
-        torch.ldexp(unity, exp, out=scale)
+        # Some PPU FP32 ldexp results are one ULP below the exact power of two.
+        # Round the FP64 reference once to the output dtype before comparing.
+        unity = torch.tensor([1.0], dtype=torch.float64, device=exp.device)
+        scale = torch.ldexp(unity, exp).to(scale.dtype)
         # Case where amax is inf. The frexp, ldexp logic changes 0.0 scales
         # Return 0.0 for 0.0 scale for consistency with non-pow2 scale
         # calculation.
