@@ -355,11 +355,135 @@ def check_training_tile_tails(rank, device):
         print("EP8 tuned-width tile tails relative L2", drift.tolist(), flush=True)
 
 
+@torch.enable_grad()
+def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
+    """Real old-linear/Triton versus fused RTC, including saved hooks and EP8 backward."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch import _mega_moe_train as train
+
+    group = dist.group.WORLD
+    gen = torch.Generator(device=device).manual_seed(87141 + rank)
+    w1 = [
+        (torch.randn((2 * intermediate, hidden), device=device, generator=gen) / hidden**0.5)
+        .bfloat16()
+        .requires_grad_()
+        for _ in range(2)
+    ]
+    w2 = [
+        (torch.randn((hidden, intermediate), device=device, generator=gen) / intermediate**0.5)
+        .bfloat16()
+        .requires_grad_()
+        for _ in range(2)
+    ]
+    real_fc1, reference_activation = train.tex._mega_moe_train_fc1, train._save_activation
+
+    def old_fc1(
+        a, w, route, expert, peers, rank, capacity, prob, topk=8, links=None, mask_padding=False
+    ):
+        z = train.tex._mega_moe_train_linear(
+            a, w, route, expert, peers, rank, capacity, True, True, topk=topk, links=links
+        )
+        y = a.new_empty((a.size(0), w[0].size(0) // 2))
+        raw = prob.new_empty((0,))
+        reference_activation(z, prob, None, y, route if mask_padding else None)
+        return z, raw, y
+
+    streams = [torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)]
+    cases = []
+    for step in range(2):
+        minimum = 1024 if topk == 6 else 2048
+        tokens = 0 if step and rank == 2 else minimum + 3 + rank
+        x = torch.randn((tokens, hidden), device=device, generator=gen).bfloat16().requires_grad_()
+        ids = torch.randint(
+            topk if step else 16, (tokens, topk), device=device, generator=gen, dtype=torch.int32
+        )
+        ids[::11, 1] = ids[::11, 0]
+        ids[::13, 3] = -1
+        probs = torch.rand((tokens, topk), device=device, generator=gen)
+        probs[::7, 4] = 0
+        probs.requires_grad_()
+        dy = torch.randn((hidden, tokens), device=device, generator=gen).bfloat16().T
+        params = (x, probs, *w1, *w2)
+        outputs, saved = [], []
+        for arm, stream in enumerate(streams):
+            stream.wait_stream(torch.cuda.current_stream(device))
+            tensors = []
+
+            def pack(tensor):
+                # Actually exercise saved_tensors_hooks, with storage independent
+                # of the reusable peer buffers and the other forward's graph.
+                value = tensor.detach().clone()
+                tensors.append(value)
+                return value
+
+            with torch.cuda.stream(stream), torch.autograd.graph.saved_tensors_hooks(
+                pack, lambda tensor: tensor
+            ), patch.object(
+                train.tex, "_mega_moe_train_fc1", side_effect=old_fc1 if arm == 0 else real_fc1
+            ) as dispatch:
+                if arm == 0:
+                    output = te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+                else:
+                    # A candidate that silently invokes the independent activation
+                    # or generic fallback must fail this check, not report success.
+                    with patch.object(
+                        train,
+                        "_save_activation",
+                        side_effect=AssertionError("Unfused activation executed"),
+                    ):
+                        output = te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+                assert output.requires_grad and output.grad_fn is not None
+                assert dispatch.call_count == 1
+                assert len(tensors) == 9 + len(w1) + len(w2)
+                outputs.append(output)
+                saved.append(tensors[:3])  # packed, z, BF16 y
+        cases.append((params, ids, dy, outputs, saved))
+
+    # All forwards finish before checking values. The two original graphs stay
+    # live across the second routing generation and backward runs in reverse order.
+    torch.cuda.synchronize(device)
+    failed = torch.zeros((), device=device, dtype=torch.int32)
+
+    def exact(actual, expected, bits=False):
+        if bits:
+            dtype = torch.int32 if actual.dtype == torch.float32 else torch.int16
+            actual, expected = actual.view(dtype), expected.view(dtype)
+        if not torch.equal(actual, expected):
+            failed.fill_(1)
+
+    for params, ids, dy, outputs, saved in reversed(cases):
+        exact(outputs[1], outputs[0], bits=True)
+        for actual, expected in zip(saved[1], saved[0]):
+            exact(actual, expected, bits=True)
+        gradients = []
+        for output, stream in zip(outputs, streams):
+            with torch.cuda.stream(stream):
+                gradients.append(torch.autograd.grad(output, params, dy))
+        torch.cuda.synchronize(device)
+        for actual, expected in zip(gradients[1], gradients[0]):
+            exact(actual, expected)
+        dp = gradients[1][1]
+        if torch.count_nonzero(dp[ids == -1]):
+            failed.fill_(1)
+        valid_zero = (ids >= 0) & (params[1] == 0)
+        if valid_zero.any() and not torch.count_nonzero(dp[valid_zero]):
+            failed.fill_(1)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    assert not failed.item(), (hidden, intermediate, topk, "FC1/saved/backward mismatch")
+    if not rank:
+        print(
+            f"EP8 FC1 epilogue H={hidden} I={intermediate} topk={topk}: "
+            "z/raw/y, dx/dp/dw1/dw2, hooks/streams/reverse backward exact",
+            flush=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--require-fused", action="store_true")
     parser.add_argument("--training", action="store_true")
+    parser.add_argument("--fc1-epilogue", action="store_true")
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", rank)
@@ -368,6 +492,16 @@ def main():
     torch.set_float32_matmul_precision("highest")
     dist.init_process_group("nccl", device_id=device)
     assert dist.get_world_size() == 8
+    if args.fc1_epilogue:
+        # Wider shapes (2304/3072) take the public fallback in this test layout and
+        # are covered by the upstream masked/full-size checks.
+        for hidden, intermediate in ((512, 256), (2048, 512)):
+            for topk in (6, 8):
+                check_fc1_epilogue(rank, device, hidden, intermediate, topk)
+        dist.destroy_process_group()
+        if not rank:
+            print("EP8 FC1 activation epilogue checks passed", flush=True)
+        return
     if args.training:
         check_admission(rank, device)
         for width in (256, 768):
@@ -465,7 +599,7 @@ def main():
         print("EP8 fused edge checks passed (7 cases)", flush=True)
 
 
-def run_eight_ranks(training):
+def run_eight_ranks(training, fc1_epilogue=False):
     if training:
         pytest.importorskip("triton")
     if not torch.cuda.is_available() or torch.cuda.device_count() < 8:
@@ -505,18 +639,23 @@ def run_eight_ranks(training):
             str(Path(__file__).resolve()),
             "--require-fused",
             *(["--training"] if training else []),
+            *(["--fc1-epilogue"] if fc1_epilogue else []),
         ],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=650 if training else 420,
+        timeout=650 if training else (3600 if fc1_epilogue else 420),
     )
     assert result.returncode == 0, result.stdout
     message = (
-        "EP8 saved-activation gradient checks passed"
-        if training
-        else "EP8 fused edge checks passed (7 cases)"
+        "EP8 FC1 activation epilogue checks passed"
+        if fc1_epilogue
+        else (
+            "EP8 saved-activation gradient checks passed"
+            if training
+            else "EP8 fused edge checks passed (7 cases)"
+        )
     )
     assert message in result.stdout, result.stdout
 
@@ -536,6 +675,10 @@ def test_fused_ep8_top8_forward():
 
 def test_fused_ep8_top8_training():
     run_eight_ranks(training=True)
+
+
+def test_fused_ep8_fc1_activation_epilogue():
+    run_eight_ranks(training=False, fc1_epilogue=True)
 
 
 if __name__ == "__main__":

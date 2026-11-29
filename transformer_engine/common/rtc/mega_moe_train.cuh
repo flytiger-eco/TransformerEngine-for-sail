@@ -9,6 +9,35 @@
 #include "mega_moe_fused_args.h"
 #include "mega_moe_fused_protocol.cuh"
 
+
+#if TRAIN_ACTIVATION
+namespace cute {
+
+struct MegaMoETrainPairedBLoad {};
+template <>
+struct Copy_Traits<MegaMoETrainPairedBLoad>
+    : Copy_Traits<PPU0015_AIU_LOAD<Int<256 * 64 * 16>, cutlass::bfloat16_t, false, 256, 64, true>> {
+  template <class TS, class LS, class TD, class LD>
+  CUTE_DEVICE friend void copy_unpack(Copy_Traits const &, Tensor<TS, LS> const &src,
+                                      Tensor<TD, LD> &dst) {
+    auto *out = raw_pointer_cast(dst.data());
+    auto const *input = src.data().ptr_.get();
+    auto c = src.data().coord_;
+    const int k = get<0>(c), n = get<1>(c) / 2;
+    auto const *base = static_cast<const cutlass::bfloat16_t *>(input) + size_t(n) * TRAIN_K;
+    constexpr uint64_t row = uint64_t(sizeof(cutlass::bfloat16_t)) * TRAIN_K;
+    constexpr uint64_t part = uint64_t(TRAIN_N / 2) * row;
+    asm volatile(
+        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
+        "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;" ::"r"(out),
+        "l"(base), "r"(TRAIN_K), "r"(128), "r"(2), "r"(64), "r"(128), "r"(2),
+        "l"(row), "l"(part), "r"(k), "r"(0), "r"(0), "r"(0));
+  }
+};
+}  // namespace cute
+#endif
+
+
 namespace {
 using namespace transformer_engine::rtc;
 using B = cutlass::bfloat16_t;
@@ -18,6 +47,94 @@ using Gemm =
     cutlass::gemm::kernel::NvteNativeGrouped<Traits::CollectiveMainloop, Traits::CollectiveEpilogue,
                                              false, TRAIN_N, TRAIN_K>;
 static_assert(Gemm::MaxThreadsPerBlock == 512 && Gemm::SharedStorageSize == 196608);
+#if TRAIN_ACTIVATION
+static_assert(TRAIN_PULL && NVTE_GG_TRANS_B && !TRAIN_SCATTER_ONLY);
+static_assert(TRAIN_N % 256 == 0 && TRAIN_K % 256 == 0);
+using NormalMainloop = Traits::CollectiveMainloop;
+using NormalBCopy = NormalMainloop::GmemTiledCopyB;
+using PairedBCopy = cute::TiledCopy<cute::Copy_Atom<cute::MegaMoETrainPairedBLoad, B>,
+                                   NormalBCopy::TiledLayout_TV, NormalBCopy::Tiler_MN>;
+using ActivationMainloop = cutlass::gemm::collective::CollectiveMma<
+    NormalMainloop::ArchTag, NormalMainloop::DispatchPolicy, NormalMainloop::TileShape,
+    NormalMainloop::ElementA, NormalMainloop::StrideA, NormalMainloop::ElementB,
+    NormalMainloop::StrideB, NormalMainloop::TiledMma, NormalMainloop::GmemTiledCopyA,
+    NormalMainloop::SmemLayoutAtomA, NormalMainloop::SmemCopyAtomA, NormalMainloop::TransformA,
+    PairedBCopy, NormalMainloop::SmemLayoutAtomB, NormalMainloop::SmemCopyAtomB,
+    NormalMainloop::TransformB>;
+static_assert(sizeof(ActivationMainloop::SharedStorage) == 196608);
+static_assert(cute::size(ActivationMainloop::TiledMma{}) == 512);
+static_assert(cute::size<0>(ActivationMainloop::TileShape{}) == 256 &&
+              cute::size<1>(ActivationMainloop::TileShape{}) == 256 &&
+              cute::size<2>(ActivationMainloop::TileShape{}) == 64 &&
+              ActivationMainloop::DispatchPolicy::Stages == 3);
+
+// Match Triton's div.full semantics at the FP32 underflow boundary.
+__device__ __forceinline__ float training_sigmoid(float gate) {
+  const float exponent = __fmul_rn(-gate, 1.4426950408889634f);
+  const float denominator = __fadd_rn(1.f, __exp2f(exponent));
+  float result;
+  asm("ppu.div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(1.f), "f"(denominator));
+  return result;
+}
+
+struct ActivationEpilogue {
+  template <class Acc, class Mma, class Shape>
+  CUTLASS_DEVICE static void store(const MegaMoETrainArgs &p, int start, int column,
+                                   const Acc &acc, Mma mma, Shape shape, int tid) {
+    using namespace cute;
+    constexpr int intermediate = TRAIN_N / 2;
+    static_assert(decltype(size(acc))::value == 128);
+    auto ident = make_identity_tensor(take<0, 2>(shape));
+    auto coords = mma.get_thread_slice(tid).partition_C(ident);
+    auto *z = static_cast<B *>(p.d) + int64_t(start) * TRAIN_N + column * 128;
+    auto *raw = p.raw + int64_t(start) * intermediate + column * 128;
+    auto *y = static_cast<B *>(p.y) + int64_t(start) * intermediate + column * 128;
+    CUTLASS_PRAGMA_UNROLL
+    for (int row = 0; row < 8; ++row) {
+      const int first = (row / 2) * 8 + (row % 2) * 2;
+      const int r = get<0>(coords(first));
+      const float prob = __ldbl(p.prob + start + r);
+      CUTLASS_PRAGMA_UNROLL
+      for (int pair = 0; pair < 4; ++pair) {
+        const int j = first + (pair / 2) * 32 + (pair % 2) * 4;
+        const int c = get<1>(coords(j));
+        cutlass::Array<float, 2> gate_acc, up_acc;
+        CUTLASS_PRAGMA_UNROLL
+        for (int k = 0; k < 2; ++k) {
+          gate_acc[k] = acc(j + k);
+          up_acc[k] = acc(j + 64 + k);
+        }
+        // Same NumericArrayConverter as the linear BF16 epilogue, before
+        // activation. Never evaluate SiLU on unrounded FP32 accumulators.
+        const auto gate = cutlass::NumericArrayConverter<B, float, 2>{}(gate_acc);
+        const auto up = cutlass::NumericArrayConverter<B, float, 2>{}(up_acc);
+        cutlass::AlignedArray<B, 2> gate_out, up_out, y_out;
+        cutlass::AlignedArray<float, 2> raw_out;
+        CUTLASS_PRAGMA_UNROLL
+        for (int k = 0; k < 2; ++k) {
+          gate_out[k] = gate[k];
+          up_out[k] = up[k];
+          const float g = static_cast<float>(gate[k]), u = static_cast<float>(up[k]);
+          const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+          // Padding rows stay neutral for FC2/wgrad, matching the masked save path.
+          const bool live = !p.mask_padding ||
+                            static_cast<const int64_t *>(p.route)[start + r] >= 0;
+          // raw is only stored when requested; backward recomputes h from z otherwise.
+          raw_out[k] = live ? h : 0.f;
+          y_out[k] = B(live ? __fmul_rn(h, prob) : 0.f);
+        }
+        *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(z + int64_t(r) * TRAIN_N + c) = gate_out;
+        *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(
+            z + int64_t(r) * TRAIN_N + intermediate + c) = up_out;
+        if (p.raw != nullptr)
+          *reinterpret_cast<cutlass::AlignedArray<float, 2> *>(
+              raw + int64_t(r) * intermediate + c) = raw_out;
+        *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(y + int64_t(r) * intermediate + c) = y_out;
+      }
+    }
+  }
+};
+#endif
 
 #ifndef TRAIN_SCATTER_ONLY
 #define TRAIN_SCATTER_ONLY 0
@@ -198,6 +315,37 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
   __syncthreads();
 }
 
+
+#if TRAIN_ACTIVATION
+__device__ __forceinline__ void project_activation_tile(const MegaMoETrainArgs &p, int tile,
+                                                        int column, char *smem) {
+  using namespace cute;
+  using Mainloop = ActivationMainloop;
+  using Shape = Mainloop::TileShape;
+  const int start = tile * 256;
+  const auto *x = static_cast<const B *>(p.a) + int64_t(start) * TRAIN_K;
+  const auto *weight = static_cast<const B *>(p.weight[p.expert[tile]]);
+  auto da = Gemm::template packed_stride<typename Mainloop::InternalStrideA>(256, TRAIN_K);
+  auto db = Gemm::template packed_stride<typename Mainloop::InternalStrideB>(TRAIN_N, TRAIN_K);
+  auto a = make_tensor(make_gmem_ptr(x), make_shape(Int<256>{}, Int<TRAIN_K>{}), da);
+  auto b = make_tensor(make_gmem_ptr(weight), make_shape(Int<TRAIN_N>{}, Int<TRAIN_K>{}), db);
+  auto coordinate = make_coord(0, column, _, 0);
+  auto ga = local_tile(make_mix_tensor_like(a), Shape{}, take<0, 3>(coordinate),
+                       Step<_1, Underscore, _1>{});
+  auto gb = local_tile(make_mix_tensor_like(b), Shape{}, take<0, 3>(coordinate),
+                       Step<Underscore, _1, _1>{});
+  typename Mainloop::TiledMma mma;
+  auto acc = partition_fragment_C(mma, take<0, 2>(Shape{}));
+  clear(acc);
+  Mainloop mainloop(make_shape(256, TRAIN_N, TRAIN_K), da, db);
+  mainloop(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), Int<TRAIN_K / 64>{},
+           make_coord(256, TRAIN_N - column * 256, 0), static_cast<int>(threadIdx.x), smem);
+  cp_async_wait<0>();
+  __syncthreads();
+  ActivationEpilogue::store(p, start, column, acc, mma, Shape{}, static_cast<int>(threadIdx.x));
+  __syncthreads();
+}
+#endif
 __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, int ctas, int first,
                                           int end) {
   constexpr int segments = TRAIN_K / 256;
@@ -238,10 +386,14 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
         column = (index / (m_group * n_group)) * n_group + index % n_group;
       }
     }
+#if TRAIN_ACTIVATION
+    project_activation_tile(p, tile, column, smem);
+#else
     const auto *x = static_cast<const B *>(p.a) + int64_t(tile) * 256 * TRAIN_K;
     const auto *weight = static_cast<const B *>(p.weight[p.expert[tile]]);
     auto *out = static_cast<B *>(p.d) + int64_t(tile) * 256 * TRAIN_N;
     project_full_tile(x, weight, out, column, smem);
+#endif
   }
 }
 
