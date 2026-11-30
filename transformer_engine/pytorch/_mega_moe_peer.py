@@ -53,6 +53,8 @@ class _Workspace:
         self.training_supported = False
         self.fused = None
         self.grad_stream = None
+        self.training_w2_stream = None
+        self.training_d1_stream = None
         self.grad_ready = None
         self.device = None
         self.allocation_status = None

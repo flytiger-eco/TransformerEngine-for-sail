@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
@@ -89,6 +90,40 @@ void mega_moe_peer_forward(const MegaMoEProblem &p, const void *peers, const voi
   launch(p.fp16, "nvte_mega_moe_peer_fc2", false, route_tiles(p, p.hidden), stream, activation,
          p.offsets, p.weights, peers, routes, p.rows, p.hidden, p.intermediate, p.experts, world,
          max_tokens, max_slots);
+}
+
+void mega_moe_wgrad_with_tail(const MegaMoEGradArgs &w2, const MegaMoEGradArgs *w1,
+                              cudaStream_t stream) {
+  NVTE_CHECK(cuda::sm_count() == 39, "Deferred W2 requires 39 compute units");
+  auto &manager = KernelManager::instance();
+  const std::string name = w1 ? "nvte_mega_moe_w1_w2_tail" : "nvte_mega_moe_w2_prefix";
+  static std::mutex mutex;
+  static std::set<std::pair<int, std::string>> configured;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto key = std::make_pair(cuda::current_device(), name);
+    if (!configured.count(key)) {
+      auto options = grouped_gemm_rtc::actlize_compiler_options();
+      options.insert(
+          options.end(),
+          {"-DNVTE_GG_ARCH=89", "-DNVTE_GG_N_EXPAND=0", "-DNVTE_GG_TRANS_A=1",
+           "-DNVTE_GG_TRANS_B=0", "-DNVTE_GG_OUT_FP32=0", "-DNVTE_MOE_FP16=0",
+           "-DNVTE_GG_COMMON_K=0", "-DNVTE_MOE_WEIGHT_ROWS=2048", "-DNVTE_MOE_FOUR_COLUMNS=0",
+           "-DNVTE_MOE_DENSE_WGRAD=0", "-DNVTE_MOE_WGRAD_M128=0", "-DNVTE_MOE_COMMON_N=512",
+           "-DNVTE_MOE_COMMON_K=0", "-DNVTE_MOE_DIRECT_WGRAD=1",
+           w1 ? "-DNVTE_MOE_DEFER_W2=2" : "-DNVTE_MOE_DEFER_W2=1"});
+      manager.compile(name, name, string_code_mega_moe_backward_gemm_cu,
+                      "mega_moe_backward_gemm.cu", options,
+                      {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"}});
+      manager.set_function_attribute(name, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 196608);
+      configured.insert(key);
+    }
+  }
+  if (w1) {
+    manager.launch(name, 39, 512, 196608, stream, *w1, w2);
+  } else {
+    manager.launch(name, 39, 512, 196608, stream, w2);
+  }
 }
 
 void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16, bool fp32_out,
