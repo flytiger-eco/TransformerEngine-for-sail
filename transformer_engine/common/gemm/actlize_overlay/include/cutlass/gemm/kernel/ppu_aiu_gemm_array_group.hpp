@@ -354,7 +354,31 @@ public:
     using X = Underscore;
 
     TileScheduler scheduler{params.scheduler};
+#if defined(NVTE_GG_INDEXED_WGRAD) && NVTE_GG_INDEXED_WGRAD
+    // The launcher verified common positive M/N. K and tensor pointers remain per expert.
+    auto first_shape = params.problem_shape.get_problem_shape(0);
+    const uint64_t mt = cute::ceil_div(uint64_t(get<0>(first_shape)), uint64_t(size<0>(TileShape{})));
+    const uint64_t nt = cute::ceil_div(uint64_t(get<1>(first_shape)), uint64_t(size<1>(TileShape{})));
+    const uint64_t per_group = mt * nt;
+    uint64_t task = blockIdx.x + uint64_t(gridDim.x) * blockIdx.y;
+    const uint64_t workers = uint64_t(gridDim.x) * gridDim.y;
+    auto indexed_work = [&]() {
+      typename TileScheduler::WorkTileInfo work{};
+      const uint64_t group = task / per_group;
+      if (group < uint64_t(params.problem_shape.num_groups)) {
+        const uint64_t local = task % per_group;
+        work = {int(local / nt), int(local % nt), int(group), true};
+        task += workers;
+      }
+      return work;
+    };
+    auto work_tile_info = indexed_work();
+    if (!work_tile_info.is_valid()) return;
+    auto advance = [&]() { return indexed_work(); };
+#else
     auto work_tile_info = scheduler.get_current_work();
+    auto advance = [&]() { return fetch_next_work(work_tile_info, scheduler); };
+#endif
 
     // Preconditions
     CUTE_STATIC_ASSERT(is_static<TileShape>::value);
@@ -385,7 +409,7 @@ public:
     while (work_tile_info.is_valid()) {
 
       if (!TileScheduler::valid_warpgroup_in_work_tile(work_tile_info)) {
-        work_tile_info = fetch_next_work(work_tile_info, scheduler);
+        work_tile_info = advance();
         continue;
       }
 
@@ -461,7 +485,7 @@ public:
         );
       }
       // Get next work tile
-      work_tile_info = fetch_next_work(work_tile_info, scheduler);
+      work_tile_info = advance();
     } // Scheduler work fetch loop
   }
 };
