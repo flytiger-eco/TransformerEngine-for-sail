@@ -27,6 +27,8 @@ from transformer_engine.pytorch import (
 from transformer_engine.pytorch.attention.dot_product_attention import (
     _attention_backends,
 )
+import transformer_engine.pytorch.attention.dot_product_attention.backends as dpa_backends
+import transformer_engine.pytorch.attention.dot_product_attention.utils as dpa_utils
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionParams,
     FlashAttentionUtils,
@@ -319,34 +321,43 @@ def test_dpa_num_splits(dtype, model_configs, model):
     )
 
 
+@pytest.fixture
+def fa3_test_state(monkeypatch):
+    saved_backends = _attention_backends.copy()
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    for name, value in {
+        "NVTE_FLASH_ATTN": "1",
+        "NVTE_FLASH_ATTN_V2": "0",
+        "NVTE_FLASH_ATTN_V3": "1",
+        "NVTE_FLASH_ATTN_V4": "0",
+        "NVTE_FUSED_ATTN": "0",
+        "NVTE_UNFUSED_ATTN": "0",
+        "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    _attention_backends["backend_selection_requires_update"] = True
+    torch.use_deterministic_algorithms(False)
+    try:
+        yield
+    finally:
+        _attention_backends.clear()
+        _attention_backends.update(saved_backends)
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+
+
 @pytest.mark.skipif(not FlashAttentionUtils.v3_is_installed, reason="FlashAttention 3 is required.")
-@pytest.mark.parametrize(
-    "opt_in, head_dim, deterministic, is_training, expect_fa3",
-    [
-        pytest.param(None, 256, True, True, False, id="default-fallback"),
-        pytest.param("0", 256, True, True, False, id="explicit-fallback"),
-        pytest.param("1", 256, True, True, True, id="opt-in"),
-        pytest.param(None, 128, True, True, True, id="smaller-head-dim"),
-        pytest.param(None, 256, False, True, True, id="nondeterministic"),
-        pytest.param(None, 256, True, False, True, id="inference"),
-    ],
-)
-def test_fa3_deterministic_hdim256_backend(
-    monkeypatch, opt_in, head_dim, deterministic, is_training, expect_fa3
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (9, 0)], ids=["sm80", "sm89", "sm90"])
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize("is_training", [True, False])
+def test_fa3_deterministic_backend(
+    monkeypatch, fa3_test_state, capability, head_dim, deterministic, is_training
 ):
-    """Require explicit opt-in for FA3 deterministic training with head_dim=256."""
-    monkeypatch.setenv("NVTE_FLASH_ATTN", "1")
-    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "0")
-    monkeypatch.setenv("NVTE_FLASH_ATTN_V3", "1")
-    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
-    monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
+    """Only pre-SM90 deterministic training must fall back from FA3."""
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda: capability)
     monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1")
-    opt_in_env = "NVTE_FLASH_ATTN_V3_DETERMINISTIC_LARGE_HEAD_DIM"
-    if opt_in is None:
-        monkeypatch.delenv(opt_in_env, raising=False)
-    else:
-        monkeypatch.setenv(opt_in_env, opt_in)
-    use_flash, flash_backend, _, _, use_unfused, _ = get_attention_backend(
+    use_flash, flash_backend, use_fused, fused_backend, use_unfused, _ = get_attention_backend(
         AttentionParams(
             head_dim_qk=head_dim,
             head_dim_v=head_dim,
@@ -356,9 +367,254 @@ def test_fa3_deterministic_hdim256_backend(
             is_training=is_training,
         )
     )
+    expect_fa3 = not (deterministic and is_training and capability < (9, 0))
     assert use_flash == expect_fa3
     assert flash_backend == (FlashAttentionUtils.fa3_version if expect_fa3 else None)
+    assert not use_fused and fused_backend is None
     assert use_unfused == (not expect_fa3)
+
+
+@pytest.fixture
+def fa3_sm90(fa3_test_state, monkeypatch):
+    if device_compute_capability != (9, 0) or not FlashAttentionUtils.v3_is_installed:
+        pytest.skip("SM90 and FlashAttention 3 are required.")
+    calls = []
+
+    def spy(name, original):
+        def wrapped(*args, **kwargs):
+            calls.append((name, kwargs.copy()))
+            return original(*args, **kwargs)
+
+        return wrapped
+
+    for name in ("flash_attn_func_v3", "flash_attn_varlen_func_v3"):
+        monkeypatch.setattr(dpa_backends, name, spy(name, getattr(dpa_backends, name)))
+    return calls
+
+
+# (format, head_dim, kv_heads, query lengths, key lengths, mask, window)
+_fa3_training_cases = [
+    pytest.param(
+        ("bshd", dim, 4, (129, 129), (257, 257), "no_mask", (-1, -1)),
+        id=f"bshd-mha-d{dim}",
+    )
+    for dim in (64, 96, 128, 192, 224, 256)
+] + [
+    pytest.param(
+        ("sbhd", 64, 4, (131, 131), (131, 131), "causal", (-1, 0)),
+        id="sbhd-mha-d64-causal",
+    ),
+    pytest.param(
+        ("bshd", 96, 1, (127, 127, 127), (193, 193, 193), "no_mask", (31, 17)),
+        id="bshd-mqa-d96-local",
+    ),
+    # Unequal causal sequences require explicit bottom-right masks in TE.
+    pytest.param(
+        ("thd", 128, 2, (65, 129, 97), (129, 193, 161), "padding_causal_bottom_right", (-1, 0)),
+        id="thd-gqa-d128-causal-br",
+    ),
+    pytest.param(
+        ("sbhd", 192, 2, (129, 129), (129, 129), "causal", (63, 0)),
+        id="sbhd-gqa-d192-causal-local",
+    ),
+    pytest.param(
+        ("thd", 224, 1, (97, 65, 129), (161, 129, 193), "padding", (47, 13)),
+        id="thd-mqa-d224-local",
+    ),
+    pytest.param(
+        ("thd", 256, 2, (63, 129, 97), (129, 257, 161), "padding_causal_bottom_right", (31, 0)),
+        id="thd-gqa-d256-causal-br-local",
+    ),
+    pytest.param(
+        ("bshd", 256, 2, (128, 128), (512, 512), "no_mask", (0, 0)),
+        id="bshd-gqa-d256-single-key-window",
+    ),
+]
+
+
+def _fa3_training_inputs(dtype, case):
+    fmt, dim, kv_heads, q_lengths, kv_lengths, mask, window = case
+    generator = torch.Generator(device="cuda").manual_seed(1234)
+
+    def make_tensor(lengths, heads):
+        if fmt == "thd":
+            shape = (sum(lengths), heads, dim)
+        elif fmt == "bshd":
+            shape = (len(lengths), lengths[0], heads, dim)
+        else:
+            shape = (lengths[0], len(lengths), heads, dim)
+        return torch.randn(shape, dtype=dtype, device="cuda", generator=generator)
+
+    inputs = (
+        make_tensor(q_lengths, 4),
+        make_tensor(kv_lengths, kv_heads),
+        make_tensor(kv_lengths, kv_heads),
+    )
+    dout = torch.randn(
+        (*inputs[0].shape[:-2], 4 * dim), dtype=dtype, device="cuda", generator=generator
+    )
+    module = DotProductAttention(
+        num_attention_heads=4,
+        kv_channels=dim,
+        num_gqa_groups=kv_heads,
+        attention_dropout=0.0,
+        qkv_format=fmt,
+        attn_mask_type=mask,
+        window_size=window,
+        attention_type="self" if q_lengths == kv_lengths else "cross",
+    ).train()
+    kwargs = dict(num_splits=1, max_seqlen_q=max(q_lengths), max_seqlen_kv=max(kv_lengths))
+    if fmt == "thd":
+        for name, lengths in (("cu_seqlens_q", q_lengths), ("cu_seqlens_kv", kv_lengths)):
+            kwargs[name] = torch.tensor([0, *lengths], dtype=torch.int32, device="cuda").cumsum(
+                0, dtype=torch.int32
+            )
+        kwargs["pad_between_seqs"] = False
+    return module, inputs, dout, kwargs
+
+
+def _fa3_fp32_reference(inputs, dout, case):
+    """Independent CPU FP32 attention: no TE/FA kernels or TF32 matmuls."""
+    fmt, _, _, q_lengths, kv_lengths, mask, window = case
+    leaves = tuple(
+        x.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for x in inputs
+    )
+    if fmt == "thd":
+        batches = [
+            x.split(lengths) for x, lengths in zip(leaves, (q_lengths, kv_lengths, kv_lengths))
+        ]
+    else:
+        batches = [x.unbind(0 if fmt == "bshd" else 1) for x in leaves]
+    outputs = []
+    for q, k, v in zip(*batches):
+        k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+        v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q, k) * (q.shape[-1] ** -0.5)
+        diagonal = torch.arange(q.shape[0])[:, None]
+        if "bottom_right" in mask or "causal" not in mask:
+            diagonal = diagonal + k.shape[0] - q.shape[0]
+        keys = torch.arange(k.shape[0])[None, :]
+        allowed = torch.ones((q.shape[0], k.shape[0]), dtype=torch.bool)
+        if "causal" in mask:
+            allowed &= keys <= diagonal
+        if window[0] >= 0:
+            allowed &= keys >= diagonal - window[0]
+        if window[1] >= 0:
+            allowed &= keys <= diagonal + window[1]
+        probabilities = scores.masked_fill(~allowed, float("-inf")).softmax(-1)
+        outputs.append(torch.einsum("hqk,khd->qhd", probabilities, v))
+    output = (
+        torch.cat(outputs) if fmt == "thd" else torch.stack(outputs, dim=0 if fmt == "bshd" else 1)
+    )
+    output = output.flatten(-2)
+    grads = torch.autograd.grad(output, leaves, dout.to(device="cpu", dtype=torch.float32))
+    return tuple(x.detach().to(device=inputs[0].device) for x in (output, *grads))
+
+
+def _assert_fa3_training_dispatch(calls, case, deterministic, count):
+    assert _attention_backends["use_flash_attention"]
+    assert _attention_backends["flash_attention_backend"] == FlashAttentionUtils.fa3_version
+    assert not _attention_backends["use_fused_attention"]
+    assert not _attention_backends["use_unfused_attention"]
+    assert _attention_backends["attention_params"].is_training
+    expected_api = "flash_attn_varlen_func_v3" if case[0] == "thd" else "flash_attn_func_v3"
+    assert len(calls) == count
+    for name, kwargs in calls:
+        assert name == expected_api
+        assert kwargs["deterministic"] is deterministic
+        assert kwargs["num_splits"] == 1
+        assert tuple(kwargs["window_size"]) == case[-1]
+        assert kwargs["causal"] == ("causal" in case[-2])
+
+
+def _assert_fa3_numerics(actual, reference, dtype):
+    tol = 2e-3 if dtype == torch.float16 else 2e-2
+    for value, expected in zip(actual, reference):
+        assert value.shape == expected.shape
+        assert torch.isfinite(value).all()
+        torch.testing.assert_close(value.float(), expected, atol=tol, rtol=tol)
+
+
+def _run_fa3_training_repetitions(dtype, case, calls, deterministic=True):
+    module, data, dout, kwargs = _fa3_training_inputs(dtype, case)
+    assert module.training and module.deterministic == deterministic
+    reference = _fa3_fp32_reference(data, dout, case)
+    first = None
+    for _ in range(20):
+        inputs = tuple(x.detach().clone().requires_grad_() for x in data)
+        output = module(*inputs, **kwargs)
+        grads = torch.autograd.grad(output, inputs, dout)
+        actual = (output, *grads)
+        _assert_fa3_numerics(actual, reference, dtype)
+        if first is None:
+            first = tuple(x.detach().clone() for x in actual)
+        elif deterministic:
+            for value, expected in zip(actual, first):
+                assert torch.equal(value, expected)
+        assert all(x.grad is None for x in inputs)
+    _assert_fa3_training_dispatch(calls, case, deterministic, 20)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("case", _fa3_training_cases)
+def test_fa3_sm90_deterministic_training(fa3_sm90, dtype, case):
+    _run_fa3_training_repetitions(dtype, case, fa3_sm90)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fa3_sm90_torch_deterministic_training(fa3_sm90, monkeypatch, dtype):
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    torch.use_deterministic_algorithms(True)
+    case = ("bshd", 256, 2, (129, 129), (257, 257), "causal_bottom_right", (-1, 0))
+    _run_fa3_training_repetitions(dtype, case, fa3_sm90)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_fa3_sm90_nondeterministic_training(fa3_sm90, monkeypatch, dtype, head_dim):
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    case = ("bshd", head_dim, 2, (129, 129), (257, 257), "causal_bottom_right", (31, 0))
+    _run_fa3_training_repetitions(dtype, case, fa3_sm90, deterministic=False)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fa3_sm90_deterministic_cuda_graph(fa3_sm90, dtype):
+    case = ("bshd", 256, 2, (129, 129), (257, 257), "causal_bottom_right", (31, 0))
+    module, data, dout, kwargs = _fa3_training_inputs(dtype, case)
+    assert module.training and module.deterministic
+    reference = _fa3_fp32_reference(data, dout, case)
+    inputs = tuple(x.detach().clone().requires_grad_() for x in data)
+    output = module(*inputs, **kwargs)
+    grads = torch.autograd.grad(output, inputs, dout)
+    eager = tuple(x.detach().clone() for x in (output, *grads))
+    _assert_fa3_numerics(eager, reference, dtype)
+    del output, grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            warm_output = module(*inputs, **kwargs)
+            warm_grads = torch.autograd.grad(warm_output, inputs, dout)
+        del warm_output, warm_grads
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        graph_output = module(*inputs, **kwargs)
+        graph_grads = torch.autograd.grad(graph_output, inputs, dout)
+    torch.cuda.current_stream().wait_stream(stream)
+    for _ in range(20):
+        # Require replay to overwrite every captured result, not reuse stale gradients.
+        with torch.no_grad():
+            for value in (graph_output, *graph_grads):
+                value.fill_(float("nan"))
+        graph.replay()
+        actual = (graph_output, *graph_grads)
+        _assert_fa3_numerics(actual, reference, dtype)
+        for value, expected in zip(actual, eager):
+            assert torch.equal(value, expected)
+    assert all(x.grad is None for x in inputs)
+    _assert_fa3_training_dispatch(fa3_sm90, case, True, 5)
 
 
 # ==============================
