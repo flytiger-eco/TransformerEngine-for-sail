@@ -99,9 +99,16 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   auto &manager = KernelManager::instance();
   const auto name =
       concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_", pull ? "pull" : "scatter");
+  const int sms = cuda::sm_count();
   const bool scatter_only = !pull && p.d == nullptr;
-  const auto label = concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk,
-                                    scatter_only ? "_direct" : "", p.links ? "_fanout" : "");
+  // Captured EP8 fanout with four to five 256-row tiles per local expert.
+  const bool split_dgrad = pull && !transpose && p.links && sms == 39 && p.k == 2048 &&
+                           p.n == 512 && p.topk == 8 && p.capacity == 4096 && p.peer[7] &&
+                           !p.peer[8] && p.weight[31] && !p.weight[32] && p.tiles >= 4 * 32 &&
+                           p.tiles < 5 * 32;
+  const auto label =
+      concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
+                     p.links ? "_fanout" : "", split_dgrad ? "_split_dgrad" : "");
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -114,6 +121,7 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            concat_strings("-DNVTE_GG_TRANS_B=", static_cast<int>(transpose)),
            "-DNVTE_GG_COMMON_K=1", "-DNVTE_GG_N_EXPAND=1", concat_strings("-DTRAIN_KERNEL=", name),
            concat_strings("-DTRAIN_PULL=", static_cast<int>(pull)),
+           concat_strings("-DTRAIN_SPLIT_DGRAD=", static_cast<int>(split_dgrad)),
            concat_strings("-DTRAIN_FANOUT=", static_cast<int>(p.links != nullptr)),
            concat_strings("-DTRAIN_SCATTER_ONLY=", static_cast<int>(scatter_only)),
            concat_strings("-DTRAIN_TOPK=", p.topk), concat_strings("-DTRAIN_K=", p.k),
@@ -125,7 +133,6 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
       configured.insert({cuda::current_device(), label});
     }
   }
-  const int sms = cuda::sm_count();
   // The peer array is zero-initialized and contains either eight or sixteen nonempty buffers.
   // Direct scatter has no grid barrier. With at least three waves of row tiles, its eight
   // column tiles per row provide enough work for four waves of independently scheduled CTAs.

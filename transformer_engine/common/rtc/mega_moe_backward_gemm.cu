@@ -212,34 +212,47 @@ __device__ __forceinline__ void dense_wgrad(const Args &p, char *smem) {
 #endif
 
 #if NVTE_MOE_DIRECT_WGRAD
+template <int m, int n, int columns>
+__device__ __forceinline__ void direct_wgrad_item(const Args &p, int task, char *smem) {
+  constexpr int tasks_per_row = n / (256 * columns);
+  constexpr int tasks_per_expert = (m / 256) * tasks_per_row;
+  const int g = task / tasks_per_expert;
+  const int row = (task % tasks_per_expert) / tasks_per_row;
+  const int col = (task % tasks_per_row) * columns;
+  const int begin = min(max(0, p.offsets[g]), p.rows);
+  const int end = min(max(begin, p.offsets[g + 1]), p.rows);
+  cutlass::gemm::kernel::NativeExpert e{};
+  e.m = m;
+  e.n = n;
+  e.k = min(end - begin, max(0, p.reduction_rows[g]));
+  e.alpha = 1.f;
+  e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(begin) * m * sizeof(Element);
+  e.b = reinterpret_cast<uint64_t>(p.b) + int64_t(begin) * n * sizeof(Element);
+  e.d = reinterpret_cast<uint64_t>(p.expert[g]);
+  e.c = e.d;
+  if constexpr (columns == 2) {
+    // Keep the K pipeline live across both output columns of this W2 row.
+    if (e.k >= 192 && e.k % 64 == 0) {
+      RaggedGemm::run_nexpand(e, row, col, smem, 2);
+      return;
+    }
+  }
+  if constexpr (columns == 4) {
+    if (e.k % 64 == 0 && ((e.k > 0 && e.k <= 512) || (e.k >= 960 && e.k <= 1152))) {
+      RaggedGemm::run_nexpand(e, row, col, smem);
+      return;
+    }
+  }
+  for (int i = 0; i < columns; ++i) RaggedGemm::run_tile(e, row, col + i, smem);
+}
+
 __device__ void direct_wgrad(const Args &p, char *smem) {
   constexpr int m = NVTE_MOE_WEIGHT_ROWS, n = NVTE_MOE_COMMON_N;
   static_assert((m == 1024 && n == 2048) || (m == 2048 && n == 512));
   constexpr int columns = n == 2048 ? 4 : 1;
-  constexpr int tasks_per_row = n / (256 * columns);
-  constexpr int tasks_per_expert = (m / 256) * tasks_per_row;
-  for (int task = blockIdx.x; task < Args::kMaxExperts * tasks_per_expert; task += gridDim.x) {
-    const int g = task / tasks_per_expert;
-    const int row = (task % tasks_per_expert) / tasks_per_row;
-    const int col = (task % tasks_per_row) * columns;
-    const int begin = min(max(0, p.offsets[g]), p.rows);
-    const int end = min(max(begin, p.offsets[g + 1]), p.rows);
-    cutlass::gemm::kernel::NativeExpert e{};
-    e.m = m;
-    e.n = n;
-    e.k = min(end - begin, max(0, p.reduction_rows[g]));
-    e.alpha = 1.f;
-    e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(begin) * m * sizeof(Element);
-    e.b = reinterpret_cast<uint64_t>(p.b) + int64_t(begin) * n * sizeof(Element);
-    e.d = reinterpret_cast<uint64_t>(p.expert[g]);
-    e.c = e.d;
-    if constexpr (columns == 4) {
-      if (e.k % 64 == 0 && ((e.k > 0 && e.k <= 512) || (e.k >= 960 && e.k <= 1152))) {
-        RaggedGemm::run_nexpand(e, row, col, smem);
-        continue;
-      }
-    }
-    for (int i = 0; i < columns; ++i) RaggedGemm::run_tile(e, row, col + i, smem);
+  constexpr int count = Args::kMaxExperts * (m / 256) * (n / (256 * columns));
+  for (int task = blockIdx.x; task < count; task += gridDim.x) {
+    direct_wgrad_item<m, n, columns>(p, task, smem);
   }
 }
 #endif
@@ -333,6 +346,29 @@ __device__ void compute(const Args &p, char *smem) {
 #else
 #define NVTE_MOE_GRAD_KERNEL nvte_mega_moe_tensor_dgrad
 #endif
+#if NVTE_MOE_DEFER_W2
+// 32 experts x 8 four-column W1 items leave the last 17 of 39 CTAs one item short.
+// Two two-column W2 items fill that window on each short CTA.
+constexpr int kItems = 32 * 8, kBlocks = 39, kShortFirst = kItems % kBlocks;
+constexpr int kShortBlocks = kBlocks - kShortFirst, kDeferred = 2 * kShortBlocks;
+#if NVTE_MOE_DEFER_W2 == 1
+extern "C" __global__ __launch_bounds__(512, 1) void nvte_mega_moe_w2_prefix(Args w2) {
+  extern __shared__ char smem[];
+  for (int i = blockIdx.x; i < kItems - kDeferred; i += kBlocks)
+    direct_wgrad_item<2048, 512, 2>(w2, i, smem);
+}
+#else
+extern "C" __global__ __launch_bounds__(512, 1) void nvte_mega_moe_w1_w2_tail(Args w1, Args w2) {
+  extern __shared__ char smem[];
+  const int short_index = static_cast<int>(blockIdx.x) - kShortFirst;
+  if (short_index >= 0) {
+    for (int i = short_index; i < kDeferred; i += kShortBlocks)
+      direct_wgrad_item<2048, 512, 2>(w2, kItems - kDeferred + i, smem);
+  }
+  for (int i = blockIdx.x; i < kItems; i += kBlocks) direct_wgrad_item<1024, 2048, 4>(w1, i, smem);
+}
+#endif
+#else
 extern "C" __global__ __launch_bounds__(2 * kTileM, 1) void NVTE_MOE_GRAD_KERNEL(Args p) {
   extern __shared__ char smem[];
 #if NVTE_MOE_DIRECT_WGRAD
@@ -352,3 +388,4 @@ extern "C" __global__ __launch_bounds__(2 * kTileM, 1) void NVTE_MOE_GRAD_KERNEL
   compute(p, smem);
 #endif
 }
+#endif  // NVTE_MOE_DEFER_W2

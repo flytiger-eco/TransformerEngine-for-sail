@@ -239,6 +239,87 @@ def check_training(rank, device, local_experts=2, topk=8, tokens_per_rank=2048):
 
 
 @torch.enable_grad()
+def check_training_w2_stream(rank, device):
+    """Consume gradients on a non-default stream with both uniform and mixed W2 schedules."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch import _mega_moe_peer as peer
+    from benchmark_mega_moe_ep8 import routes
+
+    supported = torch.tensor(
+        int(torch.cuda.get_device_properties(device).multi_processor_count == 39), device=device
+    )
+    dist.all_reduce(supported, op=dist.ReduceOp.MIN)
+    if not supported.item():
+        return
+
+    group = dist.group.WORLD
+    w1, w2 = make_weights(2048, 512, 32, device, 86353 + rank)
+    for w in (*w1, *w2):
+        w.requires_grad_()
+
+    cases = []
+    for step, dropper in enumerate((0, 5)):
+        gen = torch.Generator(device=device).manual_seed(91120 + 31 * rank + step)
+        x = torch.randn(4096, 2048, device=device, generator=gen, dtype=torch.bfloat16)
+        ids, _ = routes(4096, 256, 8, 7811 + step, rank, device)
+        if step:
+            # Move half of owner 1's routes to owner 0, keeping each token's experts unique.
+            moved = ids - 32
+            select = (
+                (ids >= 32) & (ids < 64) & (torch.arange(4096, device=device)[:, None] % 2 == 0)
+            )
+            duplicate = (ids[:, None, :] == moved[:, :, None]).any(-1)
+            ids = torch.where(select & ~duplicate, moved, ids)
+        if rank == dropper:
+            ids[::3, 0] = -1
+        probs = torch.randn(4096, 8, device=device, generator=gen) * 0.125
+        inputs = (x.requires_grad_(), probs.requires_grad_(), *w1, *w2)
+        dy = torch.randn(x.shape, device=device, generator=gen, dtype=x.dtype)
+        with patch.object(peer, "_peer_supported", return_value=False):
+            out = te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+            expected = (out.detach(), *torch.autograd.grad(out, inputs, dy))
+        cases.append((inputs, ids, dy, expected))
+
+    current = torch.cuda.current_stream(device)
+    caller = torch.cuda.Stream(device=device)
+    caller.wait_stream(current)
+    outputs = []
+    with torch.cuda.stream(caller):
+        for inputs, ids, _, _ in cases:
+            outputs.append(te.bf16_mega_moe(inputs[0], ids, inputs[1], w1, w2, ep_group=group))
+
+        # Both forwards stay live. All ranks must publish dprobs on the same barrier
+        # even when ranks 0 and 1 fall back to separate W1 and W2 kernels.
+        paths = torch.tensor(
+            [
+                getattr(out.grad_fn, "merge_prob_return", False)
+                and out.grad_fn.overlap_w2 == (step == 0 or rank >= 2)
+                for step, out in enumerate(outputs)
+            ],
+            device=device,
+            dtype=torch.int32,
+        )
+        dist.all_reduce(paths, op=dist.ReduceOp.MIN)
+        assert paths.all().item(), paths
+
+        for (inputs, ids, dy, expected), out in zip(reversed(cases), reversed(outputs)):
+            actual = (out.detach(), *torch.autograd.grad(out, inputs, dy))
+            assert len(actual) == len(expected) == 67
+            drift = torch.stack(
+                [
+                    (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-10)
+                    for a, b in zip(actual, expected)
+                ]
+            )
+            dropped = torch.count_nonzero(actual[2][ids < 0])
+            dist.all_reduce(drift, op=dist.ReduceOp.MAX)
+            dist.all_reduce(dropped, op=dist.ReduceOp.SUM)
+            assert drift.max().item() < 0.012, drift
+            assert dropped.item() == 0
+    current.wait_stream(caller)
+
+
+@torch.enable_grad()
 def check_saved_route_hooks(rank, device, width):
     """Offload row bounds and restore optional fanout links with a noncontiguous layout."""
     import transformer_engine.pytorch as te
@@ -359,7 +440,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--require-fused", action="store_true")
-    parser.add_argument("--training", action="store_true")
+    parser.add_argument("--training", nargs="?", const="all", choices=("all", "w2-stream"))
     args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", rank)
@@ -369,13 +450,15 @@ def main():
     dist.init_process_group("nccl", device_id=device)
     assert dist.get_world_size() == 8
     if args.training:
-        check_admission(rank, device)
-        for width in (256, 768):
-            check_saved_route_hooks(rank, device, width)
-        check_training(rank, device)
-        check_training(rank, device, local_experts=32)
-        check_training(rank, device, local_experts=48, topk=6, tokens_per_rank=1024)
-        check_training_tile_tails(rank, device)
+        if args.training == "all":
+            check_admission(rank, device)
+            for width in (256, 768):
+                check_saved_route_hooks(rank, device, width)
+            check_training(rank, device)
+            check_training(rank, device, local_experts=32)
+            check_training(rank, device, local_experts=48, topk=6, tokens_per_rank=1024)
+            check_training_tile_tails(rank, device)
+        check_training_w2_stream(rank, device)
         dist.destroy_process_group()
         return
     import transformer_engine.pytorch as te
