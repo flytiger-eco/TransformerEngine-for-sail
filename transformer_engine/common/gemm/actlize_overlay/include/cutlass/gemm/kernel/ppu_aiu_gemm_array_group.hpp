@@ -329,6 +329,26 @@ public:
     return dim3(MaxThreadsPerBlock, 1, 1);
   }
 
+#if !defined(NVTE_GG_INDEXED_WGRAD) || !NVTE_GG_INDEXED_WGRAD
+  // Kernel helper function to get next work unit
+  CUTLASS_DEVICE
+  typename TileScheduler::WorkTileInfo
+  fetch_next_work(
+    typename TileScheduler::WorkTileInfo& work_tile_info,
+    TileScheduler& scheduler) const {
+    // Check whether we should continue on with the current work unit. If this is the case,
+    // the work unit will have been updated in continue_current_work to reflect the new
+    // tile to be computed.
+    if (scheduler.continue_current_work(work_tile_info)) {
+      return work_tile_info;
+    }
+
+    // Get next work tile
+    scheduler.advance_to_next_work();
+    return scheduler.get_current_work();
+  }
+#endif
+
   CUTLASS_DEVICE
   void
   operator()(Params const& params, char* smem_buf) {
@@ -353,13 +373,11 @@ public:
       }
       return work;
     };
+    auto work_tile_info = next_work();
+    if (!work_tile_info.is_valid()) return;
 #else
     TileScheduler scheduler{params.scheduler};
-    auto next_work = [&]() {
-      auto work = scheduler.get_current_work();
-      scheduler.advance_to_next_work();
-      return work;
-    };
+    auto work_tile_info = scheduler.get_current_work();
 #endif
 
     // Preconditions
@@ -367,6 +385,14 @@ public:
 
     // Kernel level shared memory storage
     SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+
+    // Separate out problem shape for convenience
+    // Optionally append 1s until problem shape is rank-4 in case its is only rank-3 (MNK)
+    auto problem_shape_MNKL = append<4>(params.problem_shape.get_problem_shape(work_tile_info.L_idx), Int<1>{});
+    auto M = get<0>(problem_shape_MNKL);
+    auto N = get<1>(problem_shape_MNKL);
+    auto K = get<2>(problem_shape_MNKL);
+    auto L = get<3>(problem_shape_MNKL);
 
     // Preconditions
     static_assert(rank(InternalStrideA{}) == 3, "StrideA must be rank-3: [M, K, L]. If batch mode is not needed, set L stride to Int<0>.");
@@ -377,12 +403,25 @@ public:
     // Get the appropriate blocks for this thread block -- potential for thread block locality
     int thread_idx = int(threadIdx.x);
     auto blk_shape = TileShape{};                                                                // (BLK_M,BLK_N,BLK_K)
+    // auto [m_coord, n_coord, l_coord] = static_cast<uint3>(blockIdx);
+    // auto blk_coord_mnkl = make_coord(m_coord, n_coord, _, l_coord);                                        // (m,n,k)
 
-    for (auto work_tile_info = next_work(); work_tile_info.is_valid(); work_tile_info = next_work()) {
-      auto problem_shape_MNKL = append<4>(params.problem_shape.get_problem_shape(work_tile_info.L_idx), Int<1>{});
-      auto M = get<0>(problem_shape_MNKL);
-      auto N = get<1>(problem_shape_MNKL);
-      auto K = get<2>(problem_shape_MNKL);
+    while (work_tile_info.is_valid()) {
+
+#if !defined(NVTE_GG_INDEXED_WGRAD) || !NVTE_GG_INDEXED_WGRAD
+      if (!TileScheduler::valid_warpgroup_in_work_tile(work_tile_info)) {
+        work_tile_info = fetch_next_work(work_tile_info, scheduler);
+        continue;
+      }
+#endif
+
+      if constexpr (IsGroupedGemmKernel) {
+        problem_shape_MNKL = append<4>(params.problem_shape.get_problem_shape(work_tile_info.L_idx), Int<1>{});
+        M = get<0>(problem_shape_MNKL);
+        N = get<1>(problem_shape_MNKL);
+        K = get<2>(problem_shape_MNKL);
+        L = get<3>(problem_shape_MNKL);
+      }
       auto m_coord = work_tile_info.M_idx; // Get M slice
       auto n_coord = work_tile_info.N_idx; // Get N slice
       auto l_coord = work_tile_info.L_idx; // Get batch slice
@@ -447,6 +486,11 @@ public:
           cute::Int<int(sizeof(typename SharedStorage::SharedTensorStorage))>{}
         );
       }
+#if defined(NVTE_GG_INDEXED_WGRAD) && NVTE_GG_INDEXED_WGRAD
+      work_tile_info = next_work();
+#else
+      work_tile_info = fetch_next_work(work_tile_info, scheduler);
+#endif
     } // Scheduler work fetch loop
   }
 };
