@@ -29,45 +29,34 @@ __device__ __forceinline__ void load_store(T *dst, T *src, int dst_offset, int s
   ((LT *)dst)[dst_offset] = ((LT *)src)[src_offset];  // NOLINT(*)
 }
 
-template <typename T>
-__device__ __forceinline__ T
-reduce_block_into_lanes(T *x, T val, int lanes = 1,
-                        bool share_result = false) {  // lanes is intended to be <= 32.
-  int tid = threadIdx.x + threadIdx.y * blockDim.x;
-  int blockSize = blockDim.x * blockDim.y;  // blockSize is intended to be a multiple of 32.
+__device__ __forceinline__ float reduce_l2_512(float *scratch, float value,
+                                               bool reuse_scratch = false) {
+  static_assert(BLOCK_SIZE == 512);
+  const int lane = threadIdx.x;
+  scratch[lane] = value;
+  __syncthreads();
 
-  if (blockSize >= 64) {
-    x[tid] = val;
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int i = (blockSize >> 1); i >= 64; i >>= 1) {
-    if (tid < i) x[tid] = x[tid] + x[tid + i];
-    __syncthreads();
-  }
-
-  T final;
-
-  if (tid < 32) {
-    if (blockSize >= 64)
-      final = x[tid] + x[tid + 32];
-    else
-      final = val;
-      // __SYNCWARP();
-
-#pragma unroll
-    for (int i = 16; i >= lanes; i >>= 1) final = final + __shfl_down_sync(0xffffffff, final, i);
-  }
-
-  if (share_result) {
-    if (tid < lanes) x[tid] = final;  // EpilogueOp
-    // Make sure the smem result is visible to all warps.
+  // Fold the same 256, 128, 64 and 32 strides as the original reduction tree.
+  // Each thread below reads a disjoint group, so each pair of stages needs one barrier.
+  if (lane < 128) {
+    const float even = scratch[lane] + scratch[lane + 256];
+    const float odd = scratch[lane + 128] + scratch[lane + 384];
+    scratch[lane] = even + odd;
   }
   __syncthreads();
-  // Avoid potential write before read race when reduce_block_into_lanes is called back to back
 
-  return final;
+  float result = 0.0f;
+  if (lane < 32) {
+    const float even = scratch[lane] + scratch[lane + 64];
+    const float odd = scratch[lane + 32] + scratch[lane + 96];
+    result = even + odd;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      result += __shfl_down_sync(0xffffffff, result, offset);
+    }
+  }
+  if (reuse_scratch) __syncthreads();
+  return result;
 }
 
 template <typename T>
@@ -167,7 +156,7 @@ struct L2NormFunctor {
     float val = 0.f;
     for (int i = 0; i < ILP; i++) val += vals[i];
 
-    float final = reduce_block_into_lanes(s_vals, val);
+    float final = reduce_l2_512(s_vals, val);
 
     if (threadIdx.x == 0) {
       if (!isfinite(final))
@@ -237,7 +226,7 @@ struct UnscaleL2NormFunctor {
     float val = 0.f;
     for (int i = 0; i < ILP; i++) val += vals[i];
 
-    float final = reduce_block_into_lanes(s_vals, val);
+    float final = reduce_l2_512(s_vals, val);
 
     if (threadIdx.x == 0) {
       if (!isfinite(final))
@@ -328,7 +317,7 @@ __global__ void cleanup(float *output, float *output_per_tensor, float *ret, flo
     float val = 0;
     if (threadIdx.x < 320) val = output[threadIdx.x];
 
-    float final = reduce_block_into_lanes(vals, val);
+    float final = reduce_l2_512(vals, val, per_tensor);
 
     if (threadIdx.x == 0) *ret = sqrt(final);
   }
@@ -340,7 +329,7 @@ __global__ void cleanup(float *output, float *output_per_tensor, float *ret, flo
     for (int i = threadIdx.x; i < max_chunks_per_tensor; i += blockDim.x)
       val += output_this_tensor[i];
 
-    float final = reduce_block_into_lanes(vals, val);
+    float final = reduce_l2_512(vals, val);
 
     if (threadIdx.x == 0) ret_per_tensor[blockIdx.x] = sqrt(final);
   }
@@ -359,7 +348,7 @@ __global__ void cleanup_v2(float *output, float *output_per_tensor, float *ret,
       float final = reduce_block_into_lanes_max_op(vals, val);
       if (threadIdx.x == 0) *ret = alpha * (*ret) + beta * final;
     } else {
-      float final = reduce_block_into_lanes(vals, val);
+      float final = reduce_l2_512(vals, val, per_tensor);
       if (threadIdx.x == 0) *ret = sqrt(alpha * (*ret) * (*ret) + beta * final);
     }
   }
@@ -381,7 +370,7 @@ __global__ void cleanup_v2(float *output, float *output_per_tensor, float *ret,
       for (int i = threadIdx.x; i < max_chunks_per_tensor; i += blockDim.x)
         val += output_this_tensor[i];
 
-      float final = reduce_block_into_lanes(vals, val);
+      float final = reduce_l2_512(vals, val);
 
       if (threadIdx.x == 0)
         ret_per_tensor[blockIdx.x] =
