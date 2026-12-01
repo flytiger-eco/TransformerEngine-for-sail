@@ -85,10 +85,6 @@ def load_cases(path):
     return cases
 
 
-def list_only(tag):
-    return "accumulate:1" in tag.split(",")
-
-
 def validate_result(result, api, tag, samples, *, head=False):
     if result.get("tag") != tag or result.get("api") != api:
         raise ValueError(f"case tag/API 与 {api} 不一致")
@@ -100,7 +96,7 @@ def validate_result(result, api, tag, samples, *, head=False):
         raise ValueError(f"{api} RTC kernel 缺失或选路错误")
     if head and "n_expand:4" in tag.split(",") and any("_ne4" not in name for name in names):
         raise ValueError(f"{api} 未命中该 case 要求的 N_expand=4")
-    if head and "indexed_wgrad:1" in tag.split(",") and any(
+    if head and api == "ordinary" and "indexed_wgrad:1" in tag.split(",") and any(
         not name.endswith("_indexed_wgrad") for name in names
     ):
         raise ValueError("Expected indexed_wgrad kernel")
@@ -128,7 +124,7 @@ def measure(args):
         if args.only_case and index != args.only_case:
             continue
         row = {"id": index}
-        for api in (("ordinary",) if list_only(tag) else apis):
+        for api in apis:
             log = out / f"case-{index:02d}.{api}.log"
             result_file = log.with_suffix(".json")
             print(f"[RTC CI] case {index}/{len(cases)} {api}: {tag}", flush=True)
@@ -179,27 +175,24 @@ def compare(cases, measurements, tolerance):
     for index, tag in enumerate(cases):
         sweeps = []
         environment = None
-        grouped_supported = not list_only(tag)
         base_grouped = []
         for base, head in measurements:
             b, h = base["results"][index], head["results"][index]
-            observations = [b["ordinary"], h["ordinary"]]
-            if grouped_supported:
-                observations.append(h["grouped_tensor"])
-            for arm, result in zip(("base", "head", "grouped_tensor"), observations):
+            trio = b["ordinary"], h["ordinary"], h["grouped_tensor"]
+            for arm, result in zip(("base", "head", "grouped_tensor"), trio):
                 api = "grouped_tensor" if arm == "grouped_tensor" else "ordinary"
                 validate_result(result, api, tag, settings["samples"], head=arm != "base")
                 current = tuple(result[key] for key in ("device", "device_uuid", "capability", "torch"))
                 if not all(current) or (environment is not None and environment != current):
                     raise ValueError("base/head/API/sweep 运行环境不一致")
                 environment = current
-            if grouped_supported and ("grouped_tensor" in b or "grouped_tensor" in base.get("apis", ())):
+            if "grouped_tensor" in b or "grouped_tensor" in base.get("apis", ()):
                 result = b["grouped_tensor"]
                 validate_result(result, "grouped_tensor", tag, settings["samples"])
                 if tuple(result[key] for key in ("device", "device_uuid", "capability", "torch")) != environment:
                     raise ValueError("基线 GroupedTensor 运行环境不一致")
                 base_grouped.append(result)
-            sweeps.append(observations)
+            sweeps.append(trio)
         if base_grouped and len(base_grouped) != len(sweeps):
             raise ValueError("部分 sweep 缺少基线 GroupedTensor")
 
@@ -208,15 +201,12 @@ def compare(cases, measurements, tolerance):
             row[f"base_grouped{suffix}_us"] = (
                 statistics.median(result[metric] for result in base_grouped) if base_grouped else None
             )
-            row[f"grouped{suffix}_us"] = None
             for arm, times in zip(("base", "head", "grouped"), zip(*sweeps)):
                 row[f"{arm}{suffix}_us"] = statistics.median(t[metric] for t in times)
-            row[f"ordinary{suffix}_ratio"] = statistics.median(pair[1][metric] / pair[0][metric] for pair in sweeps)
-            row[f"grouped{suffix}_ratio"] = (
-                statistics.median(g[metric] / h[metric] for b, h, g in sweeps) if grouped_supported else None
-            )
+            row[f"ordinary{suffix}_ratio"] = statistics.median(h[metric] / b[metric] for b, h, g in sweeps)
+            row[f"grouped{suffix}_ratio"] = statistics.median(g[metric] / h[metric] for b, h, g in sweeps)
         row["regression"] = max(row["ordinary_ratio"], row["ordinary_e2e_ratio"],
-                                row["grouped_e2e_ratio"] or 0) > 1 + tolerance
+                                row["grouped_e2e_ratio"]) > 1 + tolerance
         rows.append(row)
     return rows
 
@@ -321,16 +311,10 @@ def report(args):
             for row in rows:
                 baseline = row[f"base_grouped{suffix}_us"]
                 baseline_text = "未采集" if baseline is None else f"{baseline:.2f}"
-                grouped = row[f"grouped{suffix}_us"]
-                ratio = row[f"grouped{suffix}_ratio"]
-                grouped_text = "—" if grouped is None else f"{grouped:.2f}"
-                ratio_text = "—" if ratio is None else f"{1/ratio:.3f}×"
-                if list_only(row["tag"]):
-                    baseline_text = "—"
                 lines.append(
                     f"| {row['id']:02d} | {row[f'base{suffix}_us']:.2f} | {row[f'head{suffix}_us']:.2f} | "
-                    f"{baseline_text} | {grouped_text} | {1/row[f'ordinary{suffix}_ratio']:.3f}× | "
-                    f"{ratio_text} |"
+                    f"{baseline_text} | {row[f'grouped{suffix}_us']:.2f} | {1/row[f'ordinary{suffix}_ratio']:.3f}× | "
+                    f"{1/row[f'grouped{suffix}_ratio']:.3f}× |"
                 )
         lines += [
             "",

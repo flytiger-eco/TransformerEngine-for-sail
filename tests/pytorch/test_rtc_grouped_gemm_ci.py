@@ -160,7 +160,7 @@ def api_payload(tag, latency, api="ordinary", samples=5):
         "e2e_samples_us": [latency] * samples,
         "max_relative_error": 0.001,
         "kernels": [f"nvte_grouped_gemm3_{api}" + ("_ne4" if ",n_expand:4" in tag else "")
-                    + ("_indexed_wgrad" if ",indexed_wgrad:1" in tag else "")],
+                    + ("_indexed_wgrad" if api == "ordinary" and ",indexed_wgrad:1" in tag else "")],
         "device": "ZW-M890P",
         "device_uuid": "test-ppu-0",
         "capability": [8, 9],
@@ -178,7 +178,7 @@ def payload(times):
             {
                 "id": i + 1,
                 "ordinary": api_payload(tag, t),
-                **({} if GATE.list_only(tag) else {"grouped_tensor": api_payload(tag, t, "grouped_tensor")}),
+                "grouped_tensor": api_payload(tag, t, "grouped_tensor"),
             }
             for i, (tag, t) in enumerate(zip(CASES, times))
         ],

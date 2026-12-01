@@ -91,8 +91,8 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         raise ValueError("CI 仅支持 BF16 RTC case")
     accumulate = fields.get("accumulate") == "1"
     if accumulate:
-        if (api, fields["layout"], fields.get("out_dtype")) != ("ordinary", "TN", "fp32"):
-            raise ValueError("FP32 accumulation requires list-based wgrad")
+        if (fields["layout"], fields.get("out_dtype")) != ("TN", "fp32"):
+            raise ValueError("FP32 accumulation requires wgrad")
     elif fields.get("accumulate") != "0":
         raise ValueError("Invalid accumulate flag")
     tile = re.fullmatch(r"(\d+)x(\d+)x(\d+)s(\d+)", fields["tile"])
@@ -163,7 +163,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             data = torch.cat([t.flatten() for t in tensors])
             return GroupedTensorStorage(
                 shape=(sum(shape[0] for shape in shapes), shapes[0][1]),
-                dtype=dtype, num_tensors=len(shapes), shapes=shapes, data=data,
+                dtype=data.dtype, num_tensors=len(shapes), shapes=shapes, data=data,
                 first_dims=None if uniform else torch.tensor([shape[0] for shape in shapes],
                                         device=device, dtype=torch.int64),
                 tensor_offsets=None if uniform else torch.tensor(offsets, device=device, dtype=torch.int64),
@@ -171,7 +171,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             )
 
         grouped_a, grouped_b = grouped(a), grouped(b)
-        out = grouped([torch.full(shape, float("nan"), device=device, dtype=dtype)
+        out = grouped([torch.full(shape, 3.0 if accumulate else float("nan"), device=device, dtype=out_dtype)
                        for shape in out_shapes])
         views = [part.view(shape) for part, shape in zip(
             out.rowwise_data.split([math.prod(shape) for shape in out_shapes]), out_shapes
@@ -189,7 +189,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
     def run():
         if api == "grouped_tensor":
             gemm.general_grouped_gemm_for_grouped_tensor(
-                grouped_a, grouped_b, out, layout=public_layout,
+                grouped_a, grouped_b, out, layout=public_layout, accumulate=accumulate,
             )
         else:
             gemm.general_grouped_gemm(
