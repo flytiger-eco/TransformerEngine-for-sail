@@ -434,3 +434,33 @@ def test_multi_tensor_scale_tail_guards(in_type, out_type, offsets, device_scale
         for x, y, (storage, start) in zip(xs, ys, guarded_outputs):
             torch.testing.assert_close(y, (x.float() * -0.75).to(out_type), rtol=0, atol=0)
             assert (storage[:start] == -17).all() and (storage[start + y.numel() :] == -17).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("size, offset", [(4096, 0), (65535, 1), (65536, 0), (65537, 1)])
+@pytest.mark.parametrize("unscale", [False, True])
+def test_multi_tensor_norm_single_tensor(dtype, size, offset, unscale):
+    x = torch.arange(size + offset, dtype=torch.int32, device="cuda").remainder(101).to(dtype)
+    x = x[offset:]
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    apply = MultiTensorApply(65536)
+    if unscale:
+        op = tex.multi_tensor_unscale_l2norm
+        args = (torch.tensor([-0.25], device="cuda"), True)
+    else:
+        op = tex.multi_tensor_l2norm
+        args = (True,)
+
+    norm, norms = apply(op, flag, [[x]], *args)
+    reference = x.double().cpu()
+    if unscale:
+        reference *= -0.25
+    reference = reference.square().sum().sqrt().float().reshape(1)
+    torch.testing.assert_close(norm.cpu(), reference, rtol=1e-6, atol=0)
+    torch.testing.assert_close(norms.cpu(), reference, rtol=1e-6, atol=0)
+    assert flag.item() == 0
+
+    x[-1] = -float("inf")
+    norm, norms = apply(op, flag, [[x]], *args)
+    assert norm.isinf().item() and norms.isinf().item()
+    assert flag.item() == 1

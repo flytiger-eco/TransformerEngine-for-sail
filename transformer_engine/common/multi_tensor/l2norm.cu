@@ -293,10 +293,9 @@ struct MaxNormFunctor {
   }
 };
 
-__global__ void cleanup(float *output, float *output_per_tensor, float *ret, float *ret_per_tensor,
-                        bool per_tensor, int max_chunks_per_tensor) {
-  __shared__ float vals[512];
-
+__device__ __forceinline__ void finalize_l2_norm(
+    float *vals, const float *output, const float *output_per_tensor, float *ret,
+    float *ret_per_tensor, bool per_tensor, int max_chunks_per_tensor) {
   if (blockIdx.x == 0) {
     float val = 0;
     if (threadIdx.x < 320) val = output[threadIdx.x];
@@ -307,7 +306,7 @@ __global__ void cleanup(float *output, float *output_per_tensor, float *ret, flo
   }
 
   if (per_tensor) {
-    float *output_this_tensor = output_per_tensor + blockIdx.x * max_chunks_per_tensor;
+    const float *output_this_tensor = output_per_tensor + blockIdx.x * max_chunks_per_tensor;
 
     float val = 0;
     for (int i = threadIdx.x; i < max_chunks_per_tensor; i += blockDim.x)
@@ -317,6 +316,57 @@ __global__ void cleanup(float *output, float *output_per_tensor, float *ret, flo
 
     if (threadIdx.x == 0) ret_per_tensor[blockIdx.x] = sqrt(final);
   }
+}
+
+__global__ void cleanup(float *output, float *output_per_tensor, float *ret, float *ret_per_tensor,
+                        bool per_tensor, int max_chunks_per_tensor) {
+  __shared__ float vals[BLOCK_SIZE];
+  finalize_l2_norm(vals, output, output_per_tensor, ret, ret_per_tensor, per_tensor,
+                   max_chunks_per_tensor);
+}
+
+template <bool unscale, typename T>
+__global__ void single_chunk_l2_norm(
+    const T *input, int64_t size, int64_t chunk_size, const float *inv_scale, volatile int *flag,
+    float *output, float *output_per_tensor, float *ret, float *ret_per_tensor, bool per_tensor,
+    int max_chunks_per_tensor) {
+  const float value = chunk_sum_of_squares<unscale>(input, size, chunk_size,
+                                                  unscale ? *inv_scale : 0.f);
+  __shared__ float scratch[BLOCK_SIZE];
+  const float partial = reduce_l2_512(scratch, value);
+  if (threadIdx.x == 0) {
+    if (!isfinite(partial)) *flag = 1;
+    output[0] += partial;
+    if (per_tensor) output_per_tensor[0] = partial;
+  }
+  // Make the scratch writes visible and complete all reads of the reduction buffer.
+  __syncthreads();
+  finalize_l2_norm(scratch, output, output_per_tensor, ret, ret_per_tensor, per_tensor,
+                   max_chunks_per_tensor);
+}
+
+template <bool unscale>
+bool try_single_chunk_l2_norm(
+    int chunk_size, const Tensor &noop_flag, const std::vector<std::vector<Tensor *>> &tensor_lists,
+    const float *inv_scale, const Tensor &output, const Tensor &output_per_tensor,
+    const Tensor &ret, const Tensor &ret_per_tensor, bool per_tensor, int max_chunks_per_tensor,
+    cudaStream_t stream) {
+  if (tensor_lists.size() != 1 || tensor_lists[0].size() != 1) return false;
+  const Tensor *input = tensor_lists[0][0];
+  const int64_t size = input->numel();
+  if (size <= 0 || size > chunk_size) return false;
+
+  TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+      input->dtype(), dtype,
+      single_chunk_l2_norm<unscale, dtype><<<1, BLOCK_SIZE, 0, stream>>>(
+          reinterpret_cast<const dtype *>(input->data.dptr), size, chunk_size, inv_scale,
+          reinterpret_cast<int *>(noop_flag.data.dptr), reinterpret_cast<float *>(output.data.dptr),
+          per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr,
+          reinterpret_cast<float *>(ret.data.dptr),
+          per_tensor ? reinterpret_cast<float *>(ret_per_tensor.data.dptr) : nullptr, per_tensor,
+          max_chunks_per_tensor);)
+  NVTE_CHECK_CUDA(cudaGetLastError());
+  return true;
 }
 
 __global__ void cleanup_v2(float *output, float *output_per_tensor, float *ret,
@@ -367,6 +417,12 @@ void multi_tensor_l2norm_cuda(int chunk_size, Tensor noop_flag,
                               std::vector<std::vector<Tensor *>> tensor_lists, Tensor output,
                               Tensor output_per_tensor, Tensor ret, Tensor ret_per_tensor,
                               bool per_tensor, int max_chunks_per_tensor, cudaStream_t stream) {
+  if (try_single_chunk_l2_norm<false>(
+          chunk_size, noop_flag, tensor_lists, nullptr, output, output_per_tensor,
+          ret, ret_per_tensor, per_tensor, max_chunks_per_tensor, stream)) {
+    return;
+  }
+
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
       multi_tensor_apply<1>(
@@ -394,6 +450,12 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
                                       Tensor output, Tensor output_per_tensor, Tensor ret,
                                       Tensor ret_per_tensor, Tensor inv_scale, bool per_tensor,
                                       int max_chunks_per_tensor, cudaStream_t stream) {
+  if (try_single_chunk_l2_norm<true>(
+          chunk_size, noop_flag, tensor_lists, reinterpret_cast<const float *>(inv_scale.data.dptr), output, output_per_tensor,
+          ret, ret_per_tensor, per_tensor, max_chunks_per_tensor, stream)) {
+    return;
+  }
+
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
       multi_tensor_apply<1>(
