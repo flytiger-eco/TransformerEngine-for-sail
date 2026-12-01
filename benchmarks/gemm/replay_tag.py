@@ -89,8 +89,12 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
     op, fields = parse_tag(tag)
     if op != "GroupedGemmRtc" or fields["data_type"] != "bf16":
         raise ValueError("CI 仅支持 BF16 RTC case")
-    if fields.get("accumulate") != "0":
-        raise ValueError("CI case 必须为 accumulate:0")
+    accumulate = fields.get("accumulate") == "1"
+    if accumulate:
+        if (api, fields["layout"], fields.get("out_dtype")) != ("ordinary", "TN", "fp32"):
+            raise ValueError("FP32 accumulation requires list-based wgrad")
+    elif fields.get("accumulate") != "0":
+        raise ValueError("Invalid accumulate flag")
     tile = re.fullmatch(r"(\d+)x(\d+)x(\d+)s(\d+)", fields["tile"])
     if tile is None or min(map(int, tile.groups())) <= 0:
         raise ValueError("tile 必须显式指定尺寸和 stages")
@@ -136,7 +140,11 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
     device = f"cuda:{gpu}"
     dtype = torch.bfloat16
 
+    out_dtype = torch.float32 if accumulate else dtype
+
     def operand(shapes):
+        if accumulate:
+            return [torch.randint(-2, 3, shape, device=device, dtype=torch.int8).to(dtype) for shape in shapes]
         return [torch.randn(shape, device=device, dtype=dtype) for shape in shapes]
 
     a, b = operand(a_shapes), operand(b_shapes)
@@ -174,7 +182,8 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         ]
         views = list(torch.split(out[0], splits))
     else:
-        out = [torch.full(shape, float("nan"), device=device, dtype=dtype) for shape in out_shapes]
+        out = [torch.full(shape, 3.0 if accumulate else float("nan"), device=device, dtype=out_dtype)
+               for shape in out_shapes]
         views = out
 
     def run():
@@ -184,9 +193,9 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             )
         else:
             gemm.general_grouped_gemm(
-                a, b, out, [None] * len(a), dtype, layout=public_layout,
+                a, b, out, [None] * len(a), out_dtype, layout=public_layout,
                 m_splits=splits, grad=fields["layout"] != "NT",
-                accumulate=False, single_output=single,
+                accumulate=accumulate, single_output=single,
             )
 
     run()
@@ -197,6 +206,9 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         lhs = y.float().t() if public_layout == "NT" else y.float()
         rhs = x.float().t() if public_layout == "TN" else x.float()
         reference = lhs @ rhs
+        if accumulate:
+            reference.add_(3.0)
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
         error = float(
             torch.linalg.vector_norm(actual.float() - reference)
             / torch.linalg.vector_norm(reference)
@@ -224,6 +236,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         fields["layout"]
     ]
     expected_tile = f"_tb{tile[1]}x{tile[2]}x{tile[3]}_s{tile[4]}_"
+    expected_types = "bf16_bf16_fp32_acc_fp32" if accumulate else "bf16_bf16_bf16_acc_fp32"
     for _ in range(samples):
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
@@ -241,7 +254,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             raise AssertionError(f"{api}: unexpected RTC GEMM/setup count {len(kernels)}/{len(setups)}")
         for event in kernels:
             if (expected_layout not in event.name or expected_tile not in event.name
-                    or "bf16_bf16_bf16_acc_fp32" not in event.name
+                    or expected_types not in event.name
                     or ("_grouped_tensor" in event.name) != grouped_api):
                 raise AssertionError(f"{api}: unexpected RTC kernel {event.name}")
             names.add(event.name)
