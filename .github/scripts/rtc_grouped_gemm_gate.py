@@ -96,6 +96,10 @@ def validate_result(result, api, tag, samples, *, head=False):
         raise ValueError(f"{api} RTC kernel 缺失或选路错误")
     if head and "n_expand:4" in tag.split(",") and any("_ne4" not in name for name in names):
         raise ValueError(f"{api} 未命中该 case 要求的 N_expand=4")
+    if head and api == "ordinary" and "indexed_wgrad:1" in tag.split(",") and any(
+        not name.endswith("_indexed_wgrad") for name in names
+    ):
+        raise ValueError("Expected indexed_wgrad kernel")
     if not 0 <= result["max_relative_error"] < 4e-3:
         raise ValueError(f"{api} 数值对拍失败")
     for values, median in (("samples_us", "median_us"), ("e2e_samples_us", "e2e_us")):

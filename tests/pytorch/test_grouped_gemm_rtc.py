@@ -762,6 +762,29 @@ def test_grouped_wgrad_rtc_single_fp32_launch(accumulate, input_dtype, fp32_outp
     torch.testing.assert_close(out[0].float(), expected, rtol=0.005, atol=0.01)
 
 
+def test_indexed_wgrad_alternates_with_generic():
+    """Exercise both cached schedulers, with ragged K and partial output tiles."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Indexed BF16 wgrad targets sm89")
+    ks = [8, 200, 64, 128, 56, 192, 16, 32]
+    for different_m, different_n in [(False, False), (True, False), (False, True), (False, False)]:
+        ms = [520] * len(ks)
+        ns = [776] * len(ks)
+        ms[-1] += 256 * different_m
+        ns[-1] += 256 * different_n
+        a = [torch.randint(-2, 3, (k, n), device="cuda").bfloat16() for k, n in zip(ks, ns)]
+        b = [torch.randint(-2, 3, (k, m), device="cuda").bfloat16() for k, m in zip(ks, ms)]
+        out = [torch.full((m, n), 3.0, device="cuda") for m, n in zip(ms, ns)]
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                torch.profiler.ProfilerActivity.CUDA]) as prof:
+            _wgrad_call(a, b, out, ks, True)
+        names = [e.name for e in prof.events() if e.name.startswith("nvte_grouped_gemm3_")]
+        assert len(names) == 1, names
+        assert names[0].endswith("_indexed_wgrad") == (not different_m and not different_n)
+        for x, dy, dw in zip(a, b, out):
+            torch.testing.assert_close(dw, dy.float().T @ x.float() + 3, rtol=0, atol=0)
+
+
 def _packed_storage(shapes, dtype, *, mirror):
     """Build a packed GroupedTensorStorage for per-expert (rows, cols) shapes.
 

@@ -159,7 +159,8 @@ def api_payload(tag, latency, api="ordinary", samples=5):
         "e2e_us": latency,
         "e2e_samples_us": [latency] * samples,
         "max_relative_error": 0.001,
-        "kernels": [f"nvte_grouped_gemm3_{api}" + ("_ne4" if ",n_expand:4" in tag else "")],
+        "kernels": [f"nvte_grouped_gemm3_{api}" + ("_ne4" if ",n_expand:4" in tag else "")
+                    + ("_indexed_wgrad" if api == "ordinary" and ",indexed_wgrad:1" in tag else "")],
         "device": "ZW-M890P",
         "device_uuid": "test-ppu-0",
         "capability": [8, 9],
@@ -989,3 +990,19 @@ def test_nexpand_required_on_designated_head_cases():
         GATE.validate_result(result, api, tag, 5)
         with pytest.raises(ValueError, match="N_expand"):
             GATE.validate_result(result, api, tag, 5, head=True)
+
+
+@pytest.mark.parametrize("source_id,wgrad_id", [(7, 13), (8, 14)])
+def test_ci_accumulating_wgrad(source_id, wgrad_id):
+    source = REPLAY.parse_tag(CASES[source_id - 1])[1]
+    tag = CASES[wgrad_id - 1]
+    grad = REPLAY.parse_tag(tag)[1]
+    assert (grad["groups"], grad["k"], grad["tile"]) == (source["groups"], source["m"], source["tile"])
+    weight_shape = (source["n"], source["k"]) if source["layout"] == "NT" else (source["k"], source["n"])
+    assert (grad["m"], grad["n"]) == weight_shape
+    assert (grad["layout"], grad["accumulate"], grad["out_dtype"]) == ("TN", "1", "fp32")
+    base = api_payload(tag, 100)
+    base["kernels"] = ["nvte_grouped_gemm3_generic"]
+    GATE.validate_result(base, "ordinary", tag, 5)
+    with pytest.raises(ValueError, match="indexed_wgrad"):
+        GATE.validate_result(base, "ordinary", tag, 5, head=True)
