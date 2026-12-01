@@ -100,6 +100,58 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
   return final;
 }
 
+template <bool unscale>
+__device__ __forceinline__ void accumulate_square(float &accumulator, float value,
+                                                  float inv_scale) {
+  if constexpr (unscale) value *= inv_scale;
+  accumulator += value * value;
+}
+
+template <bool unscale, typename T>
+__device__ __forceinline__ float chunk_sum_of_squares(const T *x, int64_t remaining,
+                                                      int64_t chunk_size, float inv_scale) {
+  const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
+  float sums[ILP] = {};
+
+  // Keep the original mapping of elements to threads and accumulators.
+  if (remaining % ILP == 0 && chunk_size % ILP == 0 && is_aligned(x)) {
+    alignas(ILP * alignof(T)) T values[ILP];
+    using Vector = typename std::aligned_storage<ILP * sizeof(T), ILP * alignof(T)>::type;
+    const auto *vectors = reinterpret_cast<const Vector *>(x);
+    for (unsigned int i = threadIdx.x; i < count / ILP; i += blockDim.x) {
+      *reinterpret_cast<Vector *>(values) = vectors[i];
+#pragma unroll
+      for (int lane = 0; lane < ILP; ++lane) {
+        accumulate_square<unscale>(sums[lane], static_cast<float>(values[lane]), inv_scale);
+      }
+    }
+  } else {
+    const unsigned int tile = blockDim.x * ILP;
+    const unsigned int tail = count - count % tile;
+    for (unsigned int i = threadIdx.x; i < tail; i += tile) {
+#pragma unroll
+      for (int lane = 0; lane < ILP; ++lane) {
+        accumulate_square<unscale>(sums[lane], static_cast<float>(x[i + lane * blockDim.x]),
+                                   inv_scale);
+      }
+    }
+    if (tail < count) {
+#pragma unroll
+      for (int lane = 0; lane < ILP; ++lane) {
+        const unsigned int i = tail + threadIdx.x + lane * blockDim.x;
+        if (i < count) {
+          accumulate_square<unscale>(sums[lane], static_cast<float>(x[i]), inv_scale);
+        }
+      }
+    }
+  }
+
+  float result = 0.f;
+#pragma unroll
+  for (int lane = 0; lane < ILP; ++lane) result += sums[lane];
+  return result;
+}
+
 template <typename x_t>
 struct L2NormFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
@@ -121,41 +173,7 @@ struct L2NormFunctor {
 
     __shared__ float s_vals[512];
 
-    float vals[ILP];  // = {0}; // this probably works too but I want to be sure...
-    x_t r_x[ILP];
-    for (int i = 0; i < ILP; i++) {
-      vals[i] = 0.f;
-      r_x[i] = 0.f;
-    }
-
-    // to make things simple, we put aligned case in a different code path
-    if (n % ILP == 0 && chunk_size % ILP == 0 && is_aligned(x)) {
-      for (int i_start = threadIdx.x; i_start * ILP < n && i_start * ILP < chunk_size;
-           i_start += blockDim.x) {
-        // load
-        load_store(r_x, x, 0, i_start);
-#pragma unroll
-        for (int ii = 0; ii < ILP; ii++) {
-          float next = static_cast<float>(r_x[ii]);
-          vals[ii] += next * next;
-        }
-      }
-    } else {
-      for (int i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-#pragma unroll
-        for (int ii = 0; ii < ILP; ii++) {
-          int i = i_start + threadIdx.x + ii * blockDim.x;
-          if (i < n && i < chunk_size) {
-            float next = static_cast<float>(x[i]);
-            vals[ii] += next * next;
-          }
-        }
-      }
-    }
-
-    float val = 0.f;
-    for (int i = 0; i < ILP; i++) val += vals[i];
-
+    const float val = chunk_sum_of_squares<false>(x, n, chunk_size, 0.f);
     float final = reduce_l2_512(s_vals, val);
 
     if (threadIdx.x == 0) {
@@ -191,41 +209,7 @@ struct UnscaleL2NormFunctor {
 
     __shared__ float s_vals[512];
 
-    float vals[ILP];  // = {0}; // this probably works too but I want to be sure...
-    x_t r_x[ILP];
-    for (int i = 0; i < ILP; i++) {
-      vals[i] = 0.f;
-      r_x[i] = 0.f;
-    }
-
-    // to make things simple, we put aligned case in a different code path
-    if (n % ILP == 0 && chunk_size % ILP == 0 && is_aligned(x)) {
-      for (int i_start = threadIdx.x; i_start * ILP < n && i_start * ILP < chunk_size;
-           i_start += blockDim.x) {
-        // load
-        load_store(r_x, x, 0, i_start);
-#pragma unroll
-        for (int ii = 0; ii < ILP; ii++) {
-          float next = static_cast<float>(r_x[ii]) * (*inv_scale);
-          vals[ii] += next * next;
-        }
-      }
-    } else {
-      for (int i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
-#pragma unroll
-        for (int ii = 0; ii < ILP; ii++) {
-          int i = i_start + threadIdx.x + ii * blockDim.x;
-          if (i < n && i < chunk_size) {
-            float next = static_cast<float>(x[i]) * (*inv_scale);
-            vals[ii] += next * next;
-          }
-        }
-      }
-    }
-
-    float val = 0.f;
-    for (int i = 0; i < ILP; i++) val += vals[i];
-
+    const float val = chunk_sum_of_squares<true>(x, n, chunk_size, *inv_scale);
     float final = reduce_l2_512(s_vals, val);
 
     if (threadIdx.x == 0) {
