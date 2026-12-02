@@ -5,7 +5,6 @@
 # A workflow to trigger the build of TE documentation on GitHub
 name: 'Documentation'
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       enable_public_features:

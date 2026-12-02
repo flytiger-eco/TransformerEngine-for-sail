@@ -19,7 +19,7 @@ for arm in base head; do
     if [[ $arm == head ]]; then dir=$wheel_dir; fi
     python3 -m venv --system-site-packages "$arm-venv"
     py="$scratch/$arm-venv/bin/python"
-    "$py" -m pip install --only-binary=:all: --no-deps packaging==24.2 nvidia-cudnn-frontend==1.25.0
+    "$py" -m pip install --only-binary=:all: --no-deps packaging==24.2 nvidia-cudnn-frontend==1.29.0
     "$py" -m pip install --only-binary=:all: pydantic importlib-metadata einops onnx onnxscript nvdlfw-inspect
     "$py" -m pip install --ignore-installed --no-deps "$dir"/transformer_engine*.whl
     "$py" - <<'CHECK_WHEEL'

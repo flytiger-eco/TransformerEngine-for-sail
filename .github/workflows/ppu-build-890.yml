@@ -3,7 +3,7 @@ name: ppu-890-build
 on:
   pull_request:
     branches:
-      - 'main'
+      - 'v2.21'
   schedule:
     - cron: '0 2 * * 1'
   workflow_dispatch:
@@ -198,7 +198,7 @@ jobs:
             echo "selected=false" >> "$GITHUB_OUTPUT"
           else
             echo "selected=true" >> "$GITHUB_OUTPUT"
-            base=$(git merge-base HEAD "${BASE:-origin/main}")
+            base=$(git merge-base HEAD "${BASE:-origin/v2.21}")
             cache="te-ci/rtc-grouped-gemm/wheels/cache-$base"
             if [[ $base == "$(git rev-parse HEAD)" ]]; then
               dir=$ARTIFACT_SUBDIR

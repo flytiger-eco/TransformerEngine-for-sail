@@ -138,7 +138,7 @@ def workflow_config():
 def test_workflow_paths_match_scope():
     workflow = workflow_config()
     trigger = workflow["on"]["pull_request"]
-    assert trigger["branches"] == ["main"]
+    assert trigger["branches"] == ["v2.21"]
     assert set(trigger["paths"]) == set(GATE.SCOPE_PATHS)
     assert len(trigger["paths"]) == len(GATE.SCOPE_PATHS)
     assert "workflow_dispatch" in workflow["on"]
@@ -321,7 +321,7 @@ def test_report_cli_input_compatibility(tmp_path, separate_input):
 
 
 @pytest.mark.parametrize(
-    "failure", ["", "packaging==24.2", "nvidia-cudnn-frontend==1.31.0", "pydantic", "preflight"]
+    "failure", ["", "packaging==24.2", "nvidia-cudnn-frontend==1.29.0", "pydantic", "preflight"]
 )
 def test_build_bootstrap_before_frontend(tmp_path, failure):
     script = (ROOT / "qa/L0_pytorch_grouped_gemm_rtc/test.sh").read_text()
@@ -387,8 +387,8 @@ def test_build_bootstrap_before_frontend(tmp_path, failure):
     frontend = recorded[2]["args"]
     assert frontend[:3] == ["-m", "pip", "install"]
     assert "--no-deps" in frontend and "--only-binary=:all:" in frontend
-    assert "nvidia-cudnn-frontend==1.31.0" in frontend
-    if failure == "nvidia-cudnn-frontend==1.31.0":
+    assert "nvidia-cudnn-frontend==1.29.0" in frontend
+    if failure == "nvidia-cudnn-frontend==1.29.0":
         assert len(recorded) == 3
         return
     assert "cudnn_frontend.h" in recorded[3]["code"]
@@ -435,7 +435,7 @@ def test_runtime_dependencies_match_project():
 
     requirements = declared(ROOT / "setup.py", "install_reqs")
     requirements |= declared(ROOT / "build_tools/pytorch.py", None)
-    required = requirements - {"torch>=2.8", "packaging", "nvidia-cudnn-frontend>=1.31.0"}
+    required = requirements - {"torch>=2.1", "packaging", "nvidia-cudnn-frontend>=1.29.0"}
     script = (ROOT / "qa/L0_pytorch_grouped_gemm_rtc/test.sh").read_text()
     runtime = shlex.split(re.search(r'--constraint "[^"\n]+" \\\n(.*?)\n', script).group(1))
     assert set(runtime) == required

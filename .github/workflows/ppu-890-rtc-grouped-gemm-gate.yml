@@ -5,7 +5,7 @@ name: ppu-890-rtc-grouped-gemm-gate
 # The paths filter skips unrelated PRs. Do not require this workflow for every PR.
 on:
   pull_request:
-    branches: ['main']
+    branches: ['v2.21']
     types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
     # Keep in sync with SCOPE_PATHS in gate.py, including common build entry points only.
     paths:
@@ -52,7 +52,7 @@ on:
       base_ref:
         description: 'Baseline branch for performance comparison (use its merge base with head)'
         type: string
-        default: 'main'
+        default: 'v2.21'
         required: true
 
 permissions:
