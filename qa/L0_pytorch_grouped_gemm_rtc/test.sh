@@ -2,12 +2,19 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # See LICENSE for license information.
 
-# Usage: bash test.sh <head source directory> <merge-base SHA> <results directory>
+# Usage: bash test.sh <head source directory> <merge-base SHA> <results directory> [wheel reuse directory]
 # Build separate wheels and venvs and measure every case in AB/BA order on one PPU pod.
+# The optional fourth argument points to a NAS wheel cache with a commit file beside each wheel:
+#   - Head: Prefer the wheel produced by ppu-890-build and skip the local build on a hit.
+#   - Base: Use the merge-base SHA as the cache key. Build and populate the cache on a miss.
+# Check the commit file before reusing any wheel; a mismatch falls back to a local build.
+# Cached and local wheels use identical build settings (same image, NVTE_CUDA_ARCHS="80;89",
+# and pip wheel --no-build-isolation --no-deps), so paired measurements stay comparable.
 set -euo pipefail
 SOURCE=$(realpath "$1")
 BASE_SHA="$2"
 OUT=$(realpath -m "$3")
+WHEEL_REUSE="${4:-}"
 SCRATCH=$(mktemp -d /tmp/te-rtc-ci.XXXXXX)
 mkdir -p "$OUT/base" "$OUT/head"
 GATE="$SOURCE/.github/scripts/rtc_grouped_gemm_gate.py"
@@ -22,8 +29,56 @@ unset PYTHONPATH NVTE_CUTLASS3_INCLUDE_DIR
 
 git -C "$SOURCE" worktree add --detach "$SCRATCH/base" "$BASE_SHA"
 
+# Verify a wheel directory against the requested SHA and print the directory path on success.
+# The directory must contain transformer_engine*.whl and a commit file matching the requested SHA.
+verify_wheel_dir() {
+    local dir="$1" sha="$2"
+    [[ -n "$dir" && -d "$dir" ]] || return 1
+    local marker
+    marker=$(cat "$dir/commit" 2>/dev/null || true)
+    [[ "$marker" == "$sha" ]] || return 1
+    ls "$dir"/transformer_engine*.whl >/dev/null 2>&1 || return 1
+    printf '%s\n' "$dir"
+}
+
+# Publish a wheel and its commit marker to the NAS reuse directory for the base cache.
+# PRs share the cache by SHA. Never replace a valid published entry that another job may be using.
+# Treat an existing nonempty directory with the same name as another job's successful publication.
+# Rename the staged directory atomically. If staging fails, return an error without publishing it.
+publish_wheel_cache() {
+    local dest="$1" src_dir="$2" sha="$3"
+    mkdir -p "$(dirname "$dest")"
+    if [[ -d "$dest" ]] && ls "$dest"/transformer_engine*.whl >/dev/null 2>&1 \
+       && [[ "$(cat "$dest/commit" 2>/dev/null || true)" == "$sha" ]]; then
+        echo "[RTC CI] A valid cache already exists; leaving it unchanged: $dest"
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp -d "$(dirname "$dest")/.tmp-XXXXXX") || return 1
+    # Abort on staging errors so later jobs cannot install an incomplete wheel.
+    if ! { cp "$src_dir"/transformer_engine*.whl "$tmp/" \
+            && printf '%s\n' "$sha" > "$tmp/commit" \
+            && ls "$tmp"/transformer_engine*.whl >/dev/null 2>&1; }; then
+        rm -rf "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    if [[ -d "$dest" ]] && ls "$dest"/transformer_engine*.whl >/dev/null 2>&1; then
+        # Another job published different contents for the same SHA. Leave its directory alone.
+        rm -rf "$tmp" 2>/dev/null || true
+        echo "[RTC CI] Another job owns the cache directory; leaving it unchanged: $dest"
+        return 0
+    fi
+    # Moving to a new path publishes atomically; the caller handles errors or cleanup.
+    mv "$tmp" "$dest" || { rm -rf "$tmp" 2>/dev/null || true; return 1; }
+}
+
 build_arm() {
+    # sha identifies the arm's commit for validation; reuse_dir is the candidate wheel directory. Both are optional.
+    # The legacy two-argument form (used by CPU tests) leaves both empty and builds locally.
     local arm="$1" tree="$2"
+    local sha="" reuse_dir=""
+    if (( $# >= 3 )); then sha="$3"; fi
+    if (( $# >= 4 )); then reuse_dir="$4"; fi
     git -C "$tree" submodule update --init --recursive
     python3 -m venv --system-site-packages "$SCRATCH/$arm-venv"
     local py="$SCRATCH/$arm-venv/bin/python"
@@ -73,10 +128,27 @@ PY
     "$py" -m pip install --only-binary=:all: --constraint "$SCRATCH/$arm-venv/rtc-ci-sdk-constraints.txt" \
         pydantic 'importlib-metadata>=1.0' einops onnx onnxscript nvdlfw-inspect
     mkdir -p "$SCRATCH/$arm-wheel"
-    (
-        cd "$tree"
-        "$py" -m pip wheel -v --no-build-isolation --no-deps . -w "$SCRATCH/$arm-wheel"
-    )
+    local reuse_from=""
+    # If the caller only passes arm and tree, as in CPU tests, fall back to a local build.
+    if [[ -n "${WHEEL_REUSE:-}" && -n "$reuse_dir" ]]; then
+        reuse_from=$(verify_wheel_dir "$reuse_dir" "$sha" || true)
+    fi
+    if [[ -n "$reuse_from" ]]; then
+        echo "[RTC CI] $arm arm is reusing wheel: $reuse_from (commit=$sha; skipping local build)"
+        cp "$reuse_from"/transformer_engine*.whl "$SCRATCH/$arm-wheel/"
+    else
+        echo "[RTC CI] $arm arm is building a wheel locally (commit=${sha})"
+        (
+            cd "$tree"
+            "$py" -m pip wheel -v --no-build-isolation --no-deps . -w "$SCRATCH/$arm-wheel"
+        )
+        # Cache the base wheel after a successful build. The head cache is populated by ppu-890-build.
+        if [[ "$arm" == "base" && -n "${WHEEL_REUSE:-}" ]]; then
+            publish_wheel_cache "$WHEEL_REUSE/cache-$sha" "$SCRATCH/$arm-wheel" "$sha" \
+                && echo "[RTC CI] Base wheel cached at $WHEEL_REUSE/cache-$sha" \
+                || echo "[RTC CI] warning: Failed to cache the base wheel; measurements are unaffected"
+        fi
+    fi
     # Keep the preinstalled TE and torch; the current TE wheel must take precedence in the venv.
     "$py" -m pip install --ignore-installed --no-deps "$SCRATCH/$arm-wheel"/transformer_engine*.whl
     # Import outside the source tree and fail early rather than launching workers that will all fail.
@@ -112,8 +184,26 @@ PY
     )
 }
 
-build_arm base "$SCRATCH/base" 2>&1 | tee "$OUT/base-build.log"
-build_arm head "$SOURCE" 2>&1 | tee "$OUT/head-build.log"
+build_arm base "$SCRATCH/base" "$BASE_SHA" "${WHEEL_REUSE:+$WHEEL_REUSE/cache-$BASE_SHA}" 2>&1 | tee "$OUT/base-build.log"
+
+# If the workflow is waiting for the parallel ppu-890-build wheel, let its background
+# subshell publish it to wheels/build-<sha>/. Wait until its PID file is gone or the wheel is ready,
+# then call build_arm head. Reuse on a hit; build locally on timeout or failure.
+HEAD_SHA=$(git -C "$SOURCE" rev-parse HEAD)
+if [[ -n "${WHEEL_REUSE:-}" && -f "$OUT/.head-wait.pid" ]]; then
+    WAIT_PID=$(cat "$OUT/.head-wait.pid")
+    while kill -0 "$WAIT_PID" 2>/dev/null; do
+        sleep 10
+    done
+    # Waiting is over. Check whether reuse is possible; build_arm verifies the commit again.
+    if [[ -f "$WHEEL_REUSE/build-$HEAD_SHA/commit" ]] \
+       && ls "$WHEEL_REUSE/build-$HEAD_SHA"/transformer_engine*.whl >/dev/null 2>&1; then
+        echo "[RTC CI] Found the ppu-890-build wheel for head: $WHEEL_REUSE/build-$HEAD_SHA"
+    else
+        echo "[RTC CI] Head wheel unavailable after waiting (timeout or failure); building locally"
+    fi
+fi
+build_arm head "$SOURCE" "$HEAD_SHA" "${WHEEL_REUSE:+$WHEEL_REUSE/build-$HEAD_SHA}" 2>&1 | tee "$OUT/head-build.log"
 
 # Use the same harness and cases from head for both arms, not the older tests from base.
 cd "$SCRATCH"
