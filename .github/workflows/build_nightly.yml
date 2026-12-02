@@ -18,7 +18,7 @@ defaults:
 
 env:
   ARTIFACT_DIR: "dist"
-  WHEEL_NAME: "transformer_engine-2.18.0-cp312-cp312-linux_x86_64.whl"
+  WHEEL_NAME: "transformer_engine-2.21.0-cp312-cp312-linux_x86_64.whl"
   NVTE_NO_LOCAL_VERSION: "1"
   NVTE_FRAMEWORK: "pytorch"
   NVTE_WITH_NCCL_EP: "0"
@@ -70,7 +70,7 @@ jobs:
           {
             ${{ env.ENV_SETUP }}
             pip3 install -U packaging==24.2 pybind11==3.1.0
-            pip3 install "nvidia-cudnn-frontend>=1.25.0"
+            pip3 install "nvidia-cudnn-frontend>=1.29.0"
             pip3 wheel -v --no-build-isolation --no-deps . -w "${ARTIFACT_DIR}"
           } 2>&1 | tee "${ARTIFACT_DIR}/ppu_build.log"
           if [[ ! -f "${ARTIFACT_DIR}/${WHEEL_NAME}" ]]; then

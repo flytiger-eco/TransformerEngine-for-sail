@@ -1,6 +1,6 @@
 <h1 align="center">TransformerEngine-for-SAIL</h1>
 
-**TransformerEngine-for-SAIL** is a PPU-adapted kernel library and generator based on TransformerEngine v2.18. It provides runtime dependency, backend kernel, and build workflow adaptations for ZhenWu PPU hardware. It keeps TransformerEngine's high-performance kernel generation capabilities and integrates PPU platform optimizations for running large language models and multimodal models on PPU devices.
+**TransformerEngine-for-SAIL** is a PPU-adapted kernel library and generator based on TransformerEngine v2.21. It provides runtime dependency, backend kernel, and build workflow adaptations for ZhenWu PPU hardware. It keeps TransformerEngine's high-performance kernel generation capabilities and integrates PPU platform optimizations for running large language models and multimodal models on PPU devices.
 
 This document only covers the basic installation, verification, and usage workflow. For Attention Backend, JIT/AOT build tuning, known issues, and model-specific instructions, see the TransformerEngine-for-SAIL User Guide.
 
@@ -42,7 +42,7 @@ loss.backward()
 
 ### System Requirements
 
-Before installing TransformerEngine-for-SAIL v2.18, make sure the SAIL SDK and required runtime components are available in your environment.
+Before installing TransformerEngine-for-SAIL v2.21, make sure the SAIL SDK and required runtime components are available in your environment.
 
 - SAIL SDK v2.2.0 or later
 - Python 3.12
@@ -61,7 +61,7 @@ Download a compatible PPU Docker image from the [Flytiger download page](https:/
 
 ```bash
 # 1. Clone the TransformerEngine source code and initialize submodules
-git clone https://github.com/flytiger-eco/TransformerEngine-for-sail.git -b v2.18-SAIL --recursive
+git clone https://github.com/flytiger-eco/TransformerEngine-for-sail.git -b v2.21 --recursive
 
 # 2. Configure the build environment
 pip3 install -U packaging==24.2
