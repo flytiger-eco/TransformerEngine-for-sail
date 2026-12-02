@@ -102,7 +102,9 @@ def _bases(
         width = tl.load(counts + (BINS + 4))
         tokens = tl.load(counts + (BINS + 5))
         topk = tl.load(counts + (BINS + 6))
-        eligible = tl.load(counts + (BINS + 7))
+        flags = tl.load(counts + (BINS + 7))
+        eligible = flags & 1
+        bf16, grad = flags & 4, flags & 2
         cap = tl.max(tokens, 0)
         mismatch = (tl.min(experts, 0) != tl.max(experts, 0)) | (
             tl.min(hidden, 0) != tl.max(hidden, 0)
@@ -115,11 +117,18 @@ def _bases(
             | (tl.sum(tokens.to(tl.int64) * topk, 0) + E * 256 >= 2147483648)
         )
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
+        # A non-training rank participates in this same gather before falling back.
+        # Check the mode first so every participant raises the same error.
+        status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
+        status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
         tl.store(report + WORLD, status)
         tl.store(report + WORLD + 1, cap)
         tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 8) + (BINS + 1)))
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
         tl.store(sizes + expert, total, expert < E)
+        # Wgrad reduces along the token dimension in groups of 64. The remaining
+        # padding has zero input and adds no contributions to either weight gradient.
+        tl.store(sizes + E + expert, tl.cdiv(total, 64) * 64, expert < E)
         tl.store(offsets + expert, begin, expert < E)
         tl.store(offsets + E, tl.sum(padded, 0))
 
@@ -154,6 +163,7 @@ def _push(
     TOPK: tl.constexpr,
     BINS: tl.constexpr,
     B: tl.constexpr,
+    FANOUT: tl.constexpr = False,
 ):
     block = tl.program_id(0)
     lane = tl.arange(0, B)
@@ -172,15 +182,40 @@ def _push(
         - first
     )
     source_slot = block * B + key % B
+    if FANOUT:
+        # Invert the expert sort once. Slots of one source token pointing to
+        # the same owner share one activation and one output gradient.
+        inverse = tl.sort((key % B) * B + lane, descending=False) % B
+        owner = expert // E
+        head = tl.full((B,), 1, tl.int1)
+        successor = tl.full((B,), 2147483647, tl.int32)
+        for k in tl.static_range(TOPK):
+            other_slot = source_slot // TOPK * TOPK + k
+            other_lane = tl.gather(inverse, other_slot % B, 0)
+            same = (other_slot // B == block) & (tl.gather(owner, other_lane, 0) == owner)
+            other_row = tl.gather(row, other_lane, 0)
+            head = head & (~same | (other_row >= row))
+            successor = tl.minimum(
+                successor, tl.where(same & (other_row > row), other_row, 2147483647)
+            )
+        # A chain only moves forward in packed-row order. The pull for a projected
+        # prefix therefore also populates every duplicate row needed by the prefix.
+        link = tl.where(successor == 2147483647, 0, successor + 1)
+        link = tl.where(head, link, ~link)
     prob = tl.load(probs + source_slot // TOPK * ps0 + source_slot % TOPK * ps1, valid, 0)
     target = _peer(peers, expert // E) + 2 * row.to(tl.int64)
     route = ((tl.full((1,), 0, tl.int64) + rank) << 32) | source_slot.to(tl.int64)
     tl.store(target, route, valid)
-    tl.store(target + 1, prob.to(tl.int32, bitcast=True).to(tl.int64), valid)
+    if FANOUT:
+        bits = prob.to(tl.uint32, bitcast=True).to(tl.uint64)
+        payload = (link.to(tl.int64) << 32) | bits.to(tl.int64)
+    else:
+        payload = prob.to(tl.int32, bitcast=True).to(tl.int64)
+    tl.store(target + 1, payload, valid)
 
 
 @triton.jit
-def _unpack(buf, offsets, sizes, route, prob, tiles, E: tl.constexpr, NE: tl.constexpr):
+def _unpack(buf, offsets, sizes, route, prob, links, tiles, E: tl.constexpr, NE: tl.constexpr):
     tile = tl.program_id(0)
     row = tile * 256 + tl.arange(0, 256)
     index = tl.arange(0, NE)
@@ -190,7 +225,10 @@ def _unpack(buf, offsets, sizes, route, prob, tiles, E: tl.constexpr, NE: tl.con
     tl.store(tiles + tile, expert)
     source = buf + 2 * row.to(tl.int64)
     tl.store(route + row, tl.load(source, valid, -1))
-    bits = tl.load(source + 1, valid, 0).to(tl.int32)
+    payload = tl.load(source + 1, valid, 0)
+    if links is not None:
+        tl.store(links + row, (payload >> 32).to(tl.int32))
+    bits = payload.to(tl.int32)
     tl.store(prob + row, bits.to(tl.float32, bitcast=True))
 
 
@@ -274,6 +312,24 @@ def stage_source(local, source, cap, topk, dropped):
     return slots
 
 
+def _gather_headers(header, group):
+    reports = header.new_empty((group.size(), header.numel()))
+    dist.all_gather_into_tensor(reports.view(-1), header, group=group)
+    return reports
+
+
+def agree_fallback_mode(x, group, bf16, grad):
+    """Match the training histogram gather without accessing routes in non-training modes."""
+    flags = (int(bf16) << 2) | (int(grad) << 1)
+    bins = triton.next_power_of_2(group.size() * _MAX_LOCAL_EXPERTS)
+    header = torch.full((bins + 8,), flags, dtype=torch.int32, device=x.device)
+    modes = _gather_headers(header, group)[:, -1].tolist()
+    if any(bool(m & 4) != bf16 for m in modes):
+        raise ValueError("Expert-parallel input dtype must match on every rank")
+    if any(bool(m & 2) != grad for m in modes):
+        raise ValueError("Expert-parallel grad mode must match on every rank")
+
+
 def prepare(x, ids, probs, experts, width, aligned, group):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
@@ -318,7 +374,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         width,
         tokens,
         k,
-        int(eligible),
+        4 | 2 | int(eligible),  # BF16, grad enabled, local route eligibility.
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -326,20 +382,23 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         cumulative = torch.cumsum(hist, dim=0, dtype=torch.int32)
         torch.sub(cumulative[:, :bins], hist[:, :bins], out=prefix)
         header[: bins + 2].copy_(cumulative[-1])
-    reports = torch.empty((world, bins + 8), **kwargs)
-    dist.all_gather_into_tensor(reports.view(-1), header, group=group)
+    reports = _gather_headers(header, group)
     rank = group.rank()
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
     e = min(experts, _MAX_LOCAL_EXPERTS)
     bases = torch.empty(world * e, **kwargs)
     offsets = torch.empty(e + 1, **kwargs)
-    sizes = torch.empty(e, **kwargs)
+    sizes = torch.empty(2 * e, **kwargs)
     summary = torch.empty(world + 4, **kwargs)
     _bases[(world,)](
         reports, bases, offsets, sizes, summary, rank, e, triton.next_power_of_2(e), world, bins
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if status == 4:
+        raise ValueError("Expert-parallel input dtype must match on every rank")
+    if status == 5:
+        raise ValueError("Expert-parallel grad mode must match on every rank")
     if status == 2:
         raise ValueError("Expected expert IDs in range or -1")
     if status == 3:
@@ -347,6 +406,9 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     if status:
         return None
     rows = host[rank]
+    # For at most two dgrad2 output-column tiles, routing overhead is small
+    # relative to repeated peer reads. The gathered width is identical on all ranks.
+    use_fanout = width <= 2 * 256
     # Storage is shared across steps. The results saved for backward have independent lifetimes.
     state = _workspace(group)
     with state.lock:
@@ -371,10 +433,12 @@ def prepare(x, ids, probs, experts, width, aligned, group):
                 k,
                 bins,
                 256,
+                use_fanout,
             )
         scratch.handle.barrier(channel=1)
         route = torch.empty(rows, dtype=torch.int64, device=x.device)
         packed_prob = torch.empty(rows, dtype=torch.float32, device=x.device)
+        links = torch.empty(rows, **kwargs) if use_fanout else None
         tiles = torch.empty(rows // 256, **kwargs)
         if rows:
             _unpack[(rows // 256,)](
@@ -383,13 +447,14 @@ def prepare(x, ids, probs, experts, width, aligned, group):
                 sizes,
                 route,
                 packed_prob,
+                links,
                 tiles,
                 experts,
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
     plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped))
-    return plan, route, tiles, offsets, packed_prob, (peers, output_slots)
+    return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 
 def return_grad(dp, route, plan):
