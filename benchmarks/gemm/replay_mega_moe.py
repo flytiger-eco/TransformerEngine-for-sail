@@ -55,6 +55,11 @@ def parse_args(argv=None):
         help="require the EP8 saved-activation backend",
     )
     parser.add_argument("--backend", choices=("megamoe", "deepep"), default="megamoe")
+    parser.add_argument("--compute", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument(
+        "--prequantize-weights", action="store_true",
+        help="prepare FP8 weights once for unchanged-weight microbatches; report refresh separately",
+    )
     ep16 = parser.add_mutually_exclusive_group()
     ep16.add_argument(
         "--profile-ep16-path",
@@ -75,6 +80,12 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.warmup < 0 or args.iters < 1:
         parser.error("expected warmup >= 0 and iters >= 1")
+    if args.prequantize_weights and args.compute != "fp8":
+        parser.error("--prequantize-weights requires --compute fp8")
+    if args.compute == "fp8" and (
+        args.backend != "megamoe" or args.profile_ep16_path or args.profile_stages
+    ):
+        parser.error("FP8 replay requires --backend megamoe without BF16 stage/path profiling")
     return args
 
 
@@ -137,6 +148,8 @@ def replay(args, device):
     if any(errors):
         raise ValueError(f"incomplete or invalid MegaMoE capture: {errors}")
     op = te.bf16_mega_moe if x.dtype == torch.bfloat16 else te.fp16_mega_moe
+    if args.compute == "fp8" and (x.dtype != torch.bfloat16 or group is None):
+        raise ValueError("FP8 replay requires distributed BF16 parameters and inputs")
     params = [v for v in (x, probs, *weights) if v.requires_grad]
     dy = torch.randn_like(x)
     grad_enabled = shard["grad_enabled"]
@@ -163,7 +176,32 @@ def replay(args, device):
     with patch.object(peer, "_peer_supported", return_value=False):
         ref = megamoe_forward()
         expected = (ref.detach(), *backward(ref))
+    torch.cuda.synchronize()
     forward = megamoe_forward
+    preparation_ms = None
+    if args.compute == "fp8":
+        prepared = None
+        if args.prequantize_weights:
+            # Warm the quantizer, then measure one refresh for this weight version.
+            prepared = te.quantize_mega_moe_weights(weights[:e], weights[e:])
+            torch.cuda.synchronize()
+            del prepared
+            start, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            start.record()
+            prepared = te.quantize_mega_moe_weights(weights[:e], weights[e:])
+            end.record()
+            end.synchronize()
+            elapsed = torch.tensor(start.elapsed_time(end), device=device)
+            dist.all_reduce(elapsed, dist.ReduceOp.MAX)
+            preparation_ms = elapsed.item()
+
+        def forward():
+            with torch.set_grad_enabled(grad_enabled):
+                return te.fp8_mega_moe(
+                    x, ids, probs, weights[:e], weights[e:], ep_group=group,
+                    fp8_weights=prepared,
+                )
+
     baseline = None
     if args.backend == "deepep":
         from benchmark_mega_moe_deepep import DeepEPLegacyForward
@@ -209,6 +247,9 @@ def replay(args, device):
     ) and backend != "_TrainBackward":
         raise AssertionError(f"expected fused EP{world} training, got {backend}")
     actual = (y.detach(), *backward(y))
+    # Complete peer kernels before launching the cross-rank error reduction.
+    # This validation fence is outside every timed sample.
+    torch.cuda.synchronize()
     errors = torch.stack(
         [
             (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12)
@@ -217,7 +258,8 @@ def replay(args, device):
     ).max()
     dist.all_reduce(errors, op=dist.ReduceOp.MAX)
     drift = errors.item()
-    if not drift < 0.012:
+    tolerance = 0.08 if args.compute == "fp8" else 0.012
+    if not drift < tolerance:
         raise AssertionError(f"reference relative L2 error {drift}")
     del ref, expected, y, actual
     a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
@@ -256,6 +298,11 @@ def replay(args, device):
             "tag": tag,
             "world": world,
             "backend": args.backend,
+            "compute": "fp8" if args.compute == "fp8" else str(x.dtype).removeprefix("torch."),
+            "prequantize_weights": args.prequantize_weights,
+            "weight_preparation_ms": preparation_ms,
+            "weight_preparation_in_timing": args.compute == "fp8" and not args.prequantize_weights,
+            "relative_l2_tolerance": tolerance,
             "relative_l2": drift,
             "backward": training,
             "autograd_node": backend,

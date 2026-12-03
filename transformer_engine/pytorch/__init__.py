@@ -24,7 +24,16 @@ from transformer_engine.pytorch.module import LayerNormMLP
 from transformer_engine.pytorch.module import LayerNorm
 from transformer_engine.pytorch.module import RMSNorm
 from transformer_engine.pytorch.module import GroupedLinear
-from transformer_engine.pytorch.mega_moe import bf16_mega_moe, fp16_mega_moe
+from transformer_engine.pytorch.mega_moe import (
+    bf16_mega_moe,
+    create_mega_moe_checkpoint_routes,
+    fp16_mega_moe,
+    fp8_mega_moe,
+    mega_moe_training,
+    pack_mega_moe_routes,
+    quantize_mega_moe_weights,
+)
+
 from transformer_engine.pytorch.module import Fp8Padding, Fp8Unpadding
 from transformer_engine.pytorch.module import initialize_ub
 from transformer_engine.pytorch.module import destroy_ub

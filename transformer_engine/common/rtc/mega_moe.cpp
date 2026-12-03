@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
@@ -20,6 +21,7 @@
 #include "string_code_mega_moe_backward_gemm_cu.h"
 #include "string_code_mega_moe_cu.h"
 #include "string_code_mega_moe_device_cuh.h"
+#include "string_code_mega_moe_fp8_cuh.h"
 #include "string_code_mega_moe_grad_args_h.h"
 
 namespace transformer_engine::rtc {
@@ -197,6 +199,165 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     blocks = int(std::min<int64_t>(std::max(1, sm - p.reserve_sms), count));
   }
   manager.launch(label, blocks * blocks_per_sm, threads, smem, stream, p);
+}
+
+std::vector<std::string> mega_moe_fp8_compiler_options() {
+  auto options = grouped_gemm_rtc::actlize_compiler_options();
+  // Match DeepGEMM's SDK2.2 FP8 warp-interleaved code-generation policy.
+  for (const char *flag :
+       {"-ppu-patch-fence-ppu=false", "-wno-loop-miss-transform", "-ppu-cg-to-kp1=true",
+        "-ppu-fix-uninit=true", "-ppu-blksync-nb-schedule-boundary=true", "-ppu-simt-branch=false",
+        "-ppu-adjust-tsm-valu-war=13", "-ppu-reassign-subregs=true", "-ppu-pref-fma-reuse=true",
+        "-ppu-pref-mma-reuse=true"})
+    options.emplace_back(std::string("--ppu-tuning-options=") + flag);
+  return options;
+}
+
+void mega_moe_fp8_wgrad(const MegaMoEGradArgs &p, bool fp32_out, cudaStream_t stream,
+                         int total_experts, bool round_bf16) {
+  auto &manager = KernelManager::instance();
+  constexpr auto name = "nvte_mega_moe_fp8_wgrad";
+  static std::mutex mutex;
+  static std::map<std::pair<int, std::string>, int> residency;
+  // The extension launches windows of 32 experts. Keep the full owner
+  // count for the mean length, then select fixed K panels by device lengths.
+  const bool compact = !fp32_out && p.reduction_rows && p.output_width % 128 == 0;
+  const bool narrow = compact && p.accumulate && p.rows <= total_experts * 768;
+  const bool latent_dw1 = p.output_width == 6144 && p.input_width == 3584;
+  const bool latent_dw2 = p.output_width == 3584 && p.input_width == 3072;
+  const bool latent = !fp32_out && (latent_dw1 || latent_dw2);
+  // For short latent reductions, reuse the three-stage strip without
+  // prefetching an existing gradient. Longer ones keep the 192x256 MMA.
+  // Staging FP32 stores pays off only on wide, long reductions.
+  const bool vector_fp32 = fp32_out && p.reduction_rows && !p.accumulate &&
+                            (latent_dw1 || latent_dw2) &&
+                            p.rows > total_experts * 2048;
+  const bool vector_store = round_bf16 || vector_fp32 ||
+                            (latent && compact && !p.accumulate && p.rows > total_experts * 256);
+  // Short reductions leave little work to hide a shared-memory epilogue.
+  // Four-column strips spread uneven experts over more CTAs. A 640-wide
+  // output needs exactly five 128-column tiles to avoid a partial strip.
+  const int wide = std::max(p.output_width, p.input_width);
+  const bool wide_fc1 = (wide == 4096 || wide == 8192) && p.input_width == wide &&
+                        p.output_width == wide / 2;
+  const bool wide_fc2 = (wide == 4096 || wide == 8192) && p.output_width == wide &&
+                        p.input_width == wide / 4;
+  const bool narrow_pair = (p.output_width == 1280 && p.input_width == 2560) ||
+                           (p.output_width == 2560 && p.input_width == 640);
+  const bool short_dw = round_bf16 && p.reduction_rows && total_experts == 64 &&
+                        (wide_fc1 || wide_fc2 || narrow_pair) &&
+                        p.rows <= total_experts * (narrow_pair ? 768 : 512);
+  const int short_columns = p.input_width == 640 ? 5 : wide == 8192 ? 8 : 4;
+  // For short I512 gradients, a 128-row tile avoids a partial 192-row
+  // wave. Two 256-thread CTAs can keep their own FP32 store buffers live.
+  const bool compact_tile = round_bf16 && p.reduction_rows && total_experts == 32 &&
+                            p.rows <= total_experts * 768 &&
+                            ((p.output_width == 1024 && p.input_width == 2048) ||
+                             (p.output_width == 2048 && p.input_width == 512));
+  const bool strip_store = short_dw ||
+                           (!round_bf16 && vector_store && p.rows <= total_experts * 640);
+  const bool three_panels = short_dw || (strip_store && p.rows <= total_experts * 384);
+  const bool split = compact && !p.accumulate && !strip_store && p.rows <= total_experts * 512 &&
+                     int64_t(p.output_width) * p.input_width >= 8 * 1024 * 1024;
+  const int buckets = split ? 2 : 0;
+  for (int bucket = 0; bucket <= buckets; ++bucket) {
+    const bool short_k = bucket == 1, two_panels = bucket == 2;
+    const int strip = short_dw ? short_columns : strip_store ? (latent_dw1 ? 7 : 8)
+                      : bucket ? (p.input_width % 1024 == 0 ? 8 : p.input_width % 384 == 0 ? 3 : 1)
+                      : narrow && p.input_width % 1024 == 0 ? 8
+                      : narrow && p.input_width % 640 == 0 ? 5 : 0;
+    // A 128-column tail on a narrow projection wastes up to half a CTA.
+    // Keep whole columns for both direct writes and read-modify-write.
+    const bool narrow_fp32 = fp32_out && p.input_width % 256 != 0;
+    const bool add_fp32 = fp32_out && p.accumulate;
+    const bool prefetch = !bucket && !strip && p.accumulate && !fp32_out;
+    // With long, uneven reductions and few tiles per expert, a persistent
+    // grid can leave CUs idle while the busiest CTA finishes its expert list.
+    // Use one CTA per output tile on the measured 2K, 4K and 8K projections.
+    const bool direct = prefetch && p.reduction_rows && p.rows > total_experts * 768 &&
+                        (wide == 2048 || wide == 4096 || wide == 8192) &&
+                        std::min(p.output_width, p.input_width) % 512 == 0;
+    // Short I1024 strips index their expert directly but retain the persistent grid.
+    const bool indexed = short_dw && wide == 4096;
+    const int threads = bucket ? 128 : (strip || compact_tile) ? 256 : 512;
+    const int skip_panels = bucket ? 0 : buckets;
+    const auto label = concat_strings(name, "_m", p.output_width, "_n", p.input_width,
+                                      "_f32", fp32_out, "_strip", strip, "_bucket", bucket,
+                                      "_skip", skip_panels, vector_store ? "_vector" : "",
+                                      round_bf16 ? "_round_bf16" : "", three_panels ? "_k384" : "",
+                                      indexed ? "_indexed" : "", compact_tile ? "_128x128" : "",
+                                      prefetch ? "_prefetch" : "",
+                                      add_fp32 ? "_add_f32" : "", direct ? "_direct" : "");
+    // Fixed K retains 16 KiB of A and rotates three 16 KiB panels of B.
+    // The accumulating strip also needs two previous BF16 gradient tiles.
+    // A variable-K overwrite strip rotates both A and B through three stages.
+    const int smem = compact_tile ? 102400 : strip_store ? 98304 : bucket ? 65536
+                     : strip ? 131072 : narrow_fp32 ? 200704 : 233472;
+    int blocks_per_sm;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto key = std::make_pair(cuda::current_device(), label);
+      auto found = residency.find(key);
+      if (found == residency.end()) {
+        auto options = mega_moe_fp8_compiler_options();
+        // Schedule copies early and retain operand reuse for wide FP32 stores
+        // and for latent tiles that prefetch the previous BF16 gradient.
+        const bool vector_epilogue = vector_store || add_fp32;
+        if (compact_tile) options.emplace_back("-DNVTE_MOE_FP8_DW_COMPACT_TILE=1");
+        if (round_bf16) {
+          options.emplace_back("-DNVTE_MOE_FP8_ROUND_BF16=1");
+          // Schedule panel copies earlier on wide FC1 weight gradients.
+          if (wide_fc1)
+            options.emplace_back("--ppu-tuning-options=-sort-copy-before-coalesce");
+        } else if ((latent && prefetch) || (fp32_out && !narrow_fp32 && vector_epilogue)) {
+          options.emplace_back("--ppu-tuning-options=-sort-copy-before-coalesce");
+        } else if ((latent || fp32_out) && !strip_store && !bucket) {
+          for (auto &option : options) {
+            if (!vector_epilogue && option == "--ppu-tuning-options=-ppu-pref-mma-reuse=true")
+              option = "--ppu-tuning-options=-ppu-pref-mma-reuse=false";
+            if (((latent && latent_dw2) || vector_epilogue) &&
+                option == "--ppu-tuning-options=-ppu-pref-fma-reuse=true")
+              option = "--ppu-tuning-options=-ppu-pref-fma-reuse=false";
+          }
+          if (vector_epilogue || fp32_out)
+            options.emplace_back("--ppu-tuning-options=-sort-copy-before-coalesce");
+          if (vector_epilogue) {
+            options.erase(std::remove(options.begin(), options.end(),
+                                      "--ppu-tuning-options=-ppu-reassign-subregs=true"), options.end());
+          }
+        }
+        if (narrow_fp32)
+          options.insert(options.end(), {"-DNVTE_MOE_FP8_DW_M=256", "-DNVTE_MOE_FP8_DW_N=128"});
+        if (add_fp32) options.emplace_back("-DNVTE_MOE_FP8_ACCUMULATE_F32=1");
+        options.insert(options.end(), {"-DNVTE_GG_ARCH=89", "-DNVTE_MOE_FP8_DW=1",
+                                       concat_strings("-DNVTE_MOE_FP8_DW_VECTOR_STORE=",
+                                                      static_cast<int>(vector_store)),
+                                       concat_strings("-DNVTE_MOE_WEIGHT_ROWS=", p.output_width),
+                                       concat_strings("-DNVTE_MOE_COMMON_N=", p.input_width),
+                                       concat_strings("-DNVTE_GG_OUT_FP32=", static_cast<int>(fp32_out)),
+                                       concat_strings("-DNVTE_MOE_FP8_DW_PREFETCH=", static_cast<int>(prefetch)),
+                                       concat_strings("-DNVTE_MOE_FP8_DW_DIRECT=", static_cast<int>(direct || indexed)),
+                                       concat_strings("-DNVTE_MOE_FP8_DW_STRIP=", strip),
+                                       concat_strings("-DNVTE_MOE_FP8_FIXED_K=", bucket),
+                                       concat_strings("-DNVTE_MOE_FP8_SKIP_PANELS=", skip_panels)});
+        if (three_panels) options.emplace_back("-DNVTE_MOE_FP8_DW_K384=1");
+        manager.compile(label, name, string_code_mega_moe_fp8_cuh, "mega_moe_fp8.cu", options,
+                        {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"}});
+        manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
+        const int blocks = manager.occupancy_max_active_blocks_per_sm(label, threads, smem);
+        NVTE_CHECK(blocks > 0, "FP8 DW requires at least one resident CTA");
+        found = residency.emplace(key, blocks).first;
+      }
+      blocks_per_sm = found->second;
+    }
+    const bool small_tile = short_k || strip || compact_tile;
+    const int tile_m = two_panels ? 64 : small_tile ? 128 : narrow_fp32 ? 256 : 192;
+    const int tile_n = small_tile || narrow_fp32 ? 128 : 256;
+    const int64_t count = tiles(p.output_width, tile_m) * tiles(p.input_width, tile_n) *
+                          p.groups / std::max(1, strip);
+    const int64_t grid = direct ? count : std::min<int64_t>(cuda::sm_count() * blocks_per_sm, count);
+    manager.launch(label, static_cast<int>(grid), threads, smem, stream, p);
+  }
 }
 
 void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projection,
