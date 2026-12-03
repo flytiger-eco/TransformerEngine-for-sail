@@ -4,6 +4,10 @@
 
 """Exercise routed gradient GEMMs, including beta=1 and empty expert segments."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -25,6 +29,262 @@ def _assert_gradient(actual, expected, tolerance):
         return
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert error < tolerance, error.item()
+
+
+def test_gradient_rtc_process_teardown(tmp_path):
+    # Exercise normal interpreter exit after compiling/launching RTC kernels.
+    # KernelManager outlives the lazily initialized CUDA driver symbol cache.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import torch
+import transformer_engine.pytorch
+import transformer_engine_torch as tex
+torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+x = torch.ones((256, 512), device="cuda", dtype=torch.bfloat16)
+dy = torch.ones((256, 256), device="cuda", dtype=torch.bfloat16)
+offsets = torch.tensor([0, 256], device="cuda", dtype=torch.int32)
+out = torch.empty((256, 512), device="cuda", dtype=torch.bfloat16)
+tex.mega_moe_wgrad(dy, x, offsets, [out], False)
+torch.cuda.synchronize()
+torch.testing.assert_close(out, torch.full_like(out, 256), atol=0, rtol=0)
+""",
+        ],
+        check=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("width", [640, 3072, 6144])
+@pytest.mark.parametrize("activation,linear_beta", [("silu", None), ("situ", None), ("situ", 25.0)])
+def test_gated_activation_and_gradient(width, activation, linear_beta):
+    from transformer_engine.pytorch._mega_moe_train import _GatedActivation
+    from transformer_engine.pytorch.mega_moe import _activation_options
+
+    # Include both softcap saturation regions, zero and unsaturated values.
+    z = (torch.randn(7, 2 * width, device="cuda") * 12).bfloat16().requires_grad_()
+    with torch.no_grad():
+        z[0, :5] = z.new_tensor([-80, -4, 0, 4, 80])
+        z[0, width:width + 5] = z.new_tensor([-80, -25, 0, 25, 80])
+    dy = torch.randn(7, width, device="cuda", dtype=torch.bfloat16)
+    g, u = z.float().chunk(2, dim=1)
+    if activation == "situ":
+        gate = 4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)
+        up = 25.0 * torch.tanh(u / 25.0) if linear_beta is not None else u
+        expected = (gate * up).bfloat16()
+    else:
+        expected = (F.silu(g) * u).bfloat16()
+    expected_grad, = torch.autograd.grad(expected, z, dy)
+    actual = _GatedActivation.apply(z, _activation_options(activation, 4.0, linear_beta))
+    actual_grad, = torch.autograd.grad(actual, z, dy)
+    _assert_gradient(actual, expected, 0.004)
+    _assert_gradient(actual_grad, expected_grad, 0.004)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"latent_down_weight": torch.empty(1)},
+    {"shared_fc1_weight": torch.empty(1)},
+    {"shared_gate_weight": torch.empty(1)},
+    {"latent_norm_weight": torch.empty(1)},
+    {"activation": "gelu"},
+    {"activation_beta": float("nan")},
+    {"activation_linear_beta": 0.0},
+    {"norm_eps": -1},
+    {"compute": "fp16"},
+    {"fuse_shared_gemm": True},
+])
+def test_latent_shared_training_rejects_invalid_options(kwargs):
+    x = torch.empty(2, 512, device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros((2, 8), device="cuda", dtype=torch.int32)
+    p = torch.ones((2, 8), device="cuda")
+    with pytest.raises(ValueError):
+        te.mega_moe_training(x, ids, p, [], [], **kwargs)
+
+
+def test_latent_shared_training_validates_before_dense_launch(monkeypatch):
+    x = torch.empty(2, 512, device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros((2, 8), device=x.device, dtype=torch.int32)
+    p = torch.ones((2, 8), device=x.device)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Dense work launched before routed shape validation")
+
+    monkeypatch.setattr(F, "linear", unexpected)
+    with pytest.raises(ValueError, match="FC1 and FC2 weights"):
+        te.mega_moe_training(
+            x, ids, p, [x.new_empty(256, 256)], [x.new_empty(512, 128)],
+            shared_fc1_weight=x.new_empty(256, 512),
+            shared_fc2_weight=x.new_empty(512, 128),
+        )
+
+
+@pytest.mark.parametrize("latent", [False, True])
+@pytest.mark.parametrize("compute", ["bf16"])
+def test_latent_shared_training_preserves_bf16_under_autocast(monkeypatch, latent, compute):
+    import transformer_engine.pytorch.mega_moe as moe
+    from transformer_engine.pytorch._mega_moe_train import _SharedResidual, _combine_output
+
+    # Isolate the dense precision policy; distributed expert math is checked by
+    # the independent full-block EP tests. The opaque residual has one gradient
+    # edge, matching the routed Function's contract.
+    class Routed(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, residual):
+            return _combine_output(x.unsqueeze(1), residual)
+
+        @staticmethod
+        def backward(ctx, dy):
+            return dy, None
+
+    def routed(x, *args, residual=None, **kwargs):
+        assert x.dtype == torch.bfloat16
+        if residual is None:
+            return x.clone()
+        assert residual[0].dtype == residual[2].dtype == torch.bfloat16
+        return _SharedResidual.apply(Routed.apply(x, residual), residual[0], residual[2])
+
+    monkeypatch.setattr(moe, "_run_mega_moe", routed)
+    torch.manual_seed(876)
+    x = torch.randn(9, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    h = 256 if latent else 512
+    ids = torch.zeros((9, 8), device=x.device, dtype=torch.int32)
+    p = torch.ones((9, 8), device=x.device)
+    weight = lambda *shape: (torch.randn(*shape, device=x.device, dtype=x.dtype) / 32).requires_grad_()
+    dense = dict(shared_fc1_weight=weight(256, 512), shared_fc2_weight=weight(512, 128),
+                 shared_gate_weight=weight(1, 512))
+    if latent:
+        dense.update(latent_down_weight=weight(h, 512), latent_up_weight=weight(512, h),
+                     latent_norm_weight=torch.ones(h, device=x.device, dtype=x.dtype, requires_grad=True))
+    params = (x, *dense.values())
+    args = (x, ids, p, [x.new_empty(256, h)], [x.new_empty(h, 128)])
+    dy = torch.randn_like(x)
+    expected = te.mega_moe_training(*args, compute=compute, overlap_shared=True, **dense)
+    expected_grads = torch.autograd.grad(expected, params, dy)
+    with torch.autocast("cuda", dtype=torch.float16):
+        actual = te.mega_moe_training(*args, compute=compute, overlap_shared=True, **dense)
+    assert actual.dtype == torch.bfloat16
+    actual_grads = torch.autograd.grad(actual, params, dy)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
+def test_latent_shared_training_joins_stream_on_error(monkeypatch):
+    x = torch.ones(2, 512, device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros((2, 8), device=x.device, dtype=torch.int32)
+    p = torch.ones((2, 8), device=x.device)
+    a = torch.ones(8192, 8192, device=x.device, dtype=x.dtype)
+    b = torch.empty_like(a)
+    torch.mm(a, a, out=b)
+    torch.cuda.synchronize()
+    linear = F.linear
+    calls = 0
+    pending = torch.cuda.Event()
+
+    def delayed(*args, **kwargs):
+        nonlocal calls
+        result = linear(*args, **kwargs)
+        calls += 1
+        if calls == 2:
+            for _ in range(16):
+                torch.mm(a, a, out=b)
+            pending.record()
+        return result
+
+    monkeypatch.setattr(F, "linear", delayed)
+    with pytest.raises(NotImplementedError, match="supported eager"):
+        te.mega_moe_training(
+            x, ids, p, [x.new_ones(256, 512)], [x.new_ones(512, 128)],
+            shared_fc1_weight=x.new_ones(256, 512),
+            shared_fc2_weight=x.new_ones(512, 128), overlap_shared=True,
+        )
+    end = torch.cuda.current_stream().record_event()
+    end.synchronize()
+    assert calls == 2 and pending.query()
+
+
+@pytest.mark.parametrize("rows,hidden,strided,need_x,need_w", [
+    (0, 512, False, True, True), (129, 640, True, True, True),
+    (7, 2560, False, True, True), (7, 4096, False, True, True),
+    (7, 8192, False, True, True), (25, 512, False, True, False),
+    (25, 512, False, False, True),
+])
+def test_shared_gate_linear_gradient(rows, hidden, strided, need_x, need_w):
+    from transformer_engine.pytorch._mega_moe_train import _SharedGateLinear
+
+    torch.manual_seed(28181)
+    stride = 2 if strided else 1
+    x = torch.randn(rows, hidden * stride, device="cuda", dtype=torch.bfloat16)[:, ::stride]
+    weight = torch.randn(1, hidden * stride, device=x.device, dtype=x.dtype)[:, ::stride]
+    grad = torch.randn(rows, stride, device=x.device, dtype=x.dtype)[:, ::stride]
+    weight[:, :3] = weight.new_tensor([0.0, -0.0, 1.0])
+    if rows:
+        grad[:3, 0] = grad.new_tensor([0.0, -0.0, 1.0])
+    x.requires_grad_(need_x)
+    weight.requires_grad_(need_w)
+    params = [value for value in (x, weight) if value.requires_grad]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            with torch.autocast("cuda", enabled=False):
+                expected = F.linear(x, weight)
+                actual = _SharedGateLinear.apply(x, weight)
+            want = torch.autograd.grad(expected, params, grad)
+            got = torch.autograd.grad(actual, params, grad)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for value, reference in zip(got, want, strict=True):
+                torch.testing.assert_close(value, reference, rtol=0, atol=0)
+            with torch.no_grad():
+                weight.add_(0.03125)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.parametrize("tokens,topk,hidden", [(0, 10, 641), (7, 3, 641), (17, 10, 512), (9, 16, 2048)])
+def test_training_combine_matches_native(tokens, topk, hidden):
+    from transformer_engine.pytorch._mega_moe_train import _combine_output
+
+    slots = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(_combine_output(slots, None), tex.mega_moe_combine(slots),
+                               atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("topk,hidden,gated", [
+    (6, 640, False), (10, 640, False), (16, 640, False),
+    (10, 2560, True), (10, 4096, True), (10, 8192, True),
+])
+def test_shared_combine_preserves_rounding_and_gradient(topk, hidden, gated):
+    from transformer_engine.pytorch._mega_moe_train import _combine_output, _SharedResidual
+
+    slots = torch.randn(7, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn(7, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gate = torch.randn(7, 1, device="cuda", dtype=torch.bfloat16, requires_grad=True) if gated else None
+    if gated:
+        with torch.no_grad():
+            gate[:3, 0] = gate.new_tensor([-80, 0, 80])
+    routed = tex.mega_moe_combine(slots).requires_grad_()
+    expected = routed + (shared * torch.sigmoid(gate) if gated else shared)
+    combined = _combine_output(slots, (shared, None, gate))
+    if gated:
+        _assert_gradient(combined, expected, 0.004)
+    else:
+        torch.testing.assert_close(combined, expected, atol=0, rtol=0)
+    # Routed derivative comes from its existing autograd Function; the bridge
+    # supplies the second, shared edge without another numerical output add.
+    source = combined.detach().requires_grad_()
+    output = _SharedResidual.apply(source, shared, gate)
+    output.add_(1.0)  # Typical residual update must retain both gradient edges.
+    grad = torch.randn_like(output)
+    extra = (gate,) if gated else ()
+    got = torch.autograd.grad(output, (source, shared, *extra), grad)
+    want = torch.autograd.grad(expected, (routed, shared, *extra), grad)
+    for value, reference in zip(got, want, strict=True):
+        _assert_gradient(value, reference, 0.004)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -229,6 +489,42 @@ def test_wgrad_uses_live_rows_with_padded_offsets(m, n):
             _assert_gradient(grads[i][rows[:, None], columns], ref.to(x.dtype), 0.006)
 
 
+@pytest.mark.parametrize("m,n", [(1280, 2560), (2560, 640)])
+def test_flash_wgrad_accumulates_live_rows(m, n):
+    torch.manual_seed(641)
+    # A 32-expert, 1,280-row stride selects the BF16 Flash accumulation path.
+    # Cover the fixed 1,024-row pipeline, ragged and short reductions, and empty experts.
+    stride = 1280
+    counts = [0, 63, 191, 192, 513, 960, 1024, 1153] * 4
+    x = torch.full((len(counts) * stride, n), 7, device="cuda", dtype=torch.bfloat16)
+    dy = x.new_full((len(counts) * stride, m), -5)
+    offsets = torch.arange(len(counts) + 1, device=x.device, dtype=torch.int32) * stride
+    lengths = torch.tensor(counts, device=x.device, dtype=torch.int32)
+    starts = [3 + expert % 5 for expert in range(len(counts))]
+    grads = [x.new_full((m, n), initial) for initial in starts]
+
+    # Keep padding nonzero and use small integer operands for an exact FP32 dot product.
+    for expert, count in enumerate(counts):
+        active = slice(expert * stride, expert * stride + count)
+        x[active].random_(-1, 2)
+        dy[active].random_(-1, 2)
+    tex.mega_moe_wgrad(dy, x, offsets, grads, True, lengths)
+
+    # Check both sides of the tile boundaries, including the two five-column
+    # groups of FC1 and the final 128 columns of FC2.
+    rows = torch.arange(0, m, 256, device=x.device)
+    rows = torch.cat((rows, rows + 255))
+    cols = torch.arange(0, n, 256, device=x.device)
+    cols = torch.cat((cols, (cols + 255).clamp_max(n - 1)))
+    for expert, (grad, count, initial) in enumerate(zip(grads, counts, starts, strict=True)):
+        if count == 0:
+            assert torch.all(grad == initial)
+            continue
+        active = slice(expert * stride, expert * stride + count)
+        expected = dy[active, rows].float().T @ x[active, cols].float() + initial
+        torch.testing.assert_close(grad[rows[:, None], cols], expected.to(x.dtype), atol=0, rtol=0)
+
+
 def test_backward_rejects_overlapping_outputs_with_separate_storage():
     rows, hidden, intermediate = 5, 256, 128
     x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
@@ -253,6 +549,30 @@ def test_backward_rejects_overlapping_outputs_with_separate_storage():
         tex.mega_moe_bulk_pull(ids, ids, dy, x, 1, 0, out=torch.from_dlpack(dy))
     torch.testing.assert_close(dy, saved_dy, atol=0, rtol=0)
     torch.testing.assert_close(probs, saved_probs, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("m,n", [(512, 1024), (1024, 512)])
+def test_long_wgrad_preserves_explicit_live_bounds(m, n):
+    offsets = torch.arange(4, device="cuda", dtype=torch.int32) * 4096
+    lengths = torch.tensor([0, 128, 256], device="cuda", dtype=torch.int32)
+    left = torch.full((12288, m), float("nan"), device="cuda", dtype=torch.bfloat16)
+    right = torch.full((12288, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    for expert, count in enumerate((0, 128, 256)):
+        left[expert * 4096 : expert * 4096 + count] = 1
+        right[expert * 4096 : expert * 4096 + count] = 1
+    outputs = [torch.empty((m, n), device="cuda", dtype=left.dtype) for _ in range(3)]
+    # Explicit live lengths must exclude poisoned padding even for expert
+    # intervals long enough to qualify for the static-stride schedule.
+    tex.mega_moe_wgrad(left, right, offsets, outputs, False, lengths)
+    for value, count in zip(outputs, (0, 128, 256), strict=True):
+        torch.testing.assert_close(value, torch.full_like(value, count), atol=0, rtol=0)
+    # Training's zero-filled padding permits the full-CSR variant without
+    # changing either the wide gradient or the tall pipelined gradient.
+    left.nan_to_num_(nan=0)
+    right.nan_to_num_(nan=0)
+    tex.mega_moe_wgrad(left, right, offsets, outputs, False)
+    for value, count in zip(outputs, (0, 128, 256), strict=True):
+        torch.testing.assert_close(value, torch.full_like(value, count), atol=0, rtol=0)
 
 
 def test_routed_activation_skips_padded_rows():
@@ -285,3 +605,44 @@ def test_routed_activation_skips_padded_rows():
         torch.testing.assert_close(value[~live], torch.zeros_like(value[~live]), atol=0, rtol=0)
     # A valid zero-probability route still has a derivative with respect to its weight.
     assert dp[0] > 0
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("fanout", [False, True])
+@pytest.mark.parametrize("rows", [256, 2048])
+def test_bf16_training_pull_preserves_fanout_across_pipeline_prefix(transpose, fanout, rows):
+    torch.manual_seed(1093)
+    k, capacity, topk = 3072, 256, 8
+    n = 2048 if transpose else 1024
+    peer = torch.randn((capacity * (1 + topk), k), device="cuda", dtype=torch.bfloat16)
+    row = torch.arange(rows, device="cuda", dtype=torch.int64)
+    live = (row % 256 < 113) & (row < 7 * 256)
+    route = torch.where(live, row % 256 * topk + row // 256, -1)
+    experts = (torch.arange(rows // 256, device="cuda", dtype=torch.int32) // 4).contiguous()
+    links = None
+    if fanout:
+        # The first tile supplies duplicates on both sides of the prefix. Its
+        # writes must complete before a consumer uses any of those later rows.
+        successor = torch.where(row < 6 * 256, row + 257, 0).to(torch.int32)
+        links = torch.where(live, torch.where(row < 256, successor, ~successor), 0)
+    weights = [
+        (torch.randn((n, k) if transpose else (k, n), device="cuda") / k**0.5).bfloat16()
+        for _ in range(2)
+    ]
+    for _ in range(3):
+        peer.normal_()
+        packed = torch.full((rows, k), float("nan"), device="cuda", dtype=torch.bfloat16)
+        actual = tex._mega_moe_train_linear(
+            packed, weights, route, experts, [peer] * 8, 0, capacity, True, transpose,
+            topk=topk, links=links,
+        )
+        expected_input = torch.zeros_like(packed)
+        expected_input[live] = peer[(route[live] % 2**32) // topk]
+        torch.testing.assert_close(packed, expected_input, atol=0, rtol=0)
+        expected = torch.cat([
+            expected_input[first:first + 1024].float()
+            @ (weight.float().T if transpose else weight.float())
+            for first, weight in zip((0, 1024), weights, strict=True)
+        ]).bfloat16()
+        assert torch.isfinite(actual).all()
+        _assert_gradient(actual, expected, 0.004)

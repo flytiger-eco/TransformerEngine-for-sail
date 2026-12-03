@@ -455,10 +455,10 @@ struct CollectiveMma<
     // __syncthreads();
   }
   // Keep the K pipeline active across adjacent N tiles.
-  template <class Acc, class TensorA, class TensorB, class AfterNTile>
-  CUTLASS_DEVICE void compute_nexpand(Acc& accum, TensorA gA, TensorB gB,
-                                      int k_tiles_per_n, int thread_idx, char* smem_buf,
-                                      AfterNTile&& after_n_tile, int n_tile_start, int columns = 4) {
+  template <bool StageOutput = false, class Acc, class TensorA, class TensorB, class AfterNTile>
+  CUTLASS_DEVICE void compute_nexpand(Acc& accum, TensorA gA, TensorB gB, int k_tiles_per_n,
+                                      int thread_idx, char* smem_buf, AfterNTile&& after_n_tile,
+                                      int n_tile_start, int columns = 4) {
     constexpr bool persistent_tile =
         (DispatchPolicy::Stages == 3 && size<0>(TileShape{}) == 256) ||
         (DispatchPolicy::Stages == 2 && size<0>(TileShape{}) == 128 && size<1>(TileShape{}) == 256);
@@ -518,22 +518,26 @@ struct CollectiveMma<
     copy(smem_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_view(_,_,Int<0>{}));
     copy(smem_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_view(_,_,Int<0>{}));
 
-    int consumed_k = 0;
+    int consumed_k = 0, consumed_n = 0;
+    int epilogue_stages[2] = {};
     auto process_kblock = [&](auto k_block) {
       if (k_block == K_BLOCK_MAX - 1) {
         tCsA_p = tCsA(_,_,_,read_pipe);
         tCsB_p = tCsB(_,_,_,read_pipe);
       }
       bool last = k_block == K_BLOCK_MAX - 1 && remaining == -DispatchPolicy::Stages;
-      if (!last) {
-        if constexpr (K_BLOCK_MAX == 1) {
-          cp_async_wait<DispatchPolicy::Stages-2>();
-          __syncthreads();
+      auto load_next = [&]() {
+        if (!last) {
+          if constexpr (K_BLOCK_MAX == 1) {
+            cp_async_wait<DispatchPolicy::Stages - 2>();
+            __syncthreads();
+          }
+          auto next = (k_block + Int<1>{}) % K_BLOCK_MAX;
+          copy(smem_copy_A, tCsA_p(_, _, next), tCrA_view(_, _, next));
+          copy(smem_copy_B, tCsB_p(_, _, next), tCrB_view(_, _, next));
         }
-        auto next = (k_block + Int<1>{}) % K_BLOCK_MAX;
-        copy(smem_copy_A, tCsA_p(_,_,next), tCrA_view(_,_,next));
-        copy(smem_copy_B, tCsB_p(_,_,next), tCrB_view(_,_,next));
-      }
+      };
+      if constexpr (!StageOutput || K_BLOCK_MAX == 1) load_next();
       CUTLASS_PRAGMA_UNROLL
       for (int atom = 0; atom < K_ATOM_PER_COPY; ++atom) {
         auto idx = k_block * K_ATOM_PER_COPY + atom;
@@ -541,18 +545,47 @@ struct CollectiveMma<
         cute::transform(tCrB(_,_,idx), TransformB{});
         cute::gemm(tiled_mma, accum, tCrA(_,_,idx), tCrB(_,_,idx), accum);
       }
+      if constexpr (StageOutput && K_BLOCK_MAX > 1) load_next();
       if (k_block == K_ISSUE_BLOCK) {
         cp_async_wait<DispatchPolicy::Stages-2>();
         __syncthreads();
-        issue_stage(read_pipe, cute::false_type{});
+        if constexpr (StageOutput) {
+          if (consumed_k + 2 >= k_tiles_per_n) {
+            const int half = consumed_k + 2 - k_tiles_per_n;
+            epilogue_stages[half] = read_pipe;
+            auto a = sA(_, _, read_pipe);
+            auto b = sB(_, _, read_pipe);
+            after_n_tile(consumed_n, half, raw_pointer_cast(a.data()), raw_pointer_cast(b.data()),
+                         raw_pointer_cast(a.data()), raw_pointer_cast(b.data()));
+            cp_async_fence();
+          } else {
+            issue_stage(read_pipe, cute::false_type{});
+          }
+        } else {
+          issue_stage(read_pipe, cute::false_type{});
+        }
         if (++read_pipe == DispatchPolicy::Stages) read_pipe = 0;
       }
     };
-    int consumed_n = 0;
     auto finish_n_tile = [&]() {
       if (++consumed_k == k_tiles_per_n) {
         // 下一列已经在飞；回调写回/初始化策略不改变 A/B stage 指针。
-        after_n_tile(consumed_n++);
+        if constexpr (StageOutput) {
+          // The two retired A/B stages hold four quarters of the old BF16 gradient.
+          cp_async_wait<0>();
+          __syncthreads();
+          auto a0 = sA(_, _, epilogue_stages[0]);
+          auto b0 = sB(_, _, epilogue_stages[0]);
+          auto a1 = sA(_, _, epilogue_stages[1]);
+          auto b1 = sB(_, _, epilogue_stages[1]);
+          after_n_tile(consumed_n++, 2, raw_pointer_cast(a0.data()), raw_pointer_cast(b0.data()),
+                       raw_pointer_cast(a1.data()), raw_pointer_cast(b1.data()));
+          __syncthreads();
+          issue_stage(epilogue_stages[0], cute::false_type{});
+          issue_stage(epilogue_stages[1], cute::false_type{});
+        } else {
+          after_n_tile(consumed_n++);
+        }
         consumed_k = 0;
       }
     };

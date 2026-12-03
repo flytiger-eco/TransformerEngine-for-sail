@@ -2,6 +2,8 @@
  * Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * See LICENSE for license information.
  ************************************************************************/
+#include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <mutex>
 #include <set>
@@ -15,6 +17,7 @@
 #include "string_code_mega_moe_fused_l2_cuh.h"
 #include "string_code_mega_moe_fused_protocol_cuh.h"
 #include "string_code_mega_moe_fused_route_cuh.h"
+#include "string_code_mega_moe_grad_args_h.h"
 #include "string_code_mega_moe_train_cuh.h"
 
 namespace transformer_engine::rtc {
@@ -94,14 +97,29 @@ void mega_moe_fused_layers(const MegaMoEFusedArgs &p, cudaStream_t stream) {
 }
 
 void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
-                           cudaStream_t stream) {
-  if (!p.tiles) return;
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared_args) {
+  if (!p.tiles && (!shared_args || !shared_args->rows)) return;
   auto &manager = KernelManager::instance();
   const auto name =
       concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_", pull ? "pull" : "scatter");
   const bool scatter_only = !pull && p.d == nullptr;
-  const auto label = concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk,
-                                    scatter_only ? "_direct" : "", p.links ? "_fanout" : "");
+  // Small FC2 tiles favor a warp-bulk return; dX and wider FC2 tiles avoid
+  // staging. Both optimized paths specialize the known full-tile strides.
+  const int default_return = p.n < 4096 ? 0 : (!transpose || p.n >= 8192 ? 1 : 2);
+  const int return_mode =
+      scatter_only ? partition_sms("NVTE_MOE_TRAIN_RETURN", default_return, 0, 2) : 0;
+  const bool direct_return = return_mode == 1;
+  auto label = concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk, "_peers",
+                              MegaMoETrainArgs::kMaxPeers, scatter_only ? "_direct" : "", "_return",
+                              return_mode, p.links ? "_fanout" : "",
+                              p.grad_z ? "_activation_grad" : "");
+  if (shared_args) {
+    const int64_t tasks = (int64_t(shared_args->rows) / 256) *
+                          ((int64_t(shared_args->n) + 255) / 256);
+    NVTE_CHECK(tasks <= INT_MAX - cuda::sm_count(), "Shared task cursor overflow");
+    NVTE_CHECK(shared_args->transpose == transpose, "BF16 shared weight orientation mismatch");
+    label += concat_strings("_shared_n", shared_args->n, "_k", shared_args->k);
+  }
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -115,9 +133,18 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            "-DNVTE_GG_COMMON_K=1", "-DNVTE_GG_N_EXPAND=1", concat_strings("-DTRAIN_KERNEL=", name),
            concat_strings("-DTRAIN_PULL=", static_cast<int>(pull)),
            concat_strings("-DTRAIN_FANOUT=", static_cast<int>(p.links != nullptr)),
+           concat_strings("-DTRAIN_ACTIVATION_GRAD=", static_cast<int>(p.grad_z != nullptr)),
            concat_strings("-DTRAIN_SCATTER_ONLY=", static_cast<int>(scatter_only)),
+           concat_strings("-DTRAIN_DIRECT_RETURN=", static_cast<int>(direct_return)),
+           concat_strings("-DTRAIN_STATIC_RETURN=", static_cast<int>(return_mode == 2)),
            concat_strings("-DTRAIN_TOPK=", p.topk), concat_strings("-DTRAIN_K=", p.k),
            concat_strings("-DTRAIN_N=", p.n)});
+      if (shared_args) {
+        opts.insert(opts.end(), {"-DNVTE_MOE_BF16_SHARED=1",
+                    concat_strings("-DTRAIN_SHARED_N=", shared_args->n),
+                    concat_strings("-DTRAIN_SHARED_K=", shared_args->k),
+                    concat_strings("-DTRAIN_SHARED_WORKERS=", pull && !transpose ? 8 : 0)});
+      }
       manager.compile(label, name, string_code_mega_moe_train_cuh, "mega_moe_train.cu", opts,
                       headers());
       manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -125,15 +152,14 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
       configured.insert({cuda::current_device(), label});
     }
   }
-  const int sms = cuda::sm_count();
-  // The peer array is zero-initialized and contains either eight or sixteen nonempty buffers.
-  // Direct scatter has no grid barrier. With at least three waves of row tiles, its eight
-  // column tiles per row provide enough work for four waves of independently scheduled CTAs.
-  if (scatter_only && p.peer[8] == nullptr && p.topk == 8 && p.n == 2048 &&
-      p.k == (transpose ? 512 : 1024) && p.capacity == 4096 && p.tiles >= 3 * sms) {
-    manager.launch(label, 4 * sms, 512, 196608, stream, p);
-  } else {
-    manager.launch_cooperative(label, sms, 512, 196608, stream, p);
-  }
+  if (shared_args)
+    manager.launch_cooperative(label, cuda::sm_count(), 512, 196608, stream, *shared_args);
+  else if (scatter_only && p.peer[8] == nullptr && p.topk == 8 && p.n == 2048 &&
+           p.k == (transpose ? 512 : 1024) && p.capacity == 4096 &&
+           p.tiles >= 3 * cuda::sm_count())
+    manager.launch(label, 4 * cuda::sm_count(), 512, 196608, stream, p);
+  else
+    manager.launch_cooperative(label, cuda::sm_count(), 512, 196608, stream, p);
 }
+
 }  // namespace transformer_engine::rtc

@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "common/rtc/mega_moe_grad_args.h"
+#include "pybind.h"
 #include "transformer_engine/activation.h"
 #include "transformer_engine/gemm.h"
 
@@ -163,6 +164,47 @@ void grouped_forward(const Tensor &x, const Tensor &probs, const Tensor &offsets
   linear(activation, local.w2, output);
 }
 
+size_t address_span(const Tensor &input) {
+  if (input.is_non_overlapping_and_dense()) return input.nbytes();
+  size_t elements = 1;
+  for (int64_t dim = 0; dim < input.dim(); ++dim) {
+    elements += (input.size(dim) - 1) * input.stride(dim);
+  }
+  return elements * input.element_size();
+}
+
+// Check independent gradient destinations before collective route admission.
+bool valid_grad_buffers(const Weights &targets, const Weights &weights, const Weights &inputs) {
+  if (targets.empty() || targets.size() != weights.size()) return false;
+  const auto dtype = targets.front().scalar_type();
+  if (dtype != at::kBFloat16 && dtype != at::kFloat) return false;
+
+  using Range = std::pair<uintptr_t, uintptr_t>;
+  std::vector<Range> regions;
+  regions.reserve(targets.size());
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const auto &out = targets[i];
+    if (out.device() != weights[i].device() || out.scalar_type() != dtype || out.requires_grad() ||
+        out.sizes() != weights[i].sizes() || !out.is_contiguous() || out.is_conj() || out.is_neg())
+      return false;
+    const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
+    if (start % 16) return false;
+    regions.emplace_back(start, start + out.nbytes());
+  }
+  std::sort(regions.begin(), regions.end());
+  for (size_t i = 1; i < regions.size(); ++i) {
+    if (regions[i - 1].second > regions[i].first) return false;
+  }
+  for (const auto &input : inputs) {
+    if (!input.numel()) continue;
+    const auto start = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const auto next = std::upper_bound(regions.begin(), regions.end(), start,
+                                       [](uintptr_t p, const Range &r) { return p < r.second; });
+    if (next != regions.end() && next->first < start + address_span(input)) return false;
+  }
+  return true;
+}
+
 // Wrapping a device pointer through DLPack or symmetric memory may give the
 // same allocation multiple StorageImpl identities. Check the actual addresses.
 // The output is contiguous and a strided input can cover a larger span.
@@ -170,15 +212,8 @@ void check_disjoint(const Tensor &out, const Tensor &input) {
   if (!out.numel() || !input.numel()) return;
   const auto a = reinterpret_cast<uintptr_t>(input.data_ptr());
   const auto b = reinterpret_cast<uintptr_t>(out.data_ptr());
-  size_t bytes = input.nbytes();
-  if (a < b && !input.is_non_overlapping_and_dense()) {
-    size_t span = 1;
-    for (int64_t dim = 0; dim < input.dim(); ++dim) {
-      span += (input.size(dim) - 1) * input.stride(dim);
-    }
-    bytes = span * input.element_size();
-  }
-  TORCH_CHECK(a < b ? b - a >= bytes : a - b >= out.nbytes(), "MegaMoE out overlaps an input");
+  TORCH_CHECK(a < b ? b - a >= address_span(input) : a - b >= out.nbytes(),
+              "MegaMoE out overlaps an input");
 }
 
 // The symmetric-memory caller supplies contiguous owner-local storage. An
@@ -517,6 +552,7 @@ void init_mega_moe_bindings(pybind11::module &m) {
   pybind11::class_<GradReady>(m, "MegaMoEGradReady")
       .def(pybind11::init<int>(), pybind11::arg("reserve_sms") = 0)
       .def("wait", &GradReady::wait);
+  m.def("_mega_moe_valid_grad_buffers", &valid_grad_buffers);
   m.def("mega_moe_dgrad", &dgrad, pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_wgrad", &wgrad, pybind11::arg("dy"), pybind11::arg("x"), pybind11::arg("offsets"),
         pybind11::arg("grads"), pybind11::arg("accumulate") = false,

@@ -16,7 +16,7 @@ import triton.language as tl
 from ._mega_moe_peer import _workspace
 
 
-_MAX_LOCAL_EXPERTS = 48
+_MAX_LOCAL_EXPERTS = 64
 
 
 @triton.jit
@@ -50,6 +50,8 @@ def _scan_blocks(
     eligible,
     BINS: tl.constexpr,
     B: tl.constexpr,
+    BETA: tl.constexpr = 4.0,
+    LINEAR_BETA: tl.constexpr = 25.0,
 ):
     expert = tl.program_id(0)
     index = tl.arange(0, B)
@@ -64,6 +66,8 @@ def _scan_blocks(
         tl.store(header + (BINS + 5), tokens)
         tl.store(header + (BINS + 6), k)
         tl.store(header + (BINS + 7), eligible)
+        tl.store(header + (BINS + 8), tl.full((), BETA, tl.float32).to(tl.int32, bitcast=True))
+        tl.store(header + (BINS + 9), tl.full((), LINEAR_BETA, tl.float32).to(tl.int32, bitcast=True))
 
 
 @triton.jit
@@ -78,13 +82,18 @@ def _bases(
     NE: tl.constexpr,
     WORLD: tl.constexpr,
     BINS: tl.constexpr,
+    PEER_HEADERS: tl.constexpr = False,
 ):
     owner = tl.program_id(0)
     expert = tl.arange(0, NE)
     source = tl.arange(0, WORLD)
+    if PEER_HEADERS:
+        headers = _peer(reports, source)
+    else:
+        headers = reports + source * (BINS + 10)
     count = tl.load(
-        reports + source[:, None] * (BINS + 8) + owner * E + expert[None, :],
-        expert[None, :] < E,
+        headers[:, None] + owner * E + expert[None, :],
+        (expert[None, :] < E) & (owner * E + expert[None, :] < BINS),
         0,
     )
     total = tl.sum(count, 0)
@@ -94,7 +103,7 @@ def _bases(
     tl.store(bases + owner * E + expert, begin + previous, expert < E)
     tl.store(report + owner, tl.sum(padded, 0))
     if owner == rank:
-        counts = reports + source * (BINS + 8)
+        counts = headers
         bad = tl.max(tl.load(counts + BINS), 0) != 0
         dropped = tl.load(counts + (BINS + 1))
         experts = tl.load(counts + (BINS + 2))
@@ -106,6 +115,20 @@ def _bases(
         eligible = flags & 1
         bf16, grad = flags & 4, flags & 2
         cap = tl.max(tokens, 0)
+        minimum_cap = tl.where(tl.max(topk, 0) == 6, 1024, 2048)
+        if WORLD == 8 and E == 32:
+            # This narrow MLP supports half-filled owner tiles without falling
+            # back to recomputation. All ranks select from the same reports.
+            narrow_mlp = ((tl.max(hidden, 0) == 3072) & (tl.max(width, 0) == 1024)
+                          & (tl.max(topk, 0) == 8))
+            minimum_cap = tl.where(narrow_mlp, 512, minimum_cap)
+        if WORLD == 8 and E == 64:
+            h, i = tl.max(hidden, 0), tl.max(width, 0)
+            short_bf16 = tl.min(bf16, 0) != 0
+            supported = ((h == 4096) & (i == 1024)) | ((h == 8192) & (i == 2048)) | (
+                (h == 2560) & (i == 640)
+            )
+            minimum_cap = tl.where(short_bf16 & supported & (tl.max(topk, 0) == 10), 512, minimum_cap)
         mismatch = (tl.min(experts, 0) != tl.max(experts, 0)) | (
             tl.min(hidden, 0) != tl.max(hidden, 0)
         )
@@ -113,17 +136,38 @@ def _bases(
             (tl.min(eligible, 0) == 0)
             | (tl.min(width, 0) != tl.max(width, 0))
             | (tl.min(topk, 0) != tl.max(topk, 0))
-            | (cap < tl.where(tl.max(topk, 0) == 6, 1024, 2048))
+            | (cap < minimum_cap)
             | (tl.sum(tokens.to(tl.int64) * topk, 0) + E * 256 >= 2147483648)
         )
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
+        # Cached histogram capacity is common to the group. A larger expert
+        # count requests one collective resize before any route payload is used.
+        status = tl.where((tl.max(flags & 128, 0) != 0) & ~mismatch & ~bad, 11, status)
+        beta = tl.load(counts + (BINS + 8)).to(tl.float32, bitcast=True)
+        linear_beta = tl.load(counts + (BINS + 9)).to(tl.float32, bitcast=True)
+        recipe_mismatch = (tl.min(beta, 0) != tl.max(beta, 0)) | (
+            tl.min(linear_beta, 0) != tl.max(linear_beta, 0)
+        )
+        status = tl.where((tl.max(flags & 16, 0) != 0) & recipe_mismatch, 10, status)
+        status = tl.where(tl.min(flags & 32, 0) != tl.max(flags & 32, 0), 8, status)
+        # Fallback must not split the group between raising and entering inference collectives.
+        shared_residual = flags & 2048
+        residual_mismatch = tl.min(shared_residual, 0) != tl.max(shared_residual, 0)
+        status = tl.where((status == 1) & residual_mismatch, 14, status)
+        status = tl.where(tl.min(flags & 16, 0) != tl.max(flags & 16, 0), 7, status)
+        status = tl.where(mismatch, 3, status)
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
         status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
         status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
+        grad_mode = flags & (256 | 512)
+        status = tl.where(tl.min(grad_mode, 0) != tl.max(grad_mode, 0), 13, status)
+        status = tl.where((tl.min(flags & 1024, 0) == 0)
+                          | ((tl.max(flags & 256, 0) != 0) & (tl.min(grad, 0) == 0)),
+                          12, status)
         tl.store(report + WORLD, status)
         tl.store(report + WORLD + 1, cap)
-        tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 8) + (BINS + 1)))
+        tl.store(report + WORLD + 2, tl.sum(tl.where(source == rank, dropped, 0), 0))
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
@@ -239,13 +283,22 @@ def _push_grad(
     peers,
     n,
     B: tl.constexpr,
+    PARTS: tl.constexpr = 1,
+    BLOCK_PARTS: tl.constexpr = 1,
 ):
     row = tl.program_id(0) * B + tl.arange(0, B)
     entry = tl.load(route + row, row < n, -1)
     valid = entry >= 0
     peer = _peer(peers, (entry >> 32).to(tl.int32))
     slot = (entry & 0xFFFFFFFF).to(tl.int32)
-    tl.store(peer + slot, tl.load(dp + row, valid, 0), valid)
+    if PARTS > 1:
+        col = tl.arange(0, BLOCK_PARTS)
+        partial = tl.load(dp + row[:, None].to(tl.int64) * PARTS + col[None, :],
+                          valid[:, None] & (col[None, :] < PARTS), 0.0)
+        value = tl.sum(partial, 1)
+    else:
+        value = tl.load(dp + row, valid, 0)
+    tl.store(peer + slot, value, valid)
 
 
 class _Scratch:
@@ -289,6 +342,23 @@ def _scratch(group, device, count):
     return scratch
 
 
+def _header_pages(state, group, x, count):
+    # The next iteration may start immediately after the peer barrier. Alternate
+    # pages so every rank has entered that iteration before a page is overwritten.
+    # prepare() completes its local header reads before returning the summary.
+    cache = getattr(state, "training_headers", None)
+    if cache is None or cache[0] != count:
+        stride = triton.cdiv(count, 32) * 32
+        scratch = _Scratch(group, x.device, stride)
+        views = [p.view(torch.int32) for p in scratch.peers]
+        pages = [tuple(p[i * stride:i * stride + count] for p in views) for i in range(2)]
+        cache = (count, scratch, pages)
+        state.training_headers = cache
+        state.training_header_page = 0
+    state.training_header_page ^= 1
+    return cache[1], cache[2][state.training_header_page]
+
+
 def _finish(state):
     state.training_routes.done.synchronize()
 
@@ -318,29 +388,21 @@ def _gather_headers(header, group):
     return reports
 
 
-def agree_fallback_mode(x, group, bf16, grad):
-    """Match the training histogram gather without accessing routes in non-training modes."""
-    flags = (int(bf16) << 2) | (int(grad) << 1)
-    bins = triton.next_power_of_2(group.size() * _MAX_LOCAL_EXPERTS)
-    header = torch.full((bins + 8,), flags, dtype=torch.int32, device=x.device)
-    modes = _gather_headers(header, group)[:, -1].tolist()
-    if any(bool(m & 4) != bf16 for m in modes):
-        raise ValueError("Expert-parallel input dtype must match on every rank")
-    if any(bool(m & 2) != grad for m in modes):
-        raise ValueError("Expert-parallel grad mode must match on every rank")
-
-
-def prepare(x, ids, probs, experts, width, aligned, group):
+def prepare(x, ids, probs, experts, width, aligned, group, *, fanout=True,
+            mode=(True, True), active=True, activation=(False, 4.0, 25.0), shared=False,
+            shared_residual=False, grad_mode=(False, False, True)):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
-    bins = triton.next_power_of_2(world * _MAX_LOCAL_EXPERTS)
+    state = _workspace(group)
+    bins = getattr(state, "training_histogram_bins", triton.next_power_of_2(world * 8))
+    resize = active and 0 < experts <= _MAX_LOCAL_EXPERTS and world * experts > bins
     tokens, k = ids.shape
     hidden = x.size(1)
     slots = ids.numel()
     eligible = (
-        k in (6, 8)
-        and 0 < width <= 16384
-        and width % 256 == 0
+        active and not resize and k in (6, 8, 10, 16)
+        and 256 <= width <= 16384
+        and width % 128 == 0
         and hidden > 0
         and hidden % 256 == 0
         and 0 < experts <= _MAX_LOCAL_EXPERTS
@@ -351,7 +413,12 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     blocks = max(1, triton.cdiv(slots, 256)) if eligible else 1
     hist = torch.empty((blocks, bins + 2), **kwargs)
     prefix = torch.empty((blocks, bins), **kwargs)
-    header = torch.empty(bins + 8, **kwargs)
+    peer_headers = world == 8
+    if peer_headers:
+        header_scratch, pages = _header_pages(state, group, x, bins + 10)
+        header = pages[group.rank()]
+    else:
+        header = torch.empty(bins + 10, **kwargs)
     _count_blocks[(blocks,)](
         ids,
         hist,
@@ -374,15 +441,23 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         width,
         tokens,
         k,
-        4 | 2 | int(eligible),  # BF16, grad enabled, local route eligibility.
+        (int(mode[0]) * 4 | int(mode[1]) * 2 |
+         int(activation[0]) * 16 | int(shared) * 32 |
+         int(resize) * 128 | int(grad_mode[0]) * 256 | int(grad_mode[1]) * 512 |
+         int(grad_mode[2]) * 1024 | int(shared_residual) * 2048 | int(eligible)),
         bins,
         triton.next_power_of_2(scan_blocks),
+        activation[1], activation[2],
     )
     if blocks > scan_blocks:
         cumulative = torch.cumsum(hist, dim=0, dtype=torch.int32)
         torch.sub(cumulative[:, :bins], hist[:, :bins], out=prefix)
         header[: bins + 2].copy_(cumulative[-1])
-    reports = _gather_headers(header, group)
+    if peer_headers:
+        header_scratch.handle.barrier(channel=0)
+        reports = pages
+    else:
+        reports = _gather_headers(header, group)
     rank = group.rank()
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
     e = min(experts, _MAX_LOCAL_EXPERTS)
@@ -391,10 +466,21 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     sizes = torch.empty(2 * e, **kwargs)
     summary = torch.empty(world + 4, **kwargs)
     _bases[(world,)](
-        reports, bases, offsets, sizes, summary, rank, e, triton.next_power_of_2(e), world, bins
+        reports, bases, offsets, sizes, summary, rank, e, triton.next_power_of_2(e), world, bins,
+        PEER_HEADERS=peer_headers,
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if peer_headers and status:
+        # Rejected calls have no payload rendezvous. Finish every peer's
+        # header read before a rank may discard or resize the subgroup.
+        header_scratch.handle.barrier(channel=1)
+        torch.cuda.current_stream(x.device).synchronize()
+    if status == 11:
+        state.training_histogram_bins = triton.next_power_of_2(world * experts)
+        return prepare(x, ids, probs, experts, width, aligned, group, fanout=fanout,
+                       mode=mode, active=active, activation=activation, shared=shared,
+                       shared_residual=shared_residual, grad_mode=grad_mode)
     if status == 4:
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if status == 5:
@@ -403,14 +489,28 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         raise ValueError("Expected expert IDs in range or -1")
     if status == 3:
         raise ValueError("Expert-parallel input width and expert count must match on every rank")
+    errors = {
+        7: "Expert-parallel activation must match on every rank",
+        8: "Expert-parallel shared GEMM policy must match on every rank",
+        10: "Expert-parallel SiTU parameters must match on every rank",
+        12: "Invalid weight_grad_buffers: expected independent aligned contiguous BF16/FP32 "
+            "destinations matching the expert weights, with grad enabled; "
+            "accumulate requires external buffers",
+        13: "Expert-parallel external weight gradient and accumulation policy must match on every rank",
+        14: "Expert-parallel shared residual policy must match on every rank for fallback",
+    }
+    if status in errors:
+        raise ValueError(errors[status])
     if status:
         return None
     rows = host[rank]
-    # For at most two dgrad2 output-column tiles, routing overhead is small
-    # relative to repeated peer reads. The gathered width is identical on all ranks.
-    use_fanout = width <= 2 * 256
+    # Wider source rows also favor deduplication when top-k spans the EP group:
+    # a token commonly visits several experts on the same owner. All dimensions
+    # used here have already been agreed across ranks.
+    use_fanout = fanout and (
+        width <= 2 * 256 or (width <= 4 * 256 and hidden >= 3 * width and k >= world)
+    )
     # Storage is shared across steps. The results saved for backward have independent lifetimes.
-    state = _workspace(group)
     with state.lock:
         scratch = _scratch(group, x.device, max(2 * max(host[:world]), (cap * k + 1) // 2))
         peers = state.buffers(group, ((1 + k) * cap, hidden), x)
