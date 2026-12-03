@@ -14,13 +14,17 @@ Prerequisites
 1. Linux x86_64
 2. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
 3. |driver link|_ supporting CUDA 12.1 or later.
-4. `cuDNN 9.12 <https://developer.nvidia.com/cudnn>`__ or later.
+4. `cuDNN 8.9.5 <https://developer.nvidia.com/cudnn>`__ or later.
 5. `cuDNN Frontend 1.31.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
 
 PyTorch and JAX cuDNN attention require ``nvidia-cudnn-frontend`` version
 1.31.0 or later. JAX builds pin the runtime dependency to the frontend version
 used for the build headers. The JAX extension and frontend Python package must
 use matching versions; rebuild the extension after upgrading that package.
+The minimum cuDNN backend version is for building and loading the library.
+Individual fused operations can require newer versions; for example, THD fused
+attention requires cuDNN 9.6 or later, and cuDNN MXFP8 normalization requires
+9.10 or later.
 
 If the CUDA Toolkit headers are not available at runtime in a standard
 installation path, e.g. within `CUDA_HOME`, set

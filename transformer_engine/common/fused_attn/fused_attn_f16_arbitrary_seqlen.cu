@@ -708,7 +708,9 @@ static F16BwdGraphAndTensors create_graph_f16_bwd(const FusedAttnConfig &cfg) {
     sdpa_backward_options.set_diagonal_band_right_bound(0);
   }
 
-  sdpa_backward_options.set_deterministic_algorithm(deterministic);
+  if (cudnnGetVersion() >= 90000) {
+    sdpa_backward_options.set_deterministic_algorithm(deterministic);
+  }
 
   sdpa_backward_options.set_alibi_mask(is_alibi);
 

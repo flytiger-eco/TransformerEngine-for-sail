@@ -256,9 +256,22 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
   cfg.derive();
   if (message != nullptr) *message = "";
 
-  cudnnHandle_t handle = cudnnExecutionPlanManager::Instance().GetHandle();
   const auto cudnn_runtime_version = cudnnGetVersion();
   const int sm_arch = cuda::sm_arch(cuda::current_device());
+
+  if (cudnn_runtime_version < 90600 && (cfg.is_ragged_q || cfg.is_ragged_kv)) {
+    return reject(message, "This THD fused attention implementation requires cuDNN 9.6.0 or later.");
+  }
+  if ((cudnn_runtime_version < 90200 && cfg.window_size_left != -1) ||
+      (cudnn_runtime_version < 90600 && cfg.window_size_right > 0)) {
+    return reject(message, "The requested sliding window is not supported by this cuDNN version.");
+  }
+  if (cudnn_runtime_version < 90000 && cfg.is_training && cfg.check_for_backward_support &&
+      cfg.deterministic) {
+    return reject(message, "Deterministic fused attention backward requires cuDNN 9.0.0 or later.");
+  }
+
+  cudnnHandle_t handle = cudnnExecutionPlanManager::Instance().GetHandle();
 
   // THD input requires a padding mask
   if ((cfg.is_ragged_q || cfg.is_ragged_kv) && !cfg.is_padding) {
