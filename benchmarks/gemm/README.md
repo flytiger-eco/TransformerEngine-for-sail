@@ -468,3 +468,64 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+## 13. Native FP8 saved-activation training
+
+`te.fp8_mega_moe(..., ep_group=group)` uses native PPU0015 blockwise E4M3
+matmuls for FC1, FC2, both input-gradient projections and both weight gradients.
+Inputs, independent split gate/up parameters, outputs and parameter/input gradients
+are BF16; routing weights and their gradients are FP32. Accumulation and block-scale
+promotion use FP32. The optional DeepGEMM Python package is not required.
+
+The eager peer group must contain 8, 16, 32 or 64 ranks in one physical supernode.
+Use the same symmetric-memory fabric configuration as BF16 training, including
+`NVTE_MOE_FUSED_TRAINING=1` for EP32/64. Supported H is a multiple of 512 and
+I is a multiple of 128 with 512 <= I <= 16384. Top-k is 6/8/10/16 and there are
+at most 64 local experts. Training admission requires at least 1024 source tokens
+on one rank for top-k 6, or 2048 for top-k 8/10/16. The EP8, H3072/I1024,
+32-local-expert, top-k 8 shape also admits capacities starting at 512 tokens.
+Unsupported configurations raise;
+this entry requires
+first-order eager autograd and does not support torch.compile or graph capture.
+
+Source quantization, FP8 payload/scale dispatch and GEMM consumption share one
+cooperative kernel for FC1 and FC2 dgrad. Producers publish ready blocks; consumers
+start on those blocks while later inputs are still being prepared and transferred.
+SwiGLU quantization emits the row-major FC2 operand and its feature-major DW
+operand from the same BF16-rounded activation. Other saved FP8 row caches are
+re-quantized into DW panels with 64x128 left and 128x128 right scales; this
+preparation is included in timing. Native SiLU forward combines activation with
+both FP8 layouts and scales; native SiLU backward combines its derivative, router
+gradient and FP8 quantization. These kernels run outside the FP8 GEMM epilogue.
+SiTU retains its fused Triton activation/quantization kernels.
+Forward activation scales are per-row/K128,
+and expert weight scales are 128x128. Without a prepared-weight handle, both
+weight orientations are refreshed each forward from the caller's independent
+parameters. Parameters retain their native
+split layout, and DW writes their BF16 gradients directly.
+
+An explicit prepared-weight handle can cache both orientations, or defer the
+transpose of already-quantized bytes to backward with `cache_transposes=False`.
+Caller-owned BF16 or FP32 weight-gradient buffers support overwrite and
+accumulation through `te.mega_moe_training(..., compute="fp8")`.
+
+Example using saved activations and prepared FP8 weights:
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_mega_moe_ep8_training.py \
+  --native-fp8 --prequantize-weights --relative-l2-tolerance 0.08 \
+  --hidden 3072 --intermediate 1024 --local-experts 32 --topk 8 --tokens 4096
+```
+
+### Shared experts and latent MoE training
+
+`te.mega_moe_training(..., compute="fp8")` keeps the shared and latent
+projections in BF16. SiLU and SiTU are supported. Setting
+`fuse_shared_gemm=True` pairs supported source-local BF16 shared projections
+with routed FP8 projections. Shared and latent parameter gradients remain
+local contributions for the caller to reduce across replicated ranks.
+
+Run the existing benchmark with `--compute fp8` and the shared/latent options
+to compare serial, fused residual, and paired projections using FP8 routed
+compute. In the capture replay, fresh and prepared FP8 each compare to the
+independent BF16 all-to-all oracle with a relative L2 gate of 0.08.

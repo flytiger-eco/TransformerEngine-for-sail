@@ -25,7 +25,6 @@ from transformer_engine.pytorch.cpp_extensions.gemm import general_grouped_gemm
 from transformer_engine.pytorch.module.base import _2X_ACC_DGRAD, _2X_ACC_WGRAD
 from transformer_engine.pytorch._mega_moe_train import _activation_grad, _save_activation
 from transformer_engine.pytorch.mega_moe import _bf16_forward
-from deep_ep import topk_idx_t
 
 
 @triton.jit
@@ -76,6 +75,8 @@ class DeepTraining(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, ids, probs, base, *weights):
+        from deep_ep import topk_idx_t
+
         e, k = base.experts, ids.size(1)
         w1, w2 = weights[:e], weights[e:]
         idx = ids.to(topk_idx_t)
@@ -193,6 +194,8 @@ class DeepExpandedTraining(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, ids, probs, base, *weights):
+        from deep_ep import topk_idx_t
+
         e = base.experts
         w1, w2 = weights[:e], weights[e:]
         owner_x, _, p, handle, _ = base.buffer.dispatch(
@@ -269,6 +272,29 @@ class DeepExpandedTraining(torch.autograd.Function):
         return dx, None, dp_src, None, *dw1, *dw2
 
 
+def _require_saved_block(out, name):
+    """Check for the routed node below the shared and latent output operators."""
+    pending = [out.grad_fn]
+    seen = set()
+    saved = False
+    while pending:
+        node = pending.pop()
+        if node is None or node in seen:
+            continue
+        if type(node).__name__ == "_TrainBackward":
+            saved = True
+            break
+        seen.add(node)
+        pending.extend(parent for parent, _ in node.next_functions)
+    all_saved = torch.tensor(saved, dtype=torch.int32, device=out.device)
+    dist.all_reduce(all_saved, op=dist.ReduceOp.MIN)
+    if not all_saved.item():
+        raise RuntimeError(
+            f"{name} requires routed saved activations with --reference saved. "
+            "Use --reference rtc to allow a supported fallback."
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -283,6 +309,40 @@ def main():
     )
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=8)
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--hidden", type=int, default=3584)
+    parser.add_argument("--intermediate", type=int, default=3072)
+    parser.add_argument("--tokens", type=int, default=2048)
+    parser.add_argument("--local-experts", type=int, default=8)
+    parser.add_argument("--topk", type=int, default=8)
+    parser.add_argument("--shared-intermediate", type=int, default=0)
+    parser.add_argument("--shared-gate", action="store_true")
+    parser.add_argument("--fuse-shared-gemm", action="store_true",
+                        help="Also compare shared/routed projections in the same FP8 kernel")
+    parser.add_argument("--latent-hidden", type=int, default=0)
+    parser.add_argument("--activation", choices=("silu", "situ"), default="silu")
+    parser.add_argument("--compute", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument(
+        "--prequantize-weights", action="store_true",
+        help="Prepare native FP8 weights once outside F+B timing; report refresh separately",
+    )
+    parser.add_argument(
+        "--native-fp8",
+        action="store_true",
+        help="Compare native saved-activation BF16 and FP8 without an external backend",
+    )
+    parser.add_argument(
+        "--reference",
+        choices=("saved", "rtc"),
+        default="saved",
+        help="Require routed saved activations, or allow the public RTC fallback",
+    )
+    parser.add_argument(
+        "--relative-l2-tolerance",
+        type=float,
+        default=0.012,
+        help="Report and enforce this output/gradient bound; FP8 is a precision tradeoff",
+    )
     parser.add_argument(
         "--seeds",
         type=int,
@@ -291,52 +351,172 @@ def main():
         help="Cycle these balanced routes between rounds",
     )
     args = parser.parse_args()
-    if args.warmup < 0 or args.iters < 1:
+    if args.prequantize_weights and not (args.native_fp8 or args.compute == "fp8"):
+        parser.error("--prequantize-weights requires native FP8")
+    block = (args.shared_intermediate > 0 or args.latent_hidden > 0
+             or args.activation != "silu" or args.compute != "bf16")
+    if block and args.compute != "fp8":
+        parser.error("Shared/latent FP8 training requires --compute fp8")
+    if block and (args.native_fp8 or args.include_recompute):
+        parser.error("Shared/latent block comparison uses --compute and native serial/fused controls")
+    if args.shared_intermediate < 0 or args.latent_hidden < 0 or (args.shared_gate and not args.shared_intermediate):
+        parser.error("Expected nonnegative shared/latent widths; shared gate needs a shared expert")
+    if args.fuse_shared_gemm and (not args.shared_intermediate
+                                  or args.compute != "fp8"):
+        parser.error("--fuse-shared-gemm requires shared experts and FP8 for latent experts")
+    if args.warmup < 0 or args.iters < 1 or args.repeats < 1:
         parser.error("expected nonnegative warmup and positive iteration count")
-    rank = int(os.environ["LOCAL_RANK"])
-    dev = torch.device("cuda", rank)
+    if not 0 < args.relative_l2_tolerance <= 0.1:
+        parser.error("relative L2 tolerance must be in (0,0.1]")
+    rank = int(os.environ["RANK"])
+    dev = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(dev)
     dist.init_process_group("nccl", device_id=dev)
     group = dist.group.WORLD
-    assert group.size() == 8, "expected eight ranks"
+    if not args.native_fp8 and not block:
+        assert group.size() == 8 and args.topk == 8, "DeepEP comparison expects EP8/top-k8"
     torch.manual_seed(1500 + rank)
-    h, i, t = 3584, 3072, 2048
+    h, i, t, e = args.hidden, args.intermediate, args.tokens, args.local_experts
+    expert_h = args.latent_hidden or h
     w1 = [
-        (torch.randn(2 * i, h, device=dev) / h**0.5).bfloat16().requires_grad_() for _ in range(8)
+        (torch.randn(2 * i, expert_h, device=dev) / expert_h**0.5).bfloat16().requires_grad_() for _ in range(e)
     ]
-    w2 = [(torch.randn(h, i, device=dev) / i**0.5).bfloat16().requires_grad_() for _ in range(8)]
+    w2 = [(torch.randn(expert_h, i, device=dev) / i**0.5).bfloat16().requires_grad_() for _ in range(e)]
     x = torch.randn(t, h, device=dev).bfloat16().requires_grad_()
     dy = torch.randn_like(x)
-    batches = [routes(t, 64, 8, seed, rank, dev) for seed in args.seeds]
+    batches = [routes(t, group.size() * e, args.topk, seed, rank, dev) for seed in args.seeds]
     for _, p in batches:
         p.requires_grad_()
     ids, p = batches[0]
     params = (x, p, *w1, *w2)
 
+    def weight(rows, cols):
+        return (torch.randn(rows, cols, device=dev) / cols**0.5).bfloat16().requires_grad_()
+
+    dense = {}
+    if block:
+        # These parameters are replicated across EP token shards.
+        with torch.random.fork_rng(devices=[dev.index]):
+            torch.manual_seed(1500)
+            if args.latent_hidden:
+                dense.update(latent_down_weight=weight(expert_h, h), latent_up_weight=weight(h, expert_h),
+                             latent_norm_weight=torch.ones(expert_h, device=dev, dtype=torch.bfloat16).requires_grad_())
+            if args.shared_intermediate:
+                j = args.shared_intermediate
+                dense.update(shared_fc1_weight=weight(2 * j, h), shared_fc2_weight=weight(h, j))
+                if args.shared_gate:
+                    dense["shared_gate_weight"] = weight(1, h)
+    params = (*params, *dense.values())
+    fp8_weights = None
+    if args.prequantize_weights:
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        # Warm the quantizer before measuring its per-weight-version refresh.
+        prepared = te.quantize_mega_moe_weights(w1, w2)
+        torch.cuda.synchronize()
+        del prepared
+        start.record()
+        fp8_weights = te.quantize_mega_moe_weights(w1, w2)
+        end.record()
+        end.synchronize()
+        elapsed = torch.tensor(start.elapsed_time(end), device=dev)
+        dist.all_reduce(elapsed, dist.ReduceOp.MAX)
+        if not rank:
+            print("WEIGHT_PREPARATION", json.dumps(dict(
+                max_rank_ms=elapsed.item(), included_in_forward_backward=False,
+                refresh="after each optimizer update; reused for unchanged-weight microbatches",
+            )), flush=True)
+
     def saved():
         out = te.bf16_mega_moe(x, ids, p, w1, w2, ep_group=group)
-        assert "TrainBackward" in type(out.grad_fn).__name__
+        if args.reference == "saved":
+            assert "TrainBackward" in type(out.grad_fn).__name__
         return out
 
-    base = Baseline(group, t, h, 8, None, w1, w2, 39)
-    methods = {
-        "saved": saved,
-        "deepep": lambda: DeepTraining.apply(x, ids, p, base, *w1, *w2),
-        "deepep_expanded": lambda: DeepExpandedTraining.apply(x, ids, p, base, *w1, *w2),
-    }
+    base = None
+    if block:
+        def run_block(compute, overlap, fused, paired=False):
+            return te.mega_moe_training(
+                x, ids, p, w1, w2, ep_group=group, compute=compute, activation=args.activation,
+                fp8_weights=fp8_weights if compute == "fp8" else None,
+                overlap_shared=overlap, fuse_shared=fused, fuse_shared_gemm=paired, **dense,
+            )
+        methods = {
+            "serial_" + args.compute: lambda: run_block(args.compute, False, False),
+            "fused_" + args.compute: lambda: run_block(args.compute, False, True),
+            "overlap_" + args.compute: lambda: run_block(args.compute, True, True),
+        }
+        if args.fuse_shared_gemm:
+            methods.update({
+                "paired_" + args.compute: lambda: run_block(args.compute, False, True, True),
+                "paired_overlap_" + args.compute: lambda: run_block(args.compute, True, True, True),
+            })
+        if not rank:
+            print("CONFIG", json.dumps(dict(ep=group.size(), hidden=h, expert_hidden=expert_h,
+                intermediate=i, tokens=t, local_experts=e, topk=args.topk,
+                shared_intermediate=args.shared_intermediate, shared_gate=args.shared_gate,
+                activation=args.activation, compute=args.compute,
+                prequantize_weights=args.prequantize_weights,
+                scope="Complete native latent/shared/routed eager F+B; local replicated gradients; parameter reductions excluded")), flush=True)
+    elif args.native_fp8:
+        methods = {
+            "native_bf16": saved,
+            "native_fp8": lambda: te.fp8_mega_moe(
+                x, ids, p, w1, w2, ep_group=group, fp8_weights=fp8_weights
+            ),
+        }
+        if not rank:
+            print(
+                "CONFIG",
+                json.dumps(
+                    dict(
+                        ep=group.size(),
+                        hidden=h,
+                        intermediate=i,
+                        tokens=t,
+                        local_experts=e,
+                        topk=args.topk,
+                        relative_l2_tolerance=args.relative_l2_tolerance,
+                        scope=(
+                            "public native F+B; source quantization, DW preparation and BF16 gradients included; "
+                            + ("weight quantization and layouts prepared outside timing" if args.prequantize_weights
+                               else "weight quantization and both layouts included")
+                        ),
+                    )
+                ),
+                flush=True,
+            )
+    else:
+        base = Baseline(group, t, h, e, None, w1, w2, 39)
+        methods = {
+            "saved": saved,
+            "deepep": lambda: DeepTraining.apply(x, ids, p, base, *w1, *w2),
+            "deepep_expanded": lambda: DeepExpandedTraining.apply(x, ids, p, base, *w1, *w2),
+        }
     if args.include_recompute:
         methods["recompute"] = lambda: _bf16_forward(x, ids, p, w1, w2, group.group_name)
     # Cross-check every implementation before accepting its samples.
-    ref = None
+    ref, paired_ref = None, None
     for name in methods:
         if not rank:
             print("CHECK", name, flush=True)
         out = methods[name]()
         torch.cuda.synchronize()
+        if block and args.reference == "saved":
+            _require_saved_block(out, name)
         if not rank:
             print("CHECK_BWD", name, flush=True)
         tensors = (out.detach(), *torch.autograd.grad(out, params, dy))
         torch.cuda.synchronize()
+        if args.fuse_shared_gemm and name == "overlap_" + args.compute:
+            paired_ref = tensors
+        if name in ("paired_" + args.compute, "paired_overlap_" + args.compute):
+            drift = torch.stack([(a.float() - b.float()).norm()
+                                 / b.float().norm().clamp_min(1e-12)
+                                 for a, b in zip(tensors, paired_ref, strict=True)])
+            dist.all_reduce(drift, dist.ReduceOp.MAX)
+            if not rank:
+                print(f"MATCHED_{args.compute.upper()}_REL_L2", name, drift.tolist(), flush=True)
+            assert torch.isfinite(drift).all() and drift.max().item() < 0.004
         if not rank:
             print("CHECK_COMPLETE", name, flush=True)
         if ref is None:
@@ -351,18 +531,20 @@ def main():
             dist.all_reduce(drift, dist.ReduceOp.MAX)
             if not rank:
                 print("REL_L2", name, drift.tolist(), flush=True)
-            assert drift.max().item() < 0.012
-    del ref, tensors
+            assert torch.isfinite(drift).all() and drift.max().item() < args.relative_l2_tolerance
+    del ref, paired_ref, tensors
     if args.profile:
-        out = methods["saved"]()
+        out = methods[next(iter(methods))]()
         kernels, _ = profile_kernels(lambda: torch.autograd.grad(out, params, dy))
         if not rank:
             print("BWD_KERNELS", json.dumps(dict(kernels)), flush=True)
     data = {name: [] for name in methods}
+    repeated = []
     a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
-    for round_idx in range(args.warmup + args.iters):
+    for round_idx in range(args.repeats * (args.warmup + args.iters)):
+        step = round_idx % (args.warmup + args.iters)
         ids, p = batches[round_idx % len(batches)]
-        params = (x, p, *w1, *w2)
+        params = (x, p, *w1, *w2, *dense.values())
         order = list(methods)
         order = order[round_idx % len(methods) :] + order[: round_idx % len(methods)]
         for name in order:
@@ -379,19 +561,33 @@ def main():
             )
             dist.all_reduce(elapsed, dist.ReduceOp.MAX)
             sample = elapsed.tolist()
-            if round_idx >= args.warmup:
+            if step >= args.warmup:
                 data[name].append(sample)
             del grad, out
         if not rank:
             print("ROUND", round_idx, flush=True)
+        if step == args.warmup + args.iters - 1:
+            medians = {
+                name: list(map(statistics.median, zip(*values[-args.iters :])))
+                for name, values in data.items()
+            }
+            repeated.append(medians)
+            if not rank:
+                print("REPEAT_MEDIAN", json.dumps(medians), flush=True)
     if not rank:
         print(
             "MEDIAN",
-            json.dumps({k: list(map(statistics.median, zip(*v))) for k, v in data.items()}),
+            json.dumps(
+                {
+                    name: [statistics.median(run[name][j] for run in repeated) for j in range(3)]
+                    for name in methods
+                }
+            ),
             flush=True,
         )
         print("SAMPLES", json.dumps(data), flush=True)
-    base.buffer.destroy()
+    if base is not None:
+        base.buffer.destroy()
     dist.destroy_process_group()
 
 

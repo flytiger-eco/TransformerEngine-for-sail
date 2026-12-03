@@ -18,5 +18,6 @@ struct MegaMoEGradArgs {
   int rows, groups, input_width, output_width;
   bool accumulate;
   int reserve_sms;  // Host launch policy for concurrent EP gradient return.
+  const float *scale_a, *scale_b;  // Native blockwise FP8 panels; null on BF16/FP16 paths.
 };
 }  // namespace transformer_engine::rtc
