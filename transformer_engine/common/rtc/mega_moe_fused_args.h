@@ -7,8 +7,8 @@
 namespace transformer_engine::rtc {
 
 struct MegaMoETrainArgs {
-  static constexpr int kMaxExperts = 48;
-  static constexpr int kMaxPeers = 16;
+  static constexpr int kMaxExperts = 64;
+  static constexpr int kMaxPeers = 64;
   void *peer[kMaxPeers], *a, *d;
   const void *weight[kMaxExperts];
   const void *route;  // Device int64_t source rank and top-k slot, or -1 for padding.
@@ -16,7 +16,21 @@ struct MegaMoETrainArgs {
   const int *links;
   int *ready;
   int tiles, k, n, rank, capacity, topk;
+  const void *grad_z;
+  float *partial_dp;
+  const float *prob;
 };
+
+// Separate payload keeps the routed-only projection ABI unchanged.
+struct MegaMoETrainSharedArgs {
+  MegaMoETrainArgs routed;
+  const void *a, *weight;
+  void *d;
+  int *next;
+  int rows, n, k, transpose;
+};
+static_assert(sizeof(MegaMoETrainArgs) == 1120);
+static_assert(sizeof(MegaMoETrainSharedArgs) == 1168);
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.
 struct MegaMoEFusedArgs {

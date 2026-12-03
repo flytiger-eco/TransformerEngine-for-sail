@@ -10,6 +10,8 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace transformer_engine::rtc {
 
@@ -46,8 +48,12 @@ void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projectio
 
 struct MegaMoEFusedArgs;
 struct MegaMoETrainArgs;
+struct MegaMoETrainSharedArgs;
 void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
-                           cudaStream_t stream);
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared = nullptr);
+void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared,
+                           bool situ_grad);
 void mega_moe_fused_pre_dispatch(const MegaMoEFusedArgs &p, cudaStream_t stream);
 void mega_moe_fused_layers(const MegaMoEFusedArgs &p, cudaStream_t stream);
 

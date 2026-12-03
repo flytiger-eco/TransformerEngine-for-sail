@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import transformer_engine.pytorch as te
+from transformer_engine.pytorch.mega_moe import _activation_options
 
 
 DTYPES = (torch.bfloat16, torch.float16)
@@ -138,6 +139,18 @@ def test_rejects_mismatched_weights():
     with pytest.raises(ValueError, match="weight"):
         w1 = torch.empty(4, 16, device="meta", dtype=torch.float32)
         te.bf16_mega_moe(x, ids, ids.float(), [w1], [x.T])
+
+
+@pytest.mark.parametrize("value", [1e-50, 2.0**-150])
+def test_situ_rejects_parameters_that_round_to_fp32_zero(value):
+    with pytest.raises(ValueError, match=r"SiTU beta .* FP32"):
+        _activation_options("situ", value, 25.0)
+    with pytest.raises(ValueError, match=r"SiTU linear_beta .* FP32"):
+        _activation_options("situ", 4.0, value)
+
+
+def test_situ_preserves_disabled_linear_cap():
+    assert _activation_options("situ", 4.0, None) == (True, 4.0, 0.0)
 
 
 def _require_sm89():
@@ -339,5 +352,627 @@ def test_two_rank_expert_parallel():
     )
 
 
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float32])
+def test_wgrad_device_lengths(accumulate, output_dtype):
+    """Keep ragged/empty expert reductions and independent gradient destinations."""
+    _require_sm89()
+    import transformer_engine_torch as tex
+
+    torch.manual_seed(4051)
+    lengths = [0, 128, 2049]
+    offsets = torch.tensor([0, 0, 128, sum(lengths)], device="cuda", dtype=torch.int32)
+    left = torch.randn(sum(lengths), 512, device="cuda").bfloat16()
+    right = torch.randn(sum(lengths), 256, device="cuda").bfloat16()
+    initial = [torch.randn(512, 256, device="cuda").to(output_dtype) for _ in lengths]
+    grads = [
+        v.clone() if accumulate else torch.full_like(v, float("nan"))
+        for v in initial
+    ]
+    tex.mega_moe_wgrad(left, right, offsets, grads, accumulate)
+    begin = 0
+    for count, actual, old in zip(lengths, grads, initial):
+        expected = (
+            left[begin : begin + count].float().T
+            @ right[begin : begin + count].float()
+        )
+        if accumulate:
+            expected += old.float()
+        assert actual.dtype == output_dtype and torch.isfinite(actual).all()
+        error = (actual.float() - expected).norm() / expected.norm().clamp_min(
+            1e-12
+        )
+        assert error < (0.004 if output_dtype == torch.bfloat16 else 2e-5), error
+        if not count:
+            torch.testing.assert_close(
+                actual, old if accumulate else torch.zeros_like(old), rtol=0, atol=0
+            )
+        begin += count
+
+    if not accumulate and output_dtype == torch.bfloat16:
+        # Captured kernels must read current device-side expert boundaries.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            tex.mega_moe_wgrad(left, right, offsets, grads, False)
+        offsets.copy_(offsets.new_tensor([0, 0, 256, sum(lengths)]))
+        left.add_(0.25)
+        graph.replay()
+        begin = 0
+        for count, actual in zip([0, 256, sum(lengths) - 256], grads):
+            expected = left[begin : begin + count].float().T @ right[begin : begin + count].float()
+            error = (actual.float() - expected).norm() / expected.norm().clamp_min(1e-12)
+            assert torch.isfinite(actual).all() and error < 0.004
+            if not count:
+                assert not torch.count_nonzero(actual)
+            begin += count
+
+
+@pytest.mark.parametrize("dims", [(1024, 2048), (2048, 512)])
+@pytest.mark.parametrize("backend", ["rtc", "grouped"])
+def test_32_expert_wgrad_ragged_reduction(dims, backend):
+    """Keep live expert reductions across short and long packed row counts."""
+    _require_sm89()
+    import transformer_engine_torch as tex
+
+    torch.manual_seed(2048)
+    m, n = dims
+    for typical in (901, 2741):
+        counts = [0, 65, 8191] + [typical + 11 * i for i in range(29)]
+        offsets = [0]
+        for count in counts:
+            offsets.append(offsets[-1] + (count + 255) // 256 * 256)
+        reductions = [(count + 63) // 64 * 64 for count in counts]
+        left = torch.randn(offsets[-1], m, device="cuda", dtype=torch.bfloat16)
+        right = torch.randn(offsets[-1], n, device="cuda", dtype=torch.bfloat16)
+        for begin, count, reduction in zip(offsets[:-1], counts, reductions, strict=True):
+            left[begin + count : begin + reduction].zero_()
+            right[begin + count : begin + reduction].zero_()
+        actual = [left.new_full((m, n), float("nan")) for _ in counts]
+        offsets_device = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        reductions_device = torch.tensor(reductions, device="cuda", dtype=torch.int32)
+        if backend == "grouped":
+            from transformer_engine.pytorch._mega_moe_train import _grouped_wgrad
+
+            _grouped_wgrad(left, right, offsets_device.long(), reductions_device.long(), actual)
+        else:
+            tex.mega_moe_wgrad(left, right, offsets_device, actual, False, reductions_device)
+        for begin, count, grad in zip(offsets[:-1], counts, actual, strict=True):
+            if count == 0:
+                torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=0)
+                continue
+            expected = left[begin : begin + count].float().T @ right[begin : begin + count].float()
+            error = (grad.float() - expected).norm() / expected.norm().clamp_min(1e-12)
+            assert error < 0.004, error
+
+
+def _gather_rows(value, group, counts=None):
+    if counts is None:
+        local = value.new_tensor([value.size(0)], dtype=torch.int64)
+        sizes = [torch.empty_like(local) for _ in range(group.size())]
+        dist.all_gather(sizes, local, group=group)
+        counts = [int(n.item()) for n in sizes]
+    padded = value.new_zeros((max(counts), *value.shape[1:]))
+    padded[:value.size(0)].copy_(value)
+    parts = [torch.empty_like(padded) for _ in counts]
+    dist.all_gather(parts, padded, group=group)
+    return torch.cat([part[:n] for part, n in zip(parts, counts)]), counts
+
+
+def _gated_reference(z, situ):
+    gate, up = z.float().chunk(2, dim=-1)
+    if situ:
+        return 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate) * (25.0 * torch.tanh(up / 25.0))
+    return F.silu(gate) * up
+
+
+class _ReferenceRouted(torch.autograd.Function):
+    """Independent gathered-input PyTorch experts; no native routing/GEMM kernel."""
+
+    @staticmethod
+    def forward(ctx, x, ids, probs, group, situ, *weights):
+        gathered_x, counts = _gather_rows(x, group)
+        gathered_ids, _ = _gather_rows(ids, group, counts)
+        gathered_p, _ = _gather_rows(probs, group, counts)
+        e = len(weights) // 2
+        with torch.enable_grad():
+            gx = gathered_x.float().detach().requires_grad_()
+            gp = gathered_p.detach().requires_grad_()
+            copied = [w.detach().requires_grad_() for w in weights]
+            # Every unused input/empty expert receives an explicit zero gradient.
+            seed = (gx[:1, :1].sum() + gp[:1, :1].sum()) * 0
+            seed = seed + sum(w.flatten()[:1].sum() * 0 for w in copied)
+            local = torch.zeros_like(gx) + seed
+            for expert, (w1, w2) in enumerate(zip(copied[:e], copied[e:])):
+                rows, slots = torch.where(gathered_ids == group.rank() * e + expert)
+                z = F.linear(gx[rows].to(x.dtype), w1)
+                activation = (_gated_reference(z, situ) * gp[rows, slots, None]).to(x.dtype)
+                local = local.index_add(0, rows, F.linear(activation, w2).float())
+        ctx.graph = (local, gx, gp, *copied)
+        ctx.group, ctx.counts, ctx.dtype = group, counts, x.dtype
+        result = local.detach().clone()
+        dist.all_reduce(result, group=group)
+        first = sum(counts[:group.rank()])
+        return result[first:first + x.size(0)].to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, dy):
+        global_dy, _ = _gather_rows(dy, ctx.group, ctx.counts)
+        local, *params = ctx.graph
+        gradients = torch.autograd.grad(local, params, global_dy.float())
+        dx, dp, *dw = gradients
+        dist.all_reduce(dx, group=ctx.group)
+        dist.all_reduce(dp, group=ctx.group)
+        first = sum(ctx.counts[:ctx.group.rank()])
+        last = first + ctx.counts[ctx.group.rank()]
+        ctx.graph = None
+        return dx[first:last].to(ctx.dtype), None, dp[first:last], None, None, *dw
+
+
+def _training_block_worker(model="qwen35", paired=False):
+    """Actual expert/latent/shared widths, including replicated local gradients."""
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl", timeout=timedelta(seconds=600))
+    try:
+        group = dist.group.WORLD
+        h, latent, width, shared_width, topk = {
+            "tiny": (512, None, 512, 512, 10),
+            "tiny64": (512, None, 512, 512, 10),
+            "qwen35": (4096, None, 1024, 1024, 10),
+            "qwen122": (3072, None, 1024, 1024, 8),
+            "qwen38": (8192, None, 2048, 2048, 10),
+            "flash": (2560, None, 640, 640, 10),
+            "kimi": (7168, 3584, 3072, 6144, 16),
+        }[model]
+        experts = {"tiny64": 64, "qwen122": 32}.get(model, 2)
+        base_tokens = 512 if model == "qwen122" else 2048
+        tokens = 0 if group.rank() == group.size() - 1 else base_tokens + group.rank()
+        device = torch.device("cuda", torch.cuda.current_device())
+
+        def weight(rows, cols, *, unaligned=False):
+            value = (torch.randn(rows, cols, device=device) / cols**0.5).bfloat16()
+            if unaligned:
+                storage = value.new_empty(value.numel() + 1)
+                value = storage[1:].view_as(value).copy_(value)
+                assert value.is_contiguous() and value.data_ptr() % 16 == 2
+            return value.requires_grad_()
+
+        # Identical replicated parameters on every EP rank; experts are local.
+        torch.manual_seed(7901)
+        down, up, norm = (None, None, None)
+        if latent is not None:
+            down, up = weight(latent, h), weight(h, latent)
+            norm = torch.ones(latent, device=device, dtype=torch.bfloat16).requires_grad_()
+        shared1 = weight(2 * shared_width, h, unaligned=paired)
+        shared2 = weight(h, shared_width, unaligned=paired)
+        shared_gate = None if latent is not None else weight(1, h)
+        torch.manual_seed(7919 + group.rank())
+        x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16).requires_grad_()
+        ids = ((torch.arange(tokens * topk, device=device) + group.rank()) % (experts * group.size())).reshape(tokens, topk).int()
+        probs = torch.randn(tokens, topk, device=device).softmax(-1).requires_grad_()
+        inner = h if latent is None else latent
+        w1 = [weight(2 * width, inner) for _ in range(experts)]
+        w2 = [weight(inner, width) for _ in range(experts)]
+        replicated = [t for t in (down, up, norm, shared1, shared2, shared_gate) if t is not None]
+        params = (x, probs, *w1, *w2, *replicated)
+        dy = torch.randn_like(x)
+        probe = F.linear(x, down) if latent else x
+        with pytest.raises(ValueError, match="activation must match"):
+            te.bf16_mega_moe(probe, ids, probs, w1, w2, ep_group=group,
+                            activation="situ" if group.rank() else "silu")
+        with pytest.raises(ValueError, match="SiTU parameters must match"):
+            te.bf16_mega_moe(probe, ids, probs, w1, w2, ep_group=group,
+                            activation="situ", activation_beta=4.0 if group.rank() else 5.0)
+        if paired:
+            with pytest.raises(ValueError, match="shared GEMM policy must match"):
+                te.mega_moe_training(
+                    x, ids, probs, w1, w2, ep_group=group, compute="bf16",
+                    latent_down_weight=down, latent_up_weight=up, latent_norm_weight=norm,
+                    shared_fc1_weight=shared1, shared_fc2_weight=shared2,
+                    shared_gate_weight=shared_gate, fuse_shared_gemm=bool(group.rank()),
+                )
+            if model == "tiny64":
+                with torch.no_grad(), pytest.raises(ValueError, match="shared residual policy must match"):
+                    te.mega_moe_training(
+                        x, ids, probs, w1, w2, ep_group=group, compute="bf16",
+                        shared_fc1_weight=shared1, shared_fc2_weight=shared2,
+                        shared_gate_weight=shared_gate, fuse_shared=bool(group.rank()),
+                    )
+        if latent:
+            with pytest.raises(ValueError, match="requires non-latent shared experts"):
+                te.mega_moe_training(
+                    x, ids, probs, w1, w2, ep_group=group, compute="bf16",
+                    latent_down_weight=down, latent_up_weight=up, latent_norm_weight=norm,
+                    shared_fc1_weight=shared1, shared_fc2_weight=shared2,
+                    fuse_shared_gemm=True,
+                )
+        for step in range(2):
+            if step:
+                # Leave a nonempty source rank without owned routes as well as
+                # the zero-token last rank; both must still serve their peers.
+                ids[ids >= (group.size() - 2) * experts] = -1
+                ids[:, 1] = ids[:, 0]  # Repeated routes retain their own p gradient.
+                with torch.no_grad():
+                    shared1.add_(0.0001)
+                    w1[0].mul_(0.999)
+            options = dict(ep_group=group,
+                compute="bf16", activation="situ" if latent else "silu",
+                latent_down_weight=down, latent_up_weight=up, latent_norm_weight=norm,
+                shared_fc1_weight=shared1, shared_fc2_weight=shared2,
+                shared_gate_weight=shared_gate, overlap_shared=bool(step),
+                fuse_shared_gemm=paired,
+            )
+            with torch.autocast("cuda", dtype=torch.float16, enabled=paired and bool(step)):
+                out = te.mega_moe_training(x, ids, probs, w1, w2, **options)
+            actual = (out.detach(), *torch.autograd.grad(out, params, dy))
+            if not step:
+                with torch.no_grad():
+                    evaluation = te.mega_moe_training(x, ids, probs, w1, w2, **options)
+                assert not evaluation.requires_grad
+                torch.testing.assert_close(evaluation, actual[0], atol=0, rtol=0)
+            routed_input = F.linear(x, down) if latent else x
+            routed = _ReferenceRouted.apply(routed_input, ids, probs, group, latent is not None, *w1, *w2)
+            if latent:
+                value = routed.float()
+                routed = (value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-5) * norm.float()).bfloat16()
+                routed = F.linear(routed, up)
+            shared = F.linear(_gated_reference(F.linear(x, shared1), latent is not None).bfloat16(), shared2)
+            if shared_gate is not None:
+                shared = shared * torch.sigmoid(F.linear(x, shared_gate))
+            reference = routed + shared
+            expected = (reference.detach(), *torch.autograd.grad(reference, params, dy))
+            errors = []
+            for value, want in zip(actual, expected, strict=True):
+                assert value.shape == want.shape and value.dtype == want.dtype
+                error = (value.float() - want.float()).norm() / want.float().norm().clamp_min(1e-12)
+                dist.all_reduce(error, op=dist.ReduceOp.MAX)
+                assert torch.isfinite(error) and error.item() < (0.012), (model, step, len(errors), error)
+                errors.append(error.item())
+            print("BLOCK_REL_L2", model, step, errors, flush=True)
+            if step and (model in ("tiny", "tiny64", "qwen35", "qwen122", "kimi")):
+                _check_external_weight_grads(x, ids, probs, w1, w2, dy, group,
+                                             "bf16", actual,
+                                             options=options, extra_params=replicated)
+        if model == "tiny" and paired:
+            # Switch between saved training, inference, and shared training on
+            # independent streams without a caller-provided serialization edge.
+            routed = lambda: te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+            training_reference = routed().detach()
+            with torch.no_grad():
+                inference_reference = routed()
+                shared_reference = te.mega_moe_training(x, ids, probs, w1, w2, **options)
+            a, b = torch.cuda.Stream(), torch.cuda.Stream()
+            for stream in (a, b):
+                stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(a):
+                training_output = routed().detach()
+            with torch.cuda.stream(b), torch.no_grad():
+                inference_output = routed()
+            with torch.cuda.stream(a):
+                shared_output = te.mega_moe_training(x, ids, probs, w1, w2, **options).detach()
+            with torch.cuda.stream(b), torch.no_grad():
+                evaluation_output = te.mega_moe_training(x, ids, probs, w1, w2, **options)
+            torch.cuda.synchronize()
+            for actual, expected in ((training_output, training_reference),
+                                     (inference_output, inference_reference),
+                                     (shared_output, shared_reference),
+                                     (evaluation_output, shared_reference)):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        if paired:
+            pending = te.mega_moe_training(x, ids, probs, w1, w2, **options)
+            with torch.no_grad():
+                shared1.add_(0.0001)
+            with pytest.raises(RuntimeError, match="modified by an inplace"):
+                torch.autograd.grad(pending, params, dy)
+        torch.cuda.synchronize()
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_external_weight_grads(x, ids, probs, w1, w2, dy, group, compute, expected,
+                                *, options=None, extra_params=()):
+    """Exercise real distributed backward into caller-owned BF16 and F32 storage."""
+    params = (x, probs, *w1, *w2, *extra_params)
+    options = dict(options or {}, ep_group=group, compute=compute)
+    for dtype in (torch.bfloat16, torch.float32):
+        preparation = torch.cuda.Stream()
+        preparation.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(preparation):
+            buffers = ([torch.full_like(w, float("nan"), dtype=dtype) for w in w1],
+                       [torch.full_like(w, float("nan"), dtype=dtype) for w in w2])
+        torch.cuda.current_stream().wait_stream(preparation)
+        # Two live forward graphs share destinations. They must not save the
+        # destination's version counter and reject the second backward.
+        outputs = [te.mega_moe_training(
+            x, ids, probs, w1, w2, **options, weight_grad_buffers=buffers,
+            accumulate=bool(microbatch),
+        ) for microbatch in range(2)]
+        for microbatch, output in enumerate(outputs):
+            grads = torch.autograd.grad(output, params, dy, allow_unused=True)
+            count = len(w1) + len(w2)
+            assert all(g is None for g in grads[2:2 + count])
+            for value, want in zip((output, *grads[:2], *grads[2 + count:]),
+                                   (*expected[:3], *expected[3 + count:]), strict=True):
+                torch.testing.assert_close(value, want, atol=0, rtol=0)
+            for value, want in zip((*buffers[0], *buffers[1]), expected[3:3 + count], strict=True):
+                error = (value.float() - (microbatch + 1) * want.float()).norm()
+                error /= ((microbatch + 1) * want.float()).norm().clamp_min(1e-12)
+                assert torch.isfinite(error) and error < 0.006, error
+                if not torch.count_nonzero(want):
+                    assert not torch.count_nonzero(value)
+
+    # Only one rank supplies a bad target or policy. Every participant must
+    # fail before any route payload is published, and remain usable afterwards.
+    valid = ([torch.empty_like(w) for w in w1], [torch.empty_like(w) for w in w2])
+    for bad in ("alias", "overlap", "unaligned", "strided", "negative", "dtype", "requires_grad",
+                "missing", "no_grad", "mode", "accumulate"):
+        buffers, add = valid, False
+        context = nullcontext()
+        if group.rank() == 0:
+            if bad == "alias":
+                buffers = ([w.detach() for w in w1], valid[1])
+            elif bad == "overlap":
+                buffers = ([valid[0][0]] * len(w1), valid[1])
+            elif bad == "unaligned":
+                buffers = ([w.new_empty(w.numel() + 1)[1:].view_as(w) for w in w1], valid[1])
+            elif bad == "strided":
+                buffers = ([w.T.contiguous().T for w in valid[0]], valid[1])
+            elif bad == "negative":
+                buffers = ([torch._neg_view(w) for w in valid[0]], valid[1])
+            elif bad == "dtype":
+                buffers = (valid[0], [w.float() for w in valid[1]])
+            elif bad == "requires_grad":
+                buffers = ([w.detach().requires_grad_() for w in valid[0]], valid[1])
+            elif bad == "missing":
+                buffers, add = None, True
+            elif bad == "no_grad":
+                context = torch.no_grad()
+            elif bad == "mode":
+                buffers = None
+            else:
+                add = True
+        with context, pytest.raises(ValueError, match="weight_grad_buffers|gradient and accumulation policy"):
+            te.mega_moe_training(x, ids, probs, w1, w2, **options,
+                                 weight_grad_buffers=buffers, accumulate=add)
+
+
+
+def _check_training_subgroups(x, ids, p, w1, w2, dy, group):
+    # Alternate two process groups and streams. Neither the current header nor
+    # the accumulated router gradient may be observed from an earlier call.
+    other = dist.new_group(list(range(group.size())))
+    main, side = torch.cuda.current_stream(), torch.cuda.Stream()
+    side.wait_stream(main)
+    try:
+        for step, current in enumerate((group, other, group, other, group, other)):
+            with torch.cuda.stream(side if step % 2 else main):
+                n = x.size(0) - (step % 3)
+                xx, pp = x[:n], p[:n]
+                route = ids[:n].roll(step, dims=1)
+                if group.rank() == step:
+                    route[:1] = -1
+                actual = te.bf16_mega_moe(xx, route, pp, w1, w2, ep_group=current)
+                want = _ReferenceRouted.apply(xx, route, pp, current, False, *w1, *w2)
+                dp, = torch.autograd.grad(actual, pp, dy[:n])
+                ref, = torch.autograd.grad(want, pp, dy[:n])
+                drift = (dp - ref).norm() / ref.norm().clamp_min(1e-12)
+                assert drift.item() < 0.012
+                assert not torch.count_nonzero(dp[route < 0])
+    finally:
+        side.synchronize()
+        main.synchronize()
+        dist.destroy_process_group(other)
+
+
+def _check_te_training_reductions(x, ids, p, w1, w2, dy, group):
+    """Check the checkpoint path, canonical route order and gradient slot mapping."""
+    output = te.mega_moe_training(x, ids, p, w1, w2, ep_group=group)
+    assert type(output.grad_fn).__name__ == "_TrainBackward"
+    with torch.no_grad():
+        initial = te.mega_moe_training(x, ids, p, w1, w2, ep_group=group)
+    assert not initial.requires_grad
+    torch.testing.assert_close(initial, output, rtol=0, atol=0)
+
+    reordered = te.bf16_mega_moe(
+        x, ids.flip(1), p.flip(1), w1, w2, ep_group=group,
+    )
+    torch.testing.assert_close(reordered, output, rtol=0, atol=0)
+    dp, = torch.autograd.grad(output, p, dy)
+    reordered_dp, = torch.autograd.grad(reordered, p, dy)
+    torch.testing.assert_close(reordered_dp, dp, rtol=0, atol=0)
+
+
+def test_training_bf16_reduction():
+    _require_sm89()
+    from transformer_engine.pytorch._mega_moe_train import _combine_output
+
+    slots = torch.tensor([1, 2**-8, -1, 0, 0, 0], device="cuda", dtype=torch.bfloat16)
+    slots = slots.view(1, -1, 1).expand(3, -1, 256).contiguous()
+    expected = torch.zeros_like(slots[:, 0])
+    for values in slots.unbind(dim=1):
+        expected.add_(values)
+    aligned = _combine_output(slots, None)
+    torch.testing.assert_close(aligned, expected, rtol=0, atol=0)
+    assert not torch.equal(slots.float().sum(dim=1).bfloat16(), expected)
+
+
+def _fused_ep_worker(*, shape=None, topk=10, ep_size=8):
+    """Exercise peer indices, ragged inputs and zero-work owners at the given shape."""
+    from transformer_engine.pytorch import _mega_moe_peer as peer
+    from transformer_engine.pytorch.mega_moe import _bf16_forward
+
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", timeout=timedelta(seconds=300))
+    try:
+        group = dist.group.WORLD
+        assert group.size() == ep_size
+        extended_checks = shape is None and ep_size == 8
+        active_owner = group.size() - 1 if ep_size == 64 else 0
+        active_slots = 2 if ep_size == 64 else 5
+        torch.manual_seed(3917 + group.rank())
+        tokens, hidden, width, experts = 2048 + group.rank(), 512, 256, 2
+        if shape is not None:
+            hidden, width = shape
+        x = (torch.randn(tokens, hidden, device="cuda") * 0.1).bfloat16().requires_grad_()
+        p = torch.randn(tokens, topk, device="cuda").softmax(1).requires_grad_()
+        ids = (
+            (
+                (torch.arange(tokens * topk, device="cuda") + group.rank() * 17)
+                % (experts * group.size())
+            )
+            .reshape(tokens, topk)
+            .int()
+        )
+        w1 = [
+            (torch.randn(2 * width, hidden, device="cuda") * 0.02).bfloat16().requires_grad_()
+            for _ in range(experts)
+        ]
+        w2 = [
+            (torch.randn(hidden, width, device="cuda") * 0.02).bfloat16().requires_grad_()
+            for _ in range(experts)
+        ]
+        dy = torch.randn_like(x)
+        params = (x, p, *w1, *w2)
+        if extended_checks:
+            _check_te_training_reductions(x, ids, p, w1, w2, dy, group)
+            _check_training_subgroups(x, ids, p, w1, w2, dy, group)
+        # Different local expert counts must fail collectively before selecting
+        # a smaller routing histogram and its collective buffer dimensions.
+        with pytest.raises(ValueError, match="expert count"):
+            count_w1 = w1 * 5 if group.rank() == 0 else w1
+            count_w2 = w2 * 5 if group.rank() == 0 else w2
+            te.bf16_mega_moe(x, ids, p, count_w1, count_w2, ep_group=group)
+        # Grow the common histogram beyond its initial capacity, then return
+        # to the smaller expert list without dropping or reordering any routes.
+        large_w1 = [w.detach().clone().requires_grad_() for w in w1 * 5]
+        large_w2 = [w.detach().clone().requires_grad_() for w in w2 * 5]
+        large_params = (x, p, *large_w1, *large_w2)
+        method = te.bf16_mega_moe
+        large = method(x, ids, p, large_w1, large_w2, ep_group=group)
+        large_actual = (large.detach(), *torch.autograd.grad(large, large_params, dy))
+        with patch.object(peer, "_peer_supported", return_value=False):
+            ref = te.mega_moe_training(x, ids, p, large_w1, large_w2, ep_group=group)
+            large_expected = (ref.detach(), *torch.autograd.grad(ref, large_params, dy))
+        for value, reference in zip(large_actual, large_expected, strict=True):
+            drift = (value.float() - reference.float()).norm()
+            drift /= reference.float().norm().clamp_min(1e-12)
+            dist.all_reduce(drift, op=dist.ReduceOp.MAX)
+            assert torch.isfinite(drift) and drift.item() < (0.012), drift
+        del large, large_actual, large_expected, large_params, large_w1, large_w2
+        for step in range(2):
+            if step:
+                # Duplicate routes, masked slots and only one active global expert.
+                # All other owners have zero GEMM work but must join the barriers.
+                ids[:, :active_slots] = active_owner * experts
+                ids[:, active_slots:] = -1
+                if ep_size == 64:
+                    # Exercise a high peer as the only active owner and keep
+                    # some source tokens entirely masked.
+                    ids[::17] = -1
+                with torch.no_grad():
+                    w1[0].add_(0.01)
+            method = te.bf16_mega_moe
+            y = method(x, ids, p, w1, w2, ep_group=group)
+            assert type(y.grad_fn).__name__ == "_TrainBackward"
+            actual = (y.detach(), *torch.autograd.grad(y, params, dy))
+            with patch.object(peer, "_peer_supported", return_value=False):
+                ref = _bf16_forward(x, ids, p, w1, w2, group.group_name)
+                expected = (ref.detach(), *torch.autograd.grad(ref, params, dy))
+            for value, reference in zip(actual, expected, strict=True):
+                assert value.dtype == reference.dtype and torch.isfinite(value).all()
+                drift = (value.float() - reference.float()).norm()
+                drift /= reference.float().norm().clamp_min(1e-12)
+                dist.all_reduce(drift, op=dist.ReduceOp.MAX)
+                assert drift.item() < (0.012), (step, drift)
+            if step:
+                assert not torch.count_nonzero(actual[2][ids < 0])
+                dropped = (ids < 0).all(dim=1)
+                assert not torch.count_nonzero(actual[0][dropped])
+                assert not torch.count_nonzero(actual[1][dropped])
+                if group.rank() != active_owner:
+                    assert all(not torch.count_nonzero(dw) for dw in actual[3:])
+            if extended_checks:
+                _check_external_weight_grads(x, ids, p, w1, w2, dy, group,
+                                             "bf16", actual)
+        if extended_checks:
+            # No owner receives any token. Overwrite must clear NaNs in all DW
+            # destinations; accumulation must preserve the resulting zeros.
+            ids.fill_(-1)
+            y = method(x, ids, p, w1, w2, ep_group=group)
+            empty = (y.detach(), *torch.autograd.grad(y, params, dy))
+            assert all(not torch.count_nonzero(t) for t in empty)
+            _check_external_weight_grads(x, ids, p, w1, w2, dy, group,
+                                         "bf16", empty)
+        torch.cuda.synchronize()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("shape,topk", [(None, 10), ((2560, 640), 10), ((3584, 3072), 16)])
+def test_eight_rank_fused_training(shape, topk):
+    _require_sm89()
+    if torch.cuda.device_count() < 8:
+        pytest.skip("Fused training test requires eight PPUs")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc-per-node=8",
+            str(Path(__file__).resolve()),
+            "--fused-training",
+            *(["--shape", *map(str, shape)] if shape is not None else []),
+            "--topk", str(topk),
+        ],
+        check=True,
+        timeout=600,
+    )
+
+
+@pytest.mark.parametrize("model,paired", [
+    ("qwen35", False),
+    ("qwen122", False),
+    ("qwen122", True),
+    ("kimi", False),
+    ("tiny64", False),
+    ("tiny64", True),
+    ("tiny", True),
+    ("qwen35", True),
+    ("flash", True),
+    ("qwen38", True),
+])
+def test_eight_rank_latent_shared_training(model, paired):
+    _require_sm89()
+    if torch.cuda.device_count() < 8:
+        pytest.skip("Shared training test requires eight PPUs")
+    subprocess.run(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=8",
+         str(Path(__file__).resolve()), "--moe-training-block", "--model", model,
+         *(["--paired-shared"] if paired else [])],
+        env={**os.environ, "NVTE_MOE_FUSED_TRAINING": "1"}, check=True, timeout=900,
+    )
+
+
 if __name__ == "__main__":
-    _ep_worker()
+    if "--moe-training-block" in sys.argv:
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--moe-training-block", action="store_true")
+        parser.add_argument("--paired-shared", action="store_true")
+        parser.add_argument("--model", choices=("tiny", "tiny64", "qwen35", "qwen122", "qwen38", "flash", "kimi"), default="qwen35")
+        args = parser.parse_args()
+        _training_block_worker(args.model, args.paired_shared)
+    elif "--fused-training" in sys.argv:
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--fused-training", action="store_true")
+        parser.add_argument("--shape", type=int, nargs=2)
+        parser.add_argument("--topk", type=int, default=10)
+        parser.add_argument("--ep-size", type=int, choices=(8, 64), default=8)
+        args = parser.parse_args()
+        _fused_ep_worker(shape=args.shape, topk=args.topk, ep_size=args.ep_size)
+    else:
+        _ep_worker()

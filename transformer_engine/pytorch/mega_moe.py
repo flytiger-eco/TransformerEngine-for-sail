@@ -2,9 +2,10 @@
 #
 # See LICENSE for license information.
 
-"""Routed BF16 and FP16 SwiGLU training on the PPU RTC backend."""
+"""PPU MegaMoE training with routed BF16 and optional shared/latent experts."""
 
 from functools import lru_cache
+import math
 import os
 import sys
 from typing import Optional, Sequence
@@ -127,7 +128,8 @@ _bf16_forward = _register_ops("bf16")
 _fp16_forward = _register_ops("fp16")
 
 
-def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward):
+def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward,
+              **options):
     if not torch.compiler.is_compiling() and x.is_cuda and not is_fake(x):
         _show_replay_hint()
         if mode := os.getenv("NVTE_MOE_CAPTURE_TAG"):
@@ -145,15 +147,15 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
                         ep_group,
                         dtype,
                         forward,
+                        **options,
                     )
     return _run_mega_moe(
-        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
+        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward,
+        **options,
     )
 
 
-def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
-):
+def _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, dtype, *, hidden=None):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
     if expert_ids.dtype != torch.int32 or routing_weights.dtype != torch.float32:
@@ -169,7 +171,7 @@ def _run_mega_moe(
         raise ValueError("routes and x must be on the same device")
     if not fc1_weights or len(fc1_weights) != len(fc2_weights):
         raise ValueError("expected one FC1/FC2 weight pair per local expert")
-    hidden = x.size(1)
+    hidden = x.size(1) if hidden is None else hidden
     if fc2_weights[0].ndim != 2:
         raise ValueError("FC2 weight must be [H,I]")
     intermediate = fc2_weights[0].size(1)
@@ -178,11 +180,47 @@ def _run_mega_moe(
             raise ValueError("FC1 and FC2 weights must have shapes [2I,H] and [H,I]")
         if any(w.dtype != dtype or w.device != x.device for w in (w1, w2)):
             raise ValueError("expert weights must have the same dtype and device as x")
+
+
+def _weight_grad_buffers(buffers, accumulate, weights, protected):
+    """Validate external destinations without synchronizing or writing a tensor."""
+    if buffers is None and accumulate is False:
+        return None, True
+    invalid = ((), (), False)
+    try:
+        # Only a native bool is accepted for this collective policy flag.
+        if type(accumulate) is not bool or not torch.is_grad_enabled() or len(buffers) != 2:  # pylint: disable=unidiomatic-typecheck
+            return invalid, False
+        first, second = tuple(buffers[0]), tuple(buffers[1])
+        targets = first + second
+        if len(first) != len(weights[0]) or len(second) != len(weights[1]):
+            return invalid, False
+        if not tex._mega_moe_valid_grad_buffers(
+            targets, (*weights[0], *weights[1]), tuple(t for t in protected if t is not None)
+        ):
+            return invalid, False
+        return (first, second, accumulate), True
+    except (AttributeError, IndexError, TypeError, ValueError, RuntimeError):
+        return invalid, False
+
+
+def _run_mega_moe(
+    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward, *,
+    activation=(False, 4.0, 25.0),
+    residual=None,
+    shared_inputs=None,
+    validated=False,
+    weight_grad_buffers=None,
+    grad_buffers_valid=True,
+    training=False,
+):
+    if not validated:
+        _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, dtype)
     if (
         not torch.compiler.is_compiling()
         and not is_fake(x)
         and ep_group is not None
-        and ep_group.size() in (8, 16)
+        and ep_group.size() in (8, 16, 32, 64)
         and x.is_cuda
     ):
         from ._mega_moe_peer import _peer_supported, _workspace
@@ -190,25 +228,30 @@ def _run_mega_moe(
         with torch.cuda.device(x.device):
             state = _workspace(ep_group)
             if _peer_supported(ep_group, x.device) and state.training_supported:
-                bf16, grad = dtype == torch.bfloat16, torch.is_grad_enabled()
-                # Order the admission collective after outstanding peer work, including
-                # a training call on another stream that only recorded state.done.
+                stream = torch.cuda.current_stream(x.device)
                 if state.fused is not None:
-                    torch.cuda.current_stream(x.device).wait_event(state.fused.done)
+                    stream.wait_event(state.fused.done)
                 if state.done is not None:
-                    torch.cuda.current_stream(x.device).wait_event(state.done)
-                if bf16 and grad:
-                    from ._mega_moe_train import training_forward
+                    stream.wait_event(state.done)
+                # Every eager mode joins the routing header gather, including
+                # fallback ranks. It also validates precision and shared/SiTU
+                # policy before any mode-specific payload is published.
+                from ._mega_moe_train import training_forward
 
-                    output = training_forward(
-                        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
-                    )
-                    if output is not None:
-                        return output
-                else:
-                    from ._mega_moe_train_route import agree_fallback_mode
-
-                    agree_fallback_mode(x, ep_group, bf16, grad)
+                output = training_forward(
+                    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group,
+                    activation=activation, residual=residual, shared_inputs=shared_inputs,
+                    admission=(dtype == torch.bfloat16, torch.is_grad_enabled()),
+                    weight_grad_buffers=weight_grad_buffers, grad_buffers_valid=grad_buffers_valid,
+                    training=training,
+                )
+                if output is not None:
+                    return output
+    if activation[0] or residual is not None or shared_inputs is not None or weight_grad_buffers is not None:
+        raise NotImplementedError(
+            "SiTU/shared MegaMoE requires supported eager PPU0015 peer training "
+            "with EP8/16/32/64 and top-k6/8/10/16"
+        )
     return forward(
         x,
         expert_ids,
@@ -227,14 +270,17 @@ def bf16_mega_moe(
     fc2_weights: Sequence[Tensor],
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    activation: str = "silu",
+    activation_beta: float = 4.0,
+    activation_linear_beta: Optional[float] = 25.0,
 ) -> Tensor:
     """Apply routed BF16 SwiGLU experts and return BF16 [tokens, hidden].
 
     The input is [T,H]. Global expert IDs (int32) and routing weights (float32)
     are [T,K]. ID -1 skips a slot. Each rank supplies an equal number of experts
     in contiguous group-rank order, with FC1 [2I,H] (gate then up) and FC2 [H,I].
-    Multiply SwiGLU by the routing weight before FC2. Accumulate the returned
-    routes in FP32. Shared experts are caller-owned. ep_group=None is local.
+    Multiply SwiGLU by the routing weight before FC2. Shared experts are
+    caller-owned. ep_group=None is local.
 
     The PPU runtime compiles the expert kernels for the input precision. On
     peer-accessible EP groups, tokens and results travel through symmetric buffers.
@@ -247,15 +293,23 @@ def bf16_mega_moe(
     Other peer shapes use the bulk or generic peer implementation. Groups without
     peer access use variable-split all-to-all.
 
-    Eager BF16 training on eight peer-accessible SM89 PPUs with Triton, K=6 or K=8,
-    aligned weights, H and I divisible by 256, I <= 16384, at most 48 experts per
-    rank, and at least 1024 (K=6) or 2048 (K=8) input tokens on one rank saves expert-local
+    Eager BF16 training on eight peer-accessible SM89 PPUs with Triton, K=6/8/10/16,
+    aligned weights, H divisible by 256, I divisible by 128 with 256 <= I <= 16384,
+    at most 64 experts per rank, and at least 1024 (K=6) or 2048 (K=8/10/16)
+    input tokens on one rank saves expert-local
     inputs, gate/up and SwiGLU outputs for backward. FC2 dgrad gathers source
     output gradients, FC1 dgrad scatters per-route input gradients, and both
     expert weight gradients are local grouped GEMMs. Backward returns gradients
-    for x, routing weights, and both expert weight lists. Set NVTE_MOE_EP16_FUSED=1
-    on all sixteen ranks to use this training path on an ICN fabric with cross-host
-    CUDA symmetric memory. All ranks must use a compatible symmetric-memory runtime.
+    for x, routing weights, and both expert weight lists. Set NVTE_MOE_FUSED_TRAINING=1
+    on all ranks to use this path on a 16-, 32- or 64-PPU ICN fabric with cross-host
+    CUDA symmetric memory. The EP16-specific NVTE_MOE_EP16_FUSED=1 remains supported
+    for sixteen ranks. The group must fit one direct peer domain and all ranks must
+    use a compatible symmetric-memory runtime. Inference retains its existing paths.
+
+    The fused training path reduces routed outputs and input gradients in
+    expert-ID order with BF16 rounding after each addition, matching
+    deterministic TE. Use :func:`mega_moe_training` for reentrant activation
+    checkpointing so the initial no-grad pass uses the fused training forward.
 
     The fallback first-order backward recomputes FC1 and returns gradients for x, routing
     weights and both local expert weight lists. Two peer-accessible SM89 PPUs
@@ -268,6 +322,18 @@ def bf16_mega_moe(
     its two weight gradients on the caller's stream. Other EP shapes use
     variable-split all-to-all for backward dispatch and return.
     """
+    options = _activation_options(activation, activation_beta, activation_linear_beta)
+    if options[0]:
+        if torch.compiler.is_compiling() or is_fake(x):
+            raise NotImplementedError("SiTU MegaMoE requires eager tensors")
+        if x.is_cuda:
+            with torch.cuda.device(x.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise NotImplementedError("SiTU MegaMoE does not support graph capture")
+        return _run_mega_moe(
+            x.contiguous(), expert_ids, routing_weights, fc1_weights, fc2_weights,
+            ep_group, torch.bfloat16, None, activation=options, training=True,
+        )
     return _mega_moe(
         x,
         expert_ids,
@@ -278,6 +344,213 @@ def bf16_mega_moe(
         torch.bfloat16,
         _bf16_forward,
     )
+
+
+def _activation_options(activation, beta, linear_beta):
+    if activation not in ("silu", "situ"):
+        raise ValueError("MegaMoE activation must be 'silu' or 'situ'")
+    # FP32 rounds half the smallest subnormal to zero, including the tie.
+    fp32_zero_cutoff = 2.0**-150
+    beta = float(beta)
+    if not fp32_zero_cutoff < beta <= 3.4e38:
+        raise ValueError("SiTU beta must be finite and positive in FP32")
+    cap = 0.0 if linear_beta is None else float(linear_beta)
+    if linear_beta is not None and not fp32_zero_cutoff < cap <= 3.4e38:
+        raise ValueError("SiTU linear_beta must be None or finite and positive in FP32")
+    return activation == "situ", beta, cap
+
+
+@lru_cache(maxsize=None)
+def _shared_expert_stream(device):
+    return torch.cuda.Stream(device=device)
+
+
+def mega_moe_training(
+    x: Tensor,
+    expert_ids: Tensor,
+    routing_weights: Tensor,
+    fc1_weights: Sequence[Tensor],
+    fc2_weights: Sequence[Tensor],
+    *,
+    ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    compute: str = "bf16",
+    weight_grad_buffers=None,
+    accumulate: bool = False,
+    activation: str = "silu",
+    activation_beta: float = 4.0,
+    activation_linear_beta: Optional[float] = 25.0,
+    latent_down_weight: Optional[Tensor] = None,
+    latent_up_weight: Optional[Tensor] = None,
+    latent_norm_weight: Optional[Tensor] = None,
+    norm_eps: float = 1.0e-5,
+    shared_fc1_weight: Optional[Tensor] = None,
+    shared_fc2_weight: Optional[Tensor] = None,
+    shared_gate_weight: Optional[Tensor] = None,
+    overlap_shared: Optional[bool] = None,
+    fuse_shared: bool = True,
+    fuse_shared_gemm: bool = False,
+) -> Tensor:
+    """Eager routed training with optional latent and source-local shared experts.
+
+    Latent weights are [L,H] and [H,L]. Apply optional weighted RMSNorm to the
+    combined routed [T,L] result, then project back to H. Shared weights are
+    [2J,H] and [H,J]; they operate on the original x and are replicated across EP.
+    An optional [1,H] shared gate multiplies the shared output by sigmoid(xW.T).
+    Replicated parameter gradients are LOCAL contributions; the caller must
+    reduce them across EP token shards and any data-parallel replicas, including
+    latent/norm parameters. This entry does not perform that parameter reduction.
+    Routing weights are caller supplied and include any router scaling factor.
+
+    ``activation='situ'`` computes beta*tanh(g/beta)*sigmoid(g) times
+    linear_beta*tanh(u/linear_beta); None disables the up cap. The same activation
+    applies to shared experts. Shared and latent matrices stay BF16 under autocast. By default only non-latent shared
+    experts use a separate stream; overlap_shared explicitly overrides this. The
+    latent-up addmm epilogue merges shared output without a separate output add.
+    Without latent projections, fuse_shared merges shared output into routed
+    combine, preserving its BF16 rounding boundary. False provides an unfused
+    comparison. Both shared and routed backward branches are ready at the merge.
+    ``fuse_shared_gemm=True`` additionally pairs the four BF16 shared projections
+    with the corresponding routed BF16 kernels. It requires shared experts,
+    fuse_shared and a non-latent configuration. Shared parameter gradients remain
+    source-local BF16 GEMMs, optionally overlapped with the routed backward.
+    ``weight_grad_buffers=(fc1_grads, fc2_grads)`` supplies independent contiguous
+    BF16 or FP32 routed-expert destinations. Backward overwrites them by default;
+    ``accumulate=True`` adds to their existing values. They must not require grad
+    or overlap inputs, parameters, or each other, and their metadata must remain
+    unchanged until backward completes. Routed parameter ``.grad`` fields are
+    not populated in this mode; their autograd hooks may receive None. The caller
+    owns gradient-ready notification, reductions and optimizer integration. Shared
+    and latent parameters retain their normal autograd gradients.
+    Supported peer training shapes use deterministic TE routed reductions.
+    The same fused forward runs with or without gradient recording.
+    First-order eager training only, within the routed entry's supported domain.
+    """
+    if torch.compiler.is_compiling() or is_fake(x):
+        raise NotImplementedError("MegaMoE training requires eager tensors")
+    if not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim != 2:
+        raise ValueError("MegaMoE training requires BF16 PPU x with shape [T,H]")
+    with torch.cuda.device(x.device), torch.autocast("cuda", enabled=False):
+        if torch.cuda.is_current_stream_capturing():
+            raise NotImplementedError("MegaMoE training does not support graph capture")
+        if compute != "bf16":
+            raise ValueError("MegaMoE training compute must be 'bf16'")
+        options = _activation_options(activation, activation_beta, activation_linear_beta)
+        if not math.isfinite(norm_eps) or norm_eps <= 0:
+            raise ValueError("RMSNorm epsilon must be finite and positive")
+        latent = latent_down_weight is not None
+        shared = shared_fc1_weight is not None
+        if fuse_shared_gemm and (not shared or not fuse_shared or latent):
+            raise ValueError("Shared GEMM fusion requires non-latent shared experts and fuse_shared")
+        if latent != (latent_up_weight is not None):
+            raise ValueError("Both latent projection weights are required")
+        if shared != (shared_fc2_weight is not None):
+            raise ValueError("Both shared expert weights are required")
+        if latent_norm_weight is not None and not latent:
+            raise ValueError("Latent RMSNorm requires latent projections")
+        if shared_gate_weight is not None and (not shared or shared_gate_weight.shape != (1, x.size(1))):
+            raise ValueError("Shared gate requires shared experts and shape [1,H]")
+        h = x.size(1)
+        if latent:
+            if (latent_down_weight.ndim != 2 or latent_down_weight.size(1) != h
+                    or latent_up_weight.shape != (h, latent_down_weight.size(0))):
+                raise ValueError("Latent weights must have shapes [L,H] and [H,L]")
+            if latent_norm_weight is not None and latent_norm_weight.shape != (latent_down_weight.size(0),):
+                raise ValueError("Latent norm weight must have shape [L]")
+        if shared:
+            if (shared_fc1_weight.ndim != 2 or shared_fc2_weight.ndim != 2
+                    or shared_fc2_weight.size(0) != h
+                    or shared_fc1_weight.shape != (2 * shared_fc2_weight.size(1), h)):
+                raise ValueError("Shared weights must have shapes [2J,H] and [H,J]")
+            if fuse_shared_gemm and (h <= 0 or shared_fc2_weight.size(1) <= 0
+                                    or h % 128 or shared_fc2_weight.size(1) % 128):
+                raise ValueError("Shared GEMM fusion requires positive widths divisible by 128")
+        for weight in (latent_down_weight, latent_up_weight, latent_norm_weight,
+                       shared_fc1_weight, shared_fc2_weight, shared_gate_weight):
+            if weight is not None and (weight.device != x.device or weight.dtype != x.dtype):
+                raise ValueError("Latent/shared weights must match x dtype and device")
+        _validate_inputs(
+            x, expert_ids, routing_weights, fc1_weights, fc2_weights, torch.bfloat16,
+            hidden=latent_down_weight.size(0) if latent else h,
+        )
+        grad_buffers, buffers_valid = _weight_grad_buffers(
+            weight_grad_buffers, accumulate, (fc1_weights, fc2_weights),
+            (x, expert_ids, routing_weights, *fc1_weights, *fc2_weights,
+             latent_down_weight, latent_up_weight, latent_norm_weight,
+             shared_fc1_weight, shared_fc2_weight, shared_gate_weight),
+        )
+        from ._mega_moe_train import _GatedActivation, _SharedGateLinear
+        from torch.nn import functional as F
+
+        x = x.contiguous()
+        routed_input = F.linear(x, latent_down_weight) if latent else x  # pylint: disable=not-callable
+        if fuse_shared_gemm:
+            output = _run_mega_moe(
+                routed_input, expert_ids, routing_weights, fc1_weights, fc2_weights,
+                ep_group, torch.bfloat16, None, activation=options, validated=True,
+                weight_grad_buffers=grad_buffers, grad_buffers_valid=buffers_valid,
+                training=True,
+                shared_inputs=(x, shared_fc1_weight, shared_fc2_weight, shared_gate_weight,
+                               not latent if overlap_shared is None else overlap_shared, latent),
+            )
+            if not latent:
+                return output
+            routed_output, shared_output = output
+            if latent_norm_weight is not None:
+                routed_output = F.rms_norm(routed_output, (routed_output.size(1),), latent_norm_weight, norm_eps)
+            return torch.addmm(shared_output, routed_output, latent_up_weight.T)
+        main = torch.cuda.current_stream(x.device)
+        overlap = not latent if overlap_shared is None else overlap_shared
+        background = _shared_expert_stream(x.device) if shared and overlap else main
+        if background != main:
+            background.wait_stream(main)
+            for tensor in (x, shared_fc1_weight, shared_fc2_weight):
+                tensor.record_stream(background)
+            if shared_gate_weight is not None:
+                shared_gate_weight.record_stream(background)
+        shared_output = None
+        shared_gate = None
+        try:
+            if shared:
+                with torch.cuda.stream(background):
+                    z = F.linear(x, shared_fc1_weight)  # pylint: disable=not-callable
+                    shared_output = F.linear(_GatedActivation.apply(z, options), shared_fc2_weight)  # pylint: disable=not-callable
+                    if shared_gate_weight is not None:
+                        shared_gate = _SharedGateLinear.apply(x, shared_gate_weight)
+                        if latent or not fuse_shared:
+                            shared_output = shared_output * torch.sigmoid(shared_gate)
+                            shared_gate = None
+            if shared and not latent and fuse_shared:
+                ready = background.record_event() if background != main else None
+                return _run_mega_moe(
+                    x, expert_ids, routing_weights, fc1_weights, fc2_weights,
+                    ep_group, torch.bfloat16, None, activation=options,
+                    residual=(shared_output, ready, shared_gate), validated=True,
+                    weight_grad_buffers=grad_buffers, grad_buffers_valid=buffers_valid,
+                    training=True,
+                )
+            routed_output = _mega_moe(
+                routed_input, expert_ids, routing_weights, fc1_weights, fc2_weights,
+                ep_group, torch.bfloat16, _bf16_forward,
+                activation=options, validated=True,
+                weight_grad_buffers=grad_buffers, grad_buffers_valid=buffers_valid,
+                training=True,
+            )
+            if latent_norm_weight is not None:
+                routed_output = F.rms_norm(routed_output, (routed_output.size(1),), latent_norm_weight, norm_eps)
+            if shared and background != main:
+                main.wait_stream(background)
+                shared_output.record_stream(main)
+            if latent:
+                if shared and fuse_shared:
+                    return torch.addmm(shared_output, routed_output, latent_up_weight.T)
+                routed_output = F.linear(routed_output, latent_up_weight)  # pylint: disable=not-callable
+            return routed_output + shared_output if shared else routed_output
+        except Exception:
+            # A failed routed launch must still join outstanding reads of x and
+            # shared weights before the caller can reuse them on its stream.
+            if background != main:
+                main.wait_stream(background)
+            raise
 
 
 def fp16_mega_moe(
