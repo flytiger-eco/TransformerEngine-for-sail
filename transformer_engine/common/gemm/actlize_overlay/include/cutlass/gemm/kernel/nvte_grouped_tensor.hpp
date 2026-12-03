@@ -49,6 +49,7 @@ struct NvteNativeGrouped {
     return stride;
   }
 
+  template <bool StageOutput = false>
   CUTLASS_DEVICE static void run_nexpand(NativeExpert e, int mi, int ni, char* smem,
                                          int columns = 4) {
     using namespace cute;
@@ -76,14 +77,24 @@ struct NvteNativeGrouped {
                            make_coord(_, _));
     Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
     // Consecutive columns share one ring. The last column drains it.
-    mainloop.compute_nexpand(
+    mainloop.template compute_nexpand<StageOutput>(
         acc, ga, gb, size<2>(ga), tid, smem,
-        [&](int column) {
+        [&](int column, auto... stages) {
           auto coordinate = make_coord(mi, ni + column, _, 0);
-          Epilogue::store_full_tile(
-              dst, e.m, e.n, TileShape{}, coordinate, acc, mma, tid);
+          if constexpr (StageOutput) {
+            static_assert(BM == 256 && BN == 256 && BK == 64 && sizeof(ElementD) == 2);
+            auto buffers = cute::make_tuple(stages...);
+            const int phase = get<0>(buffers);
+            Epilogue::accumulate_bf16_quarters(dst, e.m, e.n, mi, ni + column, acc, mma, tid, phase,
+                                               get<1>(buffers), get<2>(buffers), get<3>(buffers),
+                                               get<4>(buffers));
+            if (phase != 2) return;
+          } else {
+            Epilogue::store_full_tile(dst, e.m, e.n, TileShape{}, coordinate, acc, mma, tid);
+          }
           clear(acc);
-        }, ni, columns);
+        },
+        ni, columns);
     cp_async_wait<0>();
     __syncthreads();
   }

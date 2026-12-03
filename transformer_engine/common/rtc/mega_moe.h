@@ -10,6 +10,8 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace transformer_engine::rtc {
 
@@ -46,8 +48,20 @@ void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projectio
 
 struct MegaMoEFusedArgs;
 struct MegaMoETrainArgs;
+struct MegaMoETrainSharedArgs;
 void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
-                           cudaStream_t stream);
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared = nullptr);
+void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared,
+                           bool situ_grad);
+// Size in BF16 elements for the two alternating return panels. Zero selects the
+// original in-kernel return, including an explicit NVTE_MOE_TRAIN_RETURN.
+int64_t mega_moe_return_workspace(const MegaMoETrainArgs &p, bool transpose);
+void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
+                           cudaStream_t stream, const MegaMoETrainSharedArgs *shared,
+                           bool situ_grad, void *return_workspace);
+void mega_moe_train_situ(const void *z, const float *prob, const void *dh, void *out,
+                         float *dp, int rows, cudaStream_t stream);
 void mega_moe_fused_pre_dispatch(const MegaMoEFusedArgs &p, cudaStream_t stream);
 void mega_moe_fused_layers(const MegaMoEFusedArgs &p, cudaStream_t stream);
 

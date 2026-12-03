@@ -133,30 +133,35 @@ struct CacheDigest {
   }
 };
 
-std::string compute_rtc_source_digest() {
+bool digest_include_tree(CacheDigest& digest, const std::filesystem::path& root) {
   namespace fs = std::filesystem;
-  CacheDigest digest;
-  digest.update(string_code_gemm_rtc_cutlass_grouped_gemm_cu);
-  const fs::path root = get_cutlass_include_dir();
+  if (!fs::is_directory(root)) return false;
   std::vector<fs::path> headers;
-  if (fs::is_directory(root)) {
-    for (const auto& entry : fs::recursive_directory_iterator(root)) {
-      const auto ext = entry.path().extension();
-      if ((ext == ".h" || ext == ".hpp" || ext == ".inl" || ext == ".cuh") &&
-          entry.is_regular_file())
-        headers.push_back(entry.path());
-    }
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    const auto ext = entry.path().extension();
+    if ((ext == ".h" || ext == ".hpp" || ext == ".inl" || ext == ".cuh") &&
+        entry.is_regular_file())
+      headers.push_back(entry.path());
   }
   std::sort(headers.begin(), headers.end());
   char chunk[16 * 1024];
   for (const auto& path : headers) {
     digest.update(fs::relative(path, root).string());
     std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
     while (in) {
       in.read(chunk, sizeof(chunk));
       digest.update({chunk, static_cast<size_t>(in.gcount())});
     }
+    if (in.bad()) return false;
   }
+  return true;
+}
+
+std::string compute_rtc_source_digest() {
+  CacheDigest digest;
+  digest.update(string_code_gemm_rtc_cutlass_grouped_gemm_cu);
+  digest_include_tree(digest, get_cutlass_include_dir());
   return digest.hex();
 }
 
@@ -283,6 +288,34 @@ std::vector<std::string> actlize_compiler_options() {
           "-D__HGGC_BF16_H__=1",
           "-D__HGGC_BF16_HPP__=1",
           "-D__BF16_DEFINED__=1"};
+}
+
+std::vector<std::string> mega_moe_compiler_options() {
+  auto opts = actlize_compiler_options();
+  if (!getenv<bool>("NVTE_MOE_HGRTC_CACHE", false) ||
+      getenv<std::string>("HGRTC_CACHE_PATH").empty()) {
+    return opts;
+  }
+  // HGRTC does not include transitive headers in its cache key. Add the
+  // effective include trees to the options before allowing a cache lookup.
+  static const std::string fingerprint = []() -> std::string {
+    try {
+      CacheDigest digest;
+      if (!digest_include_tree(digest, get_cutlass_include_dir()) ||
+          !digest_include_tree(digest, cuda::include_directory(true)) ||
+          !digest_include_tree(digest, "/usr/local/PPU_SDK/targets/x86_64-linux/include")) {
+        return {};
+      }
+      return digest.hex();
+    } catch (const std::filesystem::filesystem_error&) {
+      return {};
+    }
+  }();
+  if (!fingerprint.empty()) {
+    opts.erase(std::find(opts.begin(), opts.end(), "--no-cache"));
+    opts.emplace_back(concat_strings("-DNVTE_MOE_HEADER_DIGEST=h", fingerprint));
+  }
+  return opts;
 }
 
 bool grouped_tensor_headers_available() {
