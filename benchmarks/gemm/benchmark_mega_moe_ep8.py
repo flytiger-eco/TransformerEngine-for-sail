@@ -45,13 +45,16 @@ def source_sha(root):
 
 
 def routes(tokens, total_experts, topk, seed, rank, device):
-    """Shuffle an exactly balanced, duplicate-free routing table."""
+    """Shuffle duplicate-free routes whose expert counts differ by at most one."""
     gen = torch.Generator().manual_seed(seed + rank)
-    assert tokens * topk % total_experts == 0
+    assert tokens > 0
     assert 0 < topk <= total_experts
     # Consecutive runs in a repeated permutation start balanced and duplicate-free,
     # including rows crossing a permutation boundary. Random swaps preserve both.
-    pool = torch.randperm(total_experts, generator=gen).repeat(tokens * topk // total_experts)
+    slots = tokens * topk
+    pool = torch.randperm(total_experts, generator=gen).repeat(
+        (slots + total_experts - 1) // total_experts
+    )[:slots]
     rows = pool.view(tokens, topk).tolist()
     rng = random.Random(seed + rank)
     for row in rows:
@@ -63,7 +66,9 @@ def routes(tokens, total_experts, topk, seed, rank, device):
         rng.shuffle(row)
     ids = torch.tensor(rows, dtype=torch.int32)
     assert all(len(set(row)) == topk for row in rows)
-    assert torch.bincount(ids.to(torch.int64).flatten()).eq(tokens * topk // total_experts).all()
+    counts = torch.bincount(ids.to(torch.int64).flatten(), minlength=total_experts)
+    assert counts.min() == slots // total_experts
+    assert counts.max() == (slots + total_experts - 1) // total_experts
     probs = torch.randn(tokens, topk, generator=gen).softmax(1)
     return ids.to(device), probs.to(device)
 
@@ -157,7 +162,7 @@ def main():
         if rank == 0:
             print(msg, flush=True)
 
-    log("Creating weights and exact balanced top-k routes")
+    log("Creating weights and balanced top-k routes")
     w1, w2 = upstream.make_weights(
         args.hidden, args.intermediate, world * args.local_experts, device, args.seed
     )
