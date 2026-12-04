@@ -139,8 +139,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/gemm/rtc/cutlass_grouped_gemm.cu")
 file(COPY "${ACTLIZE_INCLUDE_DIR}/"
      DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/")
-file(COPY "${ACTLIZE_OVERLAY_INCLUDE_DIR}/cutlass/"
-     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/cutlass/")
 # cudafy.py locates tools headers as <include_dir>/../tools/util/include, so
 # the effective tree must mirror the actlize repo layout.
 file(COPY "${ACTLIZE_TOOLS_INCLUDE_DIR}/"
@@ -161,6 +159,11 @@ if(NOT CUDAFY_RESULT EQUAL 0)
   message(FATAL_ERROR "cudafy.py failed (exit code ${CUDAFY_RESULT}):\n${CUDAFY_OUTPUT}")
 endif()
 message(STATUS "cudafy.py actlize (effective tree) done")
+
+# cudafy also renames PPU headers into CUDA-compatible paths. Apply the
+# maintained CUDA overlays last so those generated aliases cannot replace them.
+file(COPY "${ACTLIZE_OVERLAY_INCLUDE_DIR}/cutlass/"
+     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/cutlass/")
 
 # The RTC grouped-GEMM path compiles against the effective tree: pristine
 # actlize + TE overlay files, cudafy-converted. Runtime NVRTC resolves this
@@ -734,7 +737,7 @@ foreach(kernel mega_moe mega_moe_backward mega_moe_backward_gemm)
 endforeach()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/rtc/mega_moe_device.cuh")
-foreach(header mega_moe_grad_args.h mega_moe_fused_args.h mega_moe_fused_route.cuh mega_moe_fused_protocol.cuh
+foreach(header mega_moe_grad_args.h mega_moe_fp8.cuh mega_moe_fused_args.h mega_moe_fused_route.cuh mega_moe_fused_protocol.cuh
                mega_moe_fused_l1.cuh mega_moe_fused_l2.cuh mega_moe_train.cuh)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                "${CMAKE_CURRENT_SOURCE_DIR}/rtc/${header}")

@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
@@ -20,6 +21,7 @@
 #include "string_code_mega_moe_backward_gemm_cu.h"
 #include "string_code_mega_moe_cu.h"
 #include "string_code_mega_moe_device_cuh.h"
+#include "string_code_mega_moe_fp8_cuh.h"
 #include "string_code_mega_moe_grad_args_h.h"
 
 namespace transformer_engine::rtc {
@@ -197,6 +199,65 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     blocks = int(std::min<int64_t>(std::max(1, sm - p.reserve_sms), count));
   }
   manager.launch(label, blocks * blocks_per_sm, threads, smem, stream, p);
+}
+
+std::vector<std::string> mega_moe_fp8_compiler_options() {
+  auto options = grouped_gemm_rtc::actlize_compiler_options();
+  // Match DeepGEMM's SDK2.2 FP8 warp-interleaved code-generation policy.
+  for (const char *flag :
+       {"-ppu-patch-fence-ppu=false", "-wno-loop-miss-transform", "-ppu-cg-to-kp1=true",
+        "-ppu-fix-uninit=true", "-ppu-blksync-nb-schedule-boundary=true", "-ppu-simt-branch=false",
+        "-ppu-adjust-tsm-valu-war=13", "-ppu-reassign-subregs=true", "-ppu-pref-fma-reuse=true",
+        "-ppu-pref-mma-reuse=true"})
+    options.emplace_back(std::string("--ppu-tuning-options=") + flag);
+  return options;
+}
+
+void mega_moe_fp8_wgrad(const MegaMoEGradArgs &p, bool fp32_out, cudaStream_t stream,
+                         bool split_k128) {
+  auto &manager = KernelManager::instance();
+  constexpr auto name = "nvte_mega_moe_fp8_wgrad";
+  static std::mutex mutex;
+  static std::set<std::pair<int, std::string>> configured;
+  for (int mode = split_k128 ? 1 : 0; mode <= (split_k128 ? 2 : 0); ++mode) {
+    const bool short_k = mode == 1;
+    const auto label = concat_strings(name, "_m", p.output_width, "_n", p.input_width,
+                                     "_f32", fp32_out, mode ? (short_k ? "_k128" : "_long") : "");
+    const int smem = short_k ? 69632 : 233472;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto key = std::make_pair(cuda::current_device(), label);
+      if (!configured.count(key)) {
+        auto options = mega_moe_fp8_compiler_options();
+        // These BF16-gradient shapes benefit from separate MMA/FMA register reuse
+        // policies. Keep projection kernels and FP32 gradient destinations unchanged.
+        const bool latent_dw1 = !fp32_out && p.output_width == 6144 && p.input_width == 3584;
+        const bool latent_dw2 = !fp32_out && p.output_width == 3584 && p.input_width == 3072;
+        if (!short_k && (latent_dw1 || latent_dw2)) {
+          for (auto &option : options) {
+            if (option == "--ppu-tuning-options=-ppu-pref-mma-reuse=true")
+              option = "--ppu-tuning-options=-ppu-pref-mma-reuse=false";
+            if (latent_dw2 && option == "--ppu-tuning-options=-ppu-pref-fma-reuse=true")
+              option = "--ppu-tuning-options=-ppu-pref-fma-reuse=false";
+          }
+        }
+        options.insert(options.end(), {"-DNVTE_GG_ARCH=89", "-DNVTE_MOE_FP8_DW=1",
+                                       concat_strings("-DNVTE_MOE_WEIGHT_ROWS=", p.output_width),
+                                       concat_strings("-DNVTE_MOE_COMMON_N=", p.input_width),
+                                       concat_strings("-DNVTE_GG_OUT_FP32=", static_cast<int>(fp32_out)),
+                                       concat_strings("-DNVTE_MOE_FP8_K128=", static_cast<int>(short_k)),
+                                       concat_strings("-DNVTE_MOE_FP8_LONG_ONLY=", static_cast<int>(mode == 2))});
+        manager.compile(label, name, string_code_mega_moe_fp8_cuh, "mega_moe_fp8.cu", options,
+                        {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"}});
+        manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
+        configured.insert(key);
+      }
+    }
+    const int64_t count = tiles(p.output_width, short_k ? 128 : 192) *
+                          tiles(p.input_width, short_k ? 128 : 256) * p.groups;
+    manager.launch(label, static_cast<int>(std::min<int64_t>(cuda::sm_count() * (short_k ? 3 : 1), count)),
+                   short_k ? 128 : 512, smem, stream, p);
+  }
 }
 
 void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projection,

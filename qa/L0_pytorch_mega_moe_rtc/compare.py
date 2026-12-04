@@ -19,6 +19,7 @@ from matplotlib.patches import Patch
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("out", type=Path)
+parser.add_argument("--include-fp8", action="store_true", help="require fresh/prepared FP8 reports")
 comparison = parser.add_mutually_exclusive_group()
 comparison.add_argument(
     "--baseline-commit", help="merge-base SHA used for the profiled baseline wheel"
@@ -31,6 +32,11 @@ out = args.out
 arms = ["head", "deepep"] if args.head_vs_deepep else ["base", "head", "deepep"]
 failed = False
 charts = []
+fp8_summary = [
+    "", "### FP8 replay against the same BF16 reference", "",
+    "| Case | EP | Weight preparation | Total (ms) | BF16 PR / FP8 | Refresh outside timing (ms) |",
+    "|---|---:|---|---:|---:|---:|",
+]
 columns = ["Case", "EP", "Stage"]
 titles = {"base": "MegaMoE baseline", "head": "MegaMoE PR", "deepep": "DeepEP + TE RTC GroupGEMM"}
 columns.extend(titles[arm] + " (ms)" for arm in arms)
@@ -69,6 +75,38 @@ for line in (out / "cases.txt").read_text().splitlines():
         ratio = statistics.median(ratios)
         print(f"{name} (EP{world}) head/base step latency: {ratio:.3f}x (sweeps: {ratios})")
         failed |= ratio > 1.05
+    if args.include_fp8:
+        bf16_time = statistics.median(run["head"]["median_ms"]["total"] for run in runs)
+        for arm in ("fp8", "fp8-prepared"):
+            fp8_runs = [json.loads((out / arm / f"{name}-{sweep}.json").read_text())
+                        for sweep in (0, 1)]
+            prepared = arm == "fp8-prepared"
+            for run in fp8_runs:
+                if (
+                    run["tag"] != tag or run["world"] != world
+                    or run["backward"] != head["backward"]
+                    or run["backend"] != "megamoe" or run["compute"] != "fp8"
+                    or run["prequantize_weights"] != prepared
+                    or run["weight_preparation_in_timing"] != (not prepared)
+                    or run.get("rows_per_global_expert") != head.get("rows_per_global_expert")
+                    or not run["relative_l2"] < 0.08
+                    or not all(math.isfinite(v) and v > 0 for key, v in run["median_ms"].items()
+                               if key != "backward" or run["backward"])
+                ):
+                    raise ValueError(f"{name} {arm}: invalid FP8 replay result")
+                if prepared and not (
+                    run["weight_preparation_ms"] is not None
+                    and math.isfinite(run["weight_preparation_ms"])
+                    and run["weight_preparation_ms"] > 0
+                ):
+                    raise ValueError(f"{name}: missing measured FP8 weight refresh")
+            latency = statistics.median(run["median_ms"]["total"] for run in fp8_runs)
+            refresh = (f"{statistics.median(run['weight_preparation_ms'] for run in fp8_runs):.3f}"
+                       if prepared else "included")
+            recipe = "prepared; reuse until weights change" if prepared else "refresh every forward"
+            fp8_summary.append(
+                f"| {name} | {world} | {recipe} | {latency:.3f} | {bf16_time/latency:.3f}× | {refresh} |"
+            )
     for stage in ("forward", "backward", "total"):
         if stage == "backward" and not head["backward"]:
             continue
@@ -205,7 +243,12 @@ if args.baseline_commit:
             "Ratios divide the named reference latency by the PR latency.",
         ]
     )
-report = "\n".join(summary + charts) + "\n"
+if args.include_fp8:
+    fp8_summary += ["", "FP8 compares outputs and all requested gradients with the independent BF16 "
+                    "all-to-all reference (relative L2 < 0.08; BF16 < 0.012). Quantization of inputs "
+                    "and DW operands remains timed. Prepared weights must be refreshed after each "
+                    "optimizer update. FP8 latency is reported without a speedup gate against BF16."]
+report = "\n".join(summary + (fp8_summary if args.include_fp8 else []) + charts) + "\n"
 print(report)
 (out / "comparison.md").write_text(report)
 sys.exit(int(failed and os.getenv("MEGA_MOE_CI_POLICY", "enforced") != "advisory"))

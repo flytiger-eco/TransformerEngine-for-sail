@@ -4,6 +4,10 @@
 
 """Exercise routed gradient GEMMs, including beta=1 and empty expert segments."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -25,6 +29,140 @@ def _assert_gradient(actual, expected, tolerance):
         return
     error = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert error < tolerance, error.item()
+
+
+def test_gradient_rtc_process_teardown(tmp_path):
+    # Exercise normal interpreter exit after compiling/launching RTC kernels.
+    # KernelManager outlives the lazily initialized CUDA driver symbol cache.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import torch
+import transformer_engine.pytorch
+import transformer_engine_torch as tex
+torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+x = torch.ones((256, 512), device="cuda", dtype=torch.bfloat16)
+dy = torch.ones((256, 256), device="cuda", dtype=torch.bfloat16)
+offsets = torch.tensor([0, 256], device="cuda", dtype=torch.int32)
+out = torch.empty((256, 512), device="cuda", dtype=torch.bfloat16)
+tex.mega_moe_wgrad(dy, x, offsets, [out], False)
+torch.cuda.synchronize()
+torch.testing.assert_close(out, torch.full_like(out, 256), atol=0, rtol=0)
+""",
+        ],
+        check=True,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("width", [640, 3072, 6144])
+@pytest.mark.parametrize("activation,linear_beta", [("silu", None), ("situ", None), ("situ", 25.0)])
+def test_gated_activation_and_gradient(width, activation, linear_beta):
+    from transformer_engine.pytorch._mega_moe_train import _GatedActivation
+    from transformer_engine.pytorch.mega_moe import _activation_options
+
+    # Include both softcap saturation regions, zero and unsaturated values.
+    z = (torch.randn(7, 2 * width, device="cuda") * 12).bfloat16().requires_grad_()
+    with torch.no_grad():
+        z[0, :5] = z.new_tensor([-80, -4, 0, 4, 80])
+        z[0, width:width + 5] = z.new_tensor([-80, -25, 0, 25, 80])
+    dy = torch.randn(7, width, device="cuda", dtype=torch.bfloat16)
+    g, u = z.float().chunk(2, dim=1)
+    if activation == "situ":
+        gate = 4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)
+        up = 25.0 * torch.tanh(u / 25.0) if linear_beta is not None else u
+        expected = (gate * up).bfloat16()
+    else:
+        expected = (F.silu(g) * u).bfloat16()
+    expected_grad, = torch.autograd.grad(expected, z, dy)
+    actual = _GatedActivation.apply(z, _activation_options(activation, 4.0, linear_beta))
+    actual_grad, = torch.autograd.grad(actual, z, dy)
+    _assert_gradient(actual, expected, 0.004)
+    _assert_gradient(actual_grad, expected_grad, 0.004)
+
+
+@pytest.mark.parametrize("rows,hidden,strided,need_x,need_w", [
+    (0, 512, False, True, True), (129, 640, True, True, True),
+    (7, 2560, False, True, True), (7, 4096, False, True, True),
+    (7, 8192, False, True, True), (25, 512, False, True, False),
+    (25, 512, False, False, True),
+])
+def test_shared_gate_linear_gradient(rows, hidden, strided, need_x, need_w):
+    from transformer_engine.pytorch._mega_moe_train import _SharedGateLinear
+
+    torch.manual_seed(28181)
+    stride = 2 if strided else 1
+    x = torch.randn(rows, hidden * stride, device="cuda", dtype=torch.bfloat16)[:, ::stride]
+    weight = torch.randn(1, hidden * stride, device=x.device, dtype=x.dtype)[:, ::stride]
+    grad = torch.randn(rows, stride, device=x.device, dtype=x.dtype)[:, ::stride]
+    weight[:, :3] = weight.new_tensor([0.0, -0.0, 1.0])
+    if rows:
+        grad[:3, 0] = grad.new_tensor([0.0, -0.0, 1.0])
+    x.requires_grad_(need_x)
+    weight.requires_grad_(need_w)
+    params = [value for value in (x, weight) if value.requires_grad]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(2):
+            with torch.autocast("cuda", enabled=False):
+                expected = F.linear(x, weight)
+                actual = _SharedGateLinear.apply(x, weight)
+            want = torch.autograd.grad(expected, params, grad)
+            got = torch.autograd.grad(actual, params, grad)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for value, reference in zip(got, want, strict=True):
+                torch.testing.assert_close(value, reference, rtol=0, atol=0)
+            with torch.no_grad():
+                weight.add_(0.03125)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.parametrize("tokens,topk,hidden", [(0, 10, 641), (7, 3, 641), (17, 10, 512), (9, 16, 2048)])
+def test_training_combine_matches_native(tokens, topk, hidden):
+    from transformer_engine.pytorch._mega_moe_train import _combine_output
+
+    slots = torch.randn(tokens, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(_combine_output(slots, None), tex.mega_moe_combine(slots),
+                               atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("topk,hidden,gated", [
+    (6, 640, False), (10, 640, False), (16, 640, False),
+    (10, 2560, True), (10, 4096, True), (10, 8192, True),
+])
+def test_shared_combine_preserves_rounding_and_gradient(topk, hidden, gated):
+    from transformer_engine.pytorch._mega_moe_train import _combine_output, _SharedResidual
+
+    slots = torch.randn(7, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn(7, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gate = torch.randn(7, 1, device="cuda", dtype=torch.bfloat16, requires_grad=True) if gated else None
+    if gated:
+        with torch.no_grad():
+            gate[:3, 0] = gate.new_tensor([-80, 0, 80])
+    routed = tex.mega_moe_combine(slots).requires_grad_()
+    expected = routed + (shared * torch.sigmoid(gate) if gated else shared)
+    combined = _combine_output(slots, (shared, None, gate))
+    if gated:
+        _assert_gradient(combined, expected, 0.004)
+    else:
+        torch.testing.assert_close(combined, expected, atol=0, rtol=0)
+    # Routed derivative comes from its existing autograd Function; the bridge
+    # supplies the second, shared edge without another numerical output add.
+    source = combined.detach().requires_grad_()
+    output = _SharedResidual.apply(source, shared, gate)
+    output.add_(1.0)  # Typical residual update must retain both gradient edges.
+    grad = torch.randn_like(output)
+    extra = (gate,) if gated else ()
+    got = torch.autograd.grad(output, (source, shared, *extra), grad)
+    want = torch.autograd.grad(expected, (routed, shared, *extra), grad)
+    for value, reference in zip(got, want, strict=True):
+        _assert_gradient(value, reference, 0.004)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -255,6 +393,376 @@ def test_backward_rejects_overlapping_outputs_with_separate_storage():
     torch.testing.assert_close(probs, saved_probs, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("topk", [10, 16])
+def test_fp8_input_gradient_reservation_validation(topk):
+    # Empty owners exercise admission without launching a peer kernel. A
+    # reservation must never reduce the resident grid of a source producer.
+    q = torch.empty((0, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    sf = torch.empty((4, 0), device="cuda", dtype=torch.float32)
+    weight = torch.empty((512, 512), device="cuda", dtype=q.dtype)
+    weight_sf = torch.empty((4, 4), device="cuda", dtype=torch.float32)
+    route = torch.empty(0, device="cuda", dtype=torch.int64)
+    expert = torch.empty(0, device="cuda", dtype=torch.int32)
+    peer = torch.empty((4 * (1 + topk), 512), device="cuda", dtype=torch.bfloat16)
+    args = (q, sf, [weight], [weight_sf], route, expert, [peer] * 8, 0, 4)
+    for reserve in (0, 1):
+        tex._mega_moe_fp8_train_linear(
+            *args, scatter=True, input_grad=True, topk=topk, reserve_sms=reserve
+        )
+    sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
+    for reserve in (-1, sm_count):
+        with pytest.raises(RuntimeError, match="reservation"):
+            tex._mega_moe_fp8_train_linear(
+                *args, scatter=True, input_grad=True, topk=topk, reserve_sms=reserve
+            )
+    with pytest.raises(RuntimeError, match="reservation"):
+        tex._mega_moe_fp8_train_linear(*args, scatter=True, topk=topk, reserve_sms=1)
+    with pytest.raises(RuntimeError, match="reservation"):
+        tex._mega_moe_fp8_train_linear(
+            *args, source=peer[:4], topk=topk, reserve_sms=1
+        )
+
+
+@pytest.mark.parametrize("hidden,width", [(512, 512), (5120, 2304)])
+@pytest.mark.parametrize("scatter", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_fp8_projection_preserves_padding_and_nonleading_live_rows(hidden, width, scatter, empty):
+    """Empty 128-row tiles must retain zero padding without skipping live holes."""
+    from transformer_engine.pytorch import quantize_mega_moe_weights
+
+    torch.manual_seed(1273)
+    rows, topk = 512, 8
+    w1 = [(torch.randn(2 * width, hidden, device="cuda") / hidden**0.5).bfloat16()
+          for _ in range(2)]
+    w2 = [(torch.randn(hidden, width, device="cuda") / width**0.5).bfloat16()
+          for _ in range(2)]
+    first, _ = quantize_mega_moe_weights(w1, w2).operands()
+    weights, scales = (first[2], first[3]) if scatter else (first[0], first[1])
+    k, n = (2 * width, hidden) if scatter else (hidden, 2 * width)
+    source = (torch.randn(1, k, device="cuda") / k**0.5).bfloat16()
+    q = (torch.randn(rows, k, device="cuda") * 0.1).to(torch.float8_e4m3fn)
+    sf = torch.full((k // 128, rows), 0.25, device="cuda")
+    route = torch.full((rows,), -1, device="cuda", dtype=torch.int64)
+    live = torch.tensor([1, 257, 260], device="cuda")
+    if not empty:
+        route[live] = torch.arange(3, device="cuda")
+    expert = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    peer = torch.zeros((1 + topk, n if scatter else k), device="cuda", dtype=torch.bfloat16)
+    output = tex._mega_moe_fp8_train_linear(
+        q, sf, weights, scales, route, expert, [peer] * 8, 0, 1,
+        source=None if scatter else source, scatter=scatter, input_grad=scatter, topk=topk,
+    )
+    actual = peer[1:] if scatter else output
+    assert torch.isfinite(actual).all()
+    assert not torch.count_nonzero(actual if empty else actual[3:] if scatter else actual[route < 0])
+    if not empty:
+        for slot, row in enumerate(live.tolist()):
+            owner = row // 256
+            weight = (weights[owner].float().reshape(n // 128, 128, k // 128, 128)
+                      * scales[owner][:, None, :, None]).reshape(n, k)
+            operand = q[row].float() * sf[:, row].repeat_interleave(128)
+            reference = torch.nn.functional.linear(operand, weight)
+            value = actual[slot] if scatter else actual[row]
+            drift = (value.float() - reference).norm() / reference.norm().clamp_min(1e-12)
+            assert drift < 0.004
+
+
+@pytest.mark.parametrize("input_grad", [False, True])
+def test_fp8_return_positive_accumulation(input_grad):
+    # Keeping the entire K reduction in the MMA accumulator loses precision
+    # even with constant scales. Each K128 partial needs FP32 promotion.
+    rows, n, capacity, topk = 512, 8192, 256, 10
+    k = 4096 if input_grad else 2048
+    q = torch.full((rows, k), 448.0, device="cuda").to(torch.float8_e4m3fn)
+    weight = torch.full((n, k), 448.0, device="cuda").to(q.dtype)
+    sf = torch.full((k // 128, rows), 1.0 / 448.0, device="cuda")
+    weight_sf = torch.full((n // 128, k // 128), 1.0 / 448.0, device="cuda")
+    route = torch.arange(rows, device="cuda", dtype=torch.int64)
+    expert = torch.zeros(rows // 256, device="cuda", dtype=torch.int32)
+    peer = torch.empty(((1 + topk) * capacity, n), device="cuda", dtype=torch.bfloat16)
+    tex._mega_moe_fp8_train_linear(
+        q, sf, [weight], [weight_sf], route, expert, [peer] * 8, 0, capacity,
+        scatter=True, input_grad=input_grad, topk=topk,
+    )
+    actual = peer[capacity:capacity + rows]
+    torch.testing.assert_close(actual, torch.full_like(actual, k), rtol=0, atol=0)
+
+
+def test_fp8_wgrad_panels_match_used_expert_tiles():
+    """Both A layouts and the B layout retain their FP8 bytes and K128 scales."""
+    from transformer_engine.pytorch._mega_moe_fp8 import _wgrad_operand
+
+    rows = 1024
+    # Experts 1 and 17 are empty. Expert 16 spans two owner tiles, the last
+    # expert uses only the first half of a tile, and all other experts are empty.
+    counts = [0] * 32
+    counts[0], counts[16], counts[31] = 129, 257, 1
+    sizes = [(n + 255) // 256 * 256 for n in counts]
+    boundaries, owners = [0], []
+    for expert, size in enumerate(sizes):
+        boundaries.append(boundaries[-1] + size)
+        owners.extend([expert] * (size // 256))
+    device = {"device": "cuda", "dtype": torch.int32}
+    offsets = torch.tensor(boundaries, **device)
+    tiles = torch.tensor(owners, **device)
+    lengths = torch.tensor([(n + 63) // 64 * 64 for n in counts], **device)
+    values, scales = [], []
+    for width in (3072, 2048, 3072):
+        # Both signed zeros, every finite E4M3 magnitude and nontrivial FP32 scales.
+        bits = (torch.arange(rows * width, device="cuda") % 254).int()
+        bits += bits >= 127
+        values.append(bits.byte().view(torch.float8_e4m3fn).view(rows, width))
+        scale = torch.arange(rows * (width // 128), device="cuda").reshape(-1, rows)
+        scales.append(((scale % 17 - 8).float() / 7).contiguous())
+
+    packed = tex._mega_moe_fp8_wgrad_panels(values, scales, tiles, offsets, lengths)
+    for i, (value, row_scale) in enumerate(zip(values, scales)):
+        width = value.size(1)
+        expected, expected_scales = _wgrad_operand(value, offsets, offsets, rows, i < 2, row_scale)
+        for e, n in enumerate(counts):
+            if not n:
+                continue
+            lo, hi = boundaries[e:e + 2]
+            used = ((n + 127) // 128) * 128
+            a = packed[i][lo:hi].view(torch.uint8).view(width, -1)
+            b = expected[lo:hi].view(torch.uint8).view(width, -1)
+            torch.testing.assert_close(a[:, :used], b[:, :used], rtol=0, atol=0)
+            if i < 2:
+                scale_slice = slice(lo // 128, (lo + used) // 128)
+                a, b = packed[3 + i][scale_slice], expected_scales[scale_slice]
+            else:
+                scale_slice = slice(lo // 128 * (width // 128), hi // 128 * (width // 128))
+                a = packed[3 + i][scale_slice].view(width // 128, -1)[:, :used // 128]
+                b = expected_scales[scale_slice].view(width // 128, -1)[:, :used // 128]
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("rows", [1025, 1281])
+def test_fp8_row_panels_match_decoded_ragged_rows(left, rows):
+    """Row-cache conversion preserves decoded values, CSR updates and scale layout."""
+    import triton
+    from transformer_engine.pytorch._mega_moe_fp8 import _quantize_panels, _wgrad_operand
+
+    features = 256
+    q = ((torch.arange(rows * features, device="cuda") % 7) - 3).reshape(rows, features)
+    q = q.float().to(torch.float8_e4m3fn)
+    sf = torch.exp2((torch.arange(2 * rows, device="cuda") % 6 - 3).float()).reshape(2, rows)
+    sf[:, ::11].neg_()
+    sf[:, ::17].zero_()
+    decoded = q.float() * sf.T.repeat_interleave(128, dim=1)
+    offsets = torch.empty(6, device="cuda", dtype=torch.int32)
+    padded = torch.empty_like(offsets)
+    for counts in ([0, 129, 128, 512, rows - 769], [129, 0, 383, 257, rows - 769]):
+        begins, aligned = [0], [0]
+        for count in counts:
+            begins.append(begins[-1] + count)
+            aligned.append(aligned[-1] + triton.cdiv(count, 128) * 128)
+        offsets.copy_(torch.tensor(begins, device="cuda", dtype=torch.int32))
+        padded.copy_(torch.tensor(aligned, device="cuda", dtype=torch.int32))
+        capacity = aligned[-1]
+        # The established dense FP32 path does not decode FP8 or read row scales.
+        expected = _wgrad_operand(decoded, offsets, padded, capacity, left)
+        actual = _wgrad_operand(q, offsets, padded, capacity, left, sf)
+        for value, want in zip(actual, expected):
+            torch.testing.assert_close(value.float(), want.float(), rtol=0, atol=0)
+        if left:
+            _quantize_panels[(features // 128, capacity // 128)](
+                q, offsets, padded, *actual, rows, features, 5, 8, 128, True,
+                row_scales=sf, FROM_FP8=True, num_warps=4,
+            )
+            for value, want in zip(actual, expected):
+                torch.testing.assert_close(value.float(), want.float(), rtol=0, atol=0)
+
+
+def test_fp8_activation_gradient_with_variable_owner_rows():
+    from transformer_engine.pytorch._mega_moe_fp8 import _activation_grad
+
+    width = 256
+    for rows in (512, 768, 1024):
+        z = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+        dh = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+        prob = torch.rand(rows, device="cuda")
+        prob[::11] = 0
+        q = torch.empty_like(z, dtype=torch.float8_e4m3fn)
+        sf = torch.empty((2 * width // 128, rows), device="cuda")
+        dp = torch.empty_like(prob)
+        _activation_grad[(rows // 2,)](
+            dh, z, prob, None, q, sf, dp, width, rows, width, 2,
+            USE_RAW=False, num_warps=8,
+        )
+        gate, up = z.float().chunk(2, -1)
+        sigmoid = gate.sigmoid()
+        scaled = dh.float() * prob[:, None]
+        dg = (scaled * up * sigmoid * (1 + gate * (1 - sigmoid))).bfloat16()
+        du = (scaled * gate * sigmoid).bfloat16()
+        gradients = torch.cat((dg, du), -1).float().reshape(rows, -1, 128)
+        expected_sf = gradients.abs().amax(-1).clamp_min(1.e-4) / 448
+        expected_q = (gradients / expected_sf[:, :, None]).reshape_as(q).to(q.dtype)
+        _assert_gradient(q, expected_q, 0.004)
+        _assert_gradient(sf, expected_sf.T.contiguous(), 0.004)
+        _assert_gradient(dp, (dh.float() * (gate * sigmoid * up)).sum(-1), 0.004)
+
+
+@pytest.mark.parametrize("dtype, m, n", [
+    (torch.bfloat16, 512, 256), (torch.float32, 512, 256),
+    (torch.bfloat16, 512, 384), (torch.float32, 512, 384),
+    (torch.bfloat16, 6144, 3584), (torch.bfloat16, 3584, 3072),
+])
+def test_fp8_weight_gradients_against_independent_block_products(dtype, m, n):
+    """Check ragged/empty CSR, M/N tails, overwrite and accumulation.
+
+    Native FP8 MMA has its own accumulation rounding. Independent library FP8
+    products with explicit block scaling are the oracle; CPU FP64 multiplication
+    of dequantized operands would impose a different arithmetic contract.
+    """
+    from transformer_engine.pytorch._mega_moe_fp8 import _wgrad_operands
+
+    torch.manual_seed(617)
+    rows = 386
+    left = torch.randn(rows, m, device="cuda", dtype=torch.bfloat16)
+    right = torch.randn(rows, n, device="cuda", dtype=torch.bfloat16)
+    offsets = torch.tensor([0, 0, 129, rows], device="cuda", dtype=torch.int32)
+    qa, qb, sa, sb, padded = _wgrad_operands(left, right, offsets)
+    expected = []
+    unit = torch.ones(1, device="cuda")
+    for start, end in zip(padded[:-1].tolist(), padded[1:].tolist()):
+        k = end - start
+        a = qa.flatten()[start * m : end * m].reshape(m, k)
+        b = qb.flatten()[start * n : end * n].reshape(n, k)
+        product = torch.zeros((m, n), device="cuda")
+        s_b = sb[start // 128 * (n // 128) : end // 128 * (n // 128)].reshape(n // 128, k // 128)
+        for block in range(k // 128):
+            part = torch._scaled_mm(
+                a[:, block * 128 : (block + 1) * 128].contiguous(),
+                b[:, block * 128 : (block + 1) * 128].contiguous().T,
+                scale_a=unit,
+                scale_b=unit,
+                out_dtype=torch.float32,
+                use_fast_accum=False,
+            )
+            s_a = sa[start // 128 + block].repeat_interleave(64)
+            product.add_(part * s_a[:, None] * s_b[:, block].repeat_interleave(128)[None, :])
+        expected.append(product)
+    outputs = [torch.full((m, n), 17, device="cuda", dtype=dtype) for _ in expected]
+    for add in (False, True):
+        previous = [v.clone() for v in outputs]
+        tex._mega_moe_fp8_wgrad(qa, qb, sa, sb, padded, outputs, add)
+        for actual, ref, old in zip(outputs, expected, previous, strict=True):
+            want = (ref + old.float() if add else ref).to(dtype)
+            torch.testing.assert_close(
+                actual,
+                want,
+                rtol=0.008 if dtype == torch.bfloat16 else 0.0001,
+                atol=0.004,
+            )
+
+
+@pytest.mark.parametrize("dtype, m, n", [
+    (torch.bfloat16, 128, 384), (torch.float32, 128, 384),
+    (torch.bfloat16, 5120, 2304),
+    (torch.bfloat16, 2048, 3072), (torch.bfloat16, 3072, 1024),
+])
+def test_fp8_weight_gradients_preserve_live_k_and_physical_strides(dtype, m, n):
+    """Trim zero K tiles without changing per-expert data/scale strides.
+
+    A partial final 128-row block keeps zero padding. Complete skipped blocks
+    may contain NaNs and must not contribute to the result. Include a second
+    native expert window and check overwrite/accumulation independently.
+    """
+    from transformer_engine.pytorch._mega_moe_fp8 import _wgrad_operands
+
+    torch.manual_seed(967)
+    lengths = [0, 1, 64, 127, 128, 129, 255, 256, 257] * 4
+    if (m, n) in ((2048, 3072), (3072, 1024)):
+        # Alternate short/full reductions within a single persistent CTA dispatch.
+        lengths = [129, 512, 255, 385, 256, 511, 257, 384, 128, 0] * 4
+    e, stride = len(lengths), 512
+    a = torch.zeros((e * stride, m), device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros((e * stride, n), device="cuda", dtype=torch.bfloat16)
+    for expert, length in enumerate(lengths):
+        a[expert * stride : expert * stride + length].normal_()
+        b[expert * stride : expert * stride + length].normal_()
+    offsets = torch.arange(e + 1, device="cuda", dtype=torch.int32) * stride
+    counts = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    qa, qb, sa, sb, padded = _wgrad_operands(a, b, offsets, padded_rows=True)
+    expected = [torch.full((m, n), 17, device="cuda", dtype=dtype) for _ in lengths]
+    actual = [torch.full_like(v, 17) for v in expected]
+    # First retain an independent full-K result before poisoning skipped panels.
+    for add in (True, False, True):
+        tex._mega_moe_fp8_wgrad(qa, qb, sa, sb, padded, expected, add)
+        tex._mega_moe_fp8_wgrad(qa, qb, sa, sb, padded, actual, add, counts)
+        for value, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(value, want, rtol=0, atol=0)
+        if not add:
+            overwrite = [value.clone() for value in expected]
+    for expert, length in enumerate(lengths):
+        blocks = (length + 127) // 128
+        start, end = expert * stride, (expert + 1) * stride
+        qa.flatten()[start * m : end * m].view(m, stride)[:, blocks * 128 :].fill_(float("nan"))
+        qb.flatten()[start * n : end * n].view(n, stride)[:, blocks * 128 :].fill_(float("nan"))
+        sa[start // 128 + blocks : end // 128].fill_(float("nan"))
+        sb[start // 128 * (n // 128) : end // 128 * (n // 128)].view(n // 128, stride // 128)[:, blocks:].fill_(float("nan"))
+    # The second pass compares the same accumulation result without allowing
+    # discarded K tiles or their scales to leak NaNs into the gradient.
+    tex._mega_moe_fp8_wgrad(qa, qb, sa, sb, padded, actual, False, counts)
+    for value, want in zip(actual, overwrite, strict=True):
+        torch.testing.assert_close(value, want, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="reduction length"):
+        tex._mega_moe_fp8_wgrad(qa, qb, sa, sb, padded, actual, False, counts.long())
+
+
+def test_fp8_weight_gradient_panel_rounding_boundary():
+    """Keep F32 dequantization before division at a positive FP8 midpoint.
+
+    Reassociating q * row_scale / panel_scale into q * (row_scale /
+    panel_scale) changes 1.875 to 2.0 for these finite inputs. Removing the
+    maximum rows from the other operand exposes the resulting coherent DW bias.
+    """
+    from transformer_engine.pytorch._mega_moe_fp8 import _wgrad_operands
+
+    rows, width = 4096, 128
+    left = torch.full((rows, width), 6, device="cuda", dtype=torch.float8_e4m3fn)
+    left[::128] = 448
+    row_scale = torch.full((1, rows), 0.00010726862819865346, device="cuda")
+    row_scale[:, ::128] = 0.00033218669705092907
+    right = torch.ones_like(left)
+    right[::128] = 0
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    a, b, sa, sb, padded = _wgrad_operands(
+        left, right, offsets, padded_rows=True,
+        row_scales=(row_scale, torch.ones_like(row_scale)),
+    )
+    panel = a.view(width, rows)
+    torch.testing.assert_close(panel[:, 1::128].float(),
+                               torch.full_like(panel[:, 1::128].float(), 1.875),
+                               rtol=0, atol=0)
+    output = torch.empty((width, width), device="cuda", dtype=torch.bfloat16)
+    tex._mega_moe_fp8_wgrad(a, b, sa, sb, padded, [output], False)
+    expected = torch.full_like(output, 32 * 127 * 1.875 * 0.00033218669705092907)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_fp8_weight_gradients_replay_mutable_csr():
+    from transformer_engine.pytorch._mega_moe_fp8 import wgrad
+
+    left = torch.randn(386, 512, device="cuda", dtype=torch.bfloat16)
+    right = torch.randn(386, 256, device="cuda", dtype=torch.bfloat16)
+    offsets = torch.tensor([0, 0, 129, 386], device="cuda", dtype=torch.int32)
+    outputs = [torch.empty((512, 256), device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    wgrad(left, right, offsets, outputs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wgrad(left, right, offsets, outputs)
+    offsets.copy_(torch.tensor([0, 128, 128, 386], device="cuda", dtype=torch.int32))
+    graph.replay()
+    expected = [torch.empty_like(v) for v in outputs]
+    wgrad(left, right, offsets, expected)
+    for actual, ref in zip(outputs, expected, strict=True):
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+
 def test_routed_activation_skips_padded_rows():
     from transformer_engine.pytorch._mega_moe_train import _activation_grad, _save_activation
 
@@ -285,3 +793,184 @@ def test_routed_activation_skips_padded_rows():
         torch.testing.assert_close(value[~live], torch.zeros_like(value[~live]), atol=0, rtol=0)
     # A valid zero-probability route still has a derivative with respect to its weight.
     assert dp[0] > 0
+
+
+@pytest.mark.parametrize("n,k", [
+    (1280, 2560), (2560, 640), (2048, 4096), (4096, 1024),
+    (4096, 8192), (8192, 2048), (6144, 3584), (3584, 3072),
+    (640, 2560),
+])
+def test_fp8_weight_refresh_preserves_expert_scales_and_transposes(n, k):
+    """Cover all model weights, independent panel scales, tails and transposes."""
+    import triton
+    from transformer_engine.pytorch._mega_moe_fp8 import _quantize_weights, _weights
+
+    torch.manual_seed(8081)
+    weights, expected = [], []
+    for expert in range(3):
+        exponents = (torch.arange(n // 128, device="cuda")[:, None]
+                     + torch.arange(k // 128, device="cuda")[None, :] + expert) % 11 - 5
+        scales = torch.exp2(exponents.float())
+        blocks = torch.randn(n // 128, k // 128, 128, 128, device="cuda") * scales[:, :, None, None]
+        # Power-of-two scales keep the independent reference exact even at FP8 ties.
+        blocks[:, :, 0, 0] = 448 * scales
+        blocks[:, :, 1, 1] = -448 * scales
+        if expert == 2:
+            blocks[0, 0].zero_()
+            scales[0, 0] = 1e-4 / 448
+        weight = blocks.permute(0, 2, 1, 3).reshape(n, k).bfloat16()
+        expanded = scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        quantized = (weight.float() / expanded).to(torch.float8_e4m3fn)
+        weights.append(weight)
+        expected.append((quantized, scales))
+    q, s, qt, st = _weights(weights)
+    for separate in (False, True):
+        if separate:
+            # Exercise independent expert pointers without allocating a >1 GiB
+            # matrix. The fixed alternate tile also covers K=640 panel tails.
+            for output in (*q, *qt):
+                output.view(torch.uint8).fill_(255)
+            for scale in (*s, *st):
+                scale.fill_(float("nan"))
+            _quantize_weights[(n // 128, triton.cdiv(k, 256), len(weights))](
+                tuple(weights), q, qt, s, st, n, k, BN=128, BK=256, num_warps=16
+            )
+        for index, (quantized, scales) in enumerate(expected):
+            assert all(family[index].data_ptr() % 256 == 0 for family in (q, s, qt, st))
+            torch.testing.assert_close(q[index].view(torch.uint8), quantized.view(torch.uint8), atol=0, rtol=0)
+            torch.testing.assert_close(qt[index].view(torch.uint8), quantized.T.contiguous().view(torch.uint8), atol=0, rtol=0)
+            torch.testing.assert_close(s[index], scales, atol=0, rtol=2e-7)
+            torch.testing.assert_close(st[index], scales.T.contiguous(), atol=0, rtol=2e-7)
+
+
+@pytest.mark.parametrize("rows", [512, 8192])
+@pytest.mark.parametrize("magnitude", [1.0, 12.0])
+@pytest.mark.parametrize("width", [640, 1024, 1536, 2048, 4096, 8192])
+def test_fp8_native_activation_preserves_weighted_quantization_and_empty_experts(rows, magnitude, width):
+    torch.manual_seed(1118)
+    z = (torch.randn(rows, 2 * width, device="cuda") * magnitude).bfloat16()
+    z[-128:] = 0
+    prob = torch.rand(rows, device="cuda")
+    prob[::17] = 0
+    offsets = torch.tensor([0, 256, 256, rows], device="cuda", dtype=torch.int32)
+    experts = torch.full((rows // 256,), 2, device="cuda", dtype=torch.int32)
+    experts[0] = 0
+    q = torch.empty((rows, width), device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.empty((width // 128, rows), device="cuda")
+    columns = torch.empty_like(q)
+    column_scale = torch.empty(rows // 128 * (width // 128), device="cuda")
+    tex._mega_moe_fp8_activation(z, prob, q, scale, columns, column_scale, offsets, experts)
+    gate, up = z.float().chunk(2, -1)
+    weighted = (F.silu(gate) * up * prob[:, None]).bfloat16().float()
+    values = weighted.reshape(rows, width // 128, 128)
+    expected_scale = values.abs().amax(-1).clamp_min(1.e-4) / 448.0
+    expected_q = (values / expected_scale[:, :, None]).reshape(rows, width).to(q.dtype)
+    _assert_gradient(q, expected_q, 0.004)
+    _assert_gradient(scale, expected_scale.T.contiguous(), 0.004)
+    expected_columns, expected_column_scales = [], []
+    for begin, end in [(0, 256), (256, rows)]:
+        value = weighted[begin:end].reshape(-1, 128, width // 128, 128)
+        sf = value.abs().amax((1, 3)).clamp_min(1.e-4) / 448.0
+        quantized = (value / sf[:, None, :, None]).reshape(end - begin, width).to(q.dtype)
+        expected_columns.append(quantized.T.contiguous().flatten())
+        expected_column_scales.append(sf.T.contiguous().flatten())
+    _assert_gradient(columns.flatten(), torch.cat(expected_columns), 0.004)
+    _assert_gradient(column_scale, torch.cat(expected_column_scales), 0.004)
+    assert not q[-128:].float().count_nonzero()
+    with pytest.raises(RuntimeError, match="activation"):
+        tex._mega_moe_fp8_activation(z, prob.bfloat16(), q, scale, columns, column_scale, offsets, experts)
+
+
+@pytest.mark.parametrize("rows,width", [(0, 512), (17, 640), (257, 1024), (257, 2048), (257, 8192)])
+@pytest.mark.parametrize("magnitude", [1.0, 12.0])
+def test_fp8_native_activation_backward_matches_autograd_and_quantization(rows, width, magnitude):
+    import triton
+    from transformer_engine.pytorch._mega_moe_fp8 import _activation_grad
+
+    torch.manual_seed(1244)
+    z = (torch.randn(rows, 2 * width, device="cuda") * magnitude).bfloat16()
+    dh = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+    prob = torch.rand(rows, device="cuda")
+    prob[::17] = 0
+    q = torch.empty_like(z, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((2 * width // 128, rows), device="cuda")
+    dp = torch.empty_like(prob)
+    tex._mega_moe_fp8_activation_backward(z, dh, prob, q, scale, dp)
+    if not rows:
+        assert q.numel() == scale.numel() == dp.numel() == 0
+        return
+    zz, pp = z.float().requires_grad_(), prob.clone().requires_grad_()
+    value = F.silu(zz[:, :width]) * zz[:, width:]
+    dz, expected_dp = torch.autograd.grad((value * pp[:, None] * dh.float()).sum(), (zz, pp))
+    expected = dz.bfloat16().float()
+    expected_scale = expected.reshape(rows, 2 * width // 128, 128).abs().amax(-1).clamp_min(1.e-4) / 448.
+    decoded = (q.float().reshape(rows, 2 * width // 128, 128) * scale.T[:, :, None]).reshape_as(expected)
+    _assert_gradient(decoded, expected, 0.06)
+    _assert_gradient(scale, expected_scale.T.contiguous(), 2.e-4)
+    _assert_gradient(dp, expected_dp, 2.e-5)
+    assert not q.float()[::17].count_nonzero()
+    prior_q, prior_scale, prior_dp = torch.empty_like(q), torch.empty_like(scale), torch.empty_like(dp)
+    rb = 2 if width <= 2048 else 1
+    _activation_grad[(triton.cdiv(rows, rb),)](
+        dh, z, prob, z, prior_q, prior_scale, prior_dp, width, rows,
+        triton.next_power_of_2(width), rb, USE_RAW=False, num_warps=8,
+    )
+    prior = (prior_q.float().reshape(rows, 2 * width // 128, 128)
+             * prior_scale.T[:, :, None]).reshape_as(expected)
+    _assert_gradient(decoded, prior, 0.005)
+    first = (q.view(torch.uint8).clone(), scale.clone(), dp.clone())
+    tex._mega_moe_fp8_activation_backward(z, dh, prob, q, scale, dp)
+    for actual, reference in zip((q.view(torch.uint8), scale, dp), first, strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="activation gradient"):
+        tex._mega_moe_fp8_activation_backward(z, dh, prob.bfloat16(), q, scale, dp)
+
+
+def test_prepared_fp8_weights_accept_exact_autograd_aliases_and_reject_stale_views():
+    w1 = torch.nn.Parameter(torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16))
+    w2 = torch.nn.Parameter(torch.randn(512, 512, device="cuda", dtype=torch.bfloat16))
+    prepared = te.quantize_mega_moe_weights([w1], [w2])
+    aliases = (w1.view_as(w1), w2.view_as(w2))
+    assert prepared.matches([aliases[0]], [aliases[1]])
+    assert not prepared.matches([w1.detach()], [w2])
+    assert not prepared.matches([w1.clone()], [w2])
+    assert not prepared.matches([w1], [w2.T])
+    original = w1.detach().clone()
+    with torch.no_grad():
+        w1.add_(0.25)
+    assert not prepared.matches([aliases[0]], [aliases[1]])
+    with torch.no_grad():
+        w1.copy_(original)
+    # Restoring the payload cannot make an older version valid again.
+    assert not prepared.matches([aliases[0]], [aliases[1]])
+    refreshed = te.quantize_mega_moe_weights([w1], [w2])
+    assert refreshed.matches([aliases[0]], [aliases[1]])
+
+
+@pytest.mark.parametrize("h,i", [(512, 512), (2560, 640), (3072, 1024)])
+def test_prepared_fp8_weights_defer_only_transposed_bytes(h, i):
+    from transformer_engine.pytorch._mega_moe_fp8 import _transposed_weights
+
+    w1 = [torch.randn((2 * i, h), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    w2 = [torch.randn((h, i), device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    cached = te.quantize_mega_moe_weights(w1, w2)
+    deferred = te.quantize_mega_moe_weights(w1, w2, cache_transposes=False)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        families = deferred.operands()
+        transposes = [_transposed_weights(family[0]) for family in families]
+    torch.cuda.current_stream().wait_stream(stream)
+    for original, family, transposed in zip(cached.operands(), families, transposes, strict=True):
+        assert family[2] == (None, None)
+        for part in (0, 1, 3):
+            for got, want in zip(family[part], original[part], strict=True):
+                torch.testing.assert_close(got.view(torch.uint8), want.view(torch.uint8), rtol=0, atol=0)
+        for got, want in zip(transposed, original[2], strict=True):
+            assert got.is_contiguous() and got.data_ptr() % 256 == 0
+            torch.testing.assert_close(got.view(torch.uint8), want.view(torch.uint8), rtol=0, atol=0)
+    def resident(handle):
+        return sum(t.nbytes for family in handle.operands() for part in family for t in part if t is not None)
+    assert resident(cached) - resident(deferred) == sum(w.numel() for w in (*w1, *w2))
+    assert deferred.matches(w1, w2)
+    with pytest.raises(ValueError, match="cache_transposes"):
+        te.quantize_mega_moe_weights(w1, w2, cache_transposes="false")

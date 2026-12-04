@@ -10,6 +10,8 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace transformer_engine::rtc {
 
@@ -40,14 +42,29 @@ struct MegaMoEGradArgs;
 enum class MegaMoEGradGemm { kRecompute, kDgrad, kWgrad };
 void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16, bool fp32_out,
                         cudaStream_t stream);
+void mega_moe_fp8_wgrad(const MegaMoEGradArgs &p, bool fp32_out, cudaStream_t stream,
+                         bool split_k128 = false);
+std::vector<std::string> mega_moe_fp8_compiler_options();
 void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projection,
                                   const void *dactivation, void *activation, void *dprojection,
                                   float *dp, cudaStream_t stream);
 
 struct MegaMoEFusedArgs;
 struct MegaMoETrainArgs;
+struct MegaMoEFP8TrainArgs;
+struct MegaMoEFP8TrainSharedArgs;
+struct MegaMoEActivationArgs;
+void mega_moe_fp8_activation(const MegaMoEActivationArgs &p, cudaStream_t stream);
+struct MegaMoEWgradPanelArgs;
+void mega_moe_fp8_wgrad_panels(const MegaMoEWgradPanelArgs &p, cudaStream_t stream);
+struct MegaMoEActivationGradArgs;
+void mega_moe_fp8_activation_backward(const MegaMoEActivationGradArgs &p, cudaStream_t stream);
 void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
                            cudaStream_t stream);
+void mega_moe_fp8_train_linear(const MegaMoEFP8TrainArgs &p, bool pull, bool scatter, bool input_grad,
+                               int reserve_sms, cudaStream_t stream,
+                               const MegaMoEFP8TrainSharedArgs *shared = nullptr,
+                               const MegaMoEActivationGradArgs *activation_grad = nullptr);
 void mega_moe_fused_pre_dispatch(const MegaMoEFusedArgs &p, cudaStream_t stream);
 void mega_moe_fused_layers(const MegaMoEFusedArgs &p, cudaStream_t stream);
 

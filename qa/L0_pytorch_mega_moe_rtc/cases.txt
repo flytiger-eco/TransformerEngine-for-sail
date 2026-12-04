@@ -1,5 +1,9 @@
-# EP size, rank-tag filename, call key, unique report label. Look in tags/ first, then MEGA_MOE_CI_CAPTURES.
+# EP size, rank-tag filename, call key, report label, optional generated model and tokens.
+# Generated cases capture deterministic synthetic routes through the public API, not model training traces.
 8 megatron-ep8.tags megatrondemo/0/71/0.1.2.3.4.5.6.7/0 Megatron-EP8
 8 dpskv41-megamoe-ep8.tags 20261126-155637-u109-megamoe-r1_reindex-s2048-SDDP/0/74/0.1.2.3.4.5.6.7/0 DeepSeek-V4.1-call-0
 8 dpskv41-megamoe-ep8.tags 20261126-155637-u109-megamoe-r1_reindex-s2048-SDDP/0/74/0.1.2.3.4.5.6.7/1 DeepSeek-V4.1-call-1
 8 qwen35b-a3b-megamoe-ep8.tags 20261126-165739-capture-U0Ro/0/79/0.1.2.3.4.5.6.7/3 Qwen35B-A3B-call-3
+8 qwen35-122b-a10b-ep8.tags qwen35-122b-a10b/0/0/0.1.2.3.4.5.6.7/0 Qwen3.5-122B-A10B-T4096 qwen35-122b-a10b 4096
+32 qwen35-397b-a17b-ep32.tags qwen35-397b-a17b/0/0/0.1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20.21.22.23.24.25.26.27.28.29.30.31/0 Qwen3.5-397B-A17B qwen35-397b-a17b 4096
+32 qwen38-2.4t-a95b-ep32.tags qwen38-2.4t-a95b/0/0/0.1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20.21.22.23.24.25.26.27.28.29.30.31/0 Qwen3.8-2.4T-A95B qwen38-2.4t-a95b 16384

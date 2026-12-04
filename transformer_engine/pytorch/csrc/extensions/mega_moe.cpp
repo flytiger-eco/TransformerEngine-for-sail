@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "common/rtc/mega_moe_grad_args.h"
+#include "pybind.h"
 #include "transformer_engine/activation.h"
 #include "transformer_engine/gemm.h"
 
@@ -163,6 +164,47 @@ void grouped_forward(const Tensor &x, const Tensor &probs, const Tensor &offsets
   linear(activation, local.w2, output);
 }
 
+size_t address_span(const Tensor &input) {
+  if (input.is_non_overlapping_and_dense()) return input.nbytes();
+  size_t elements = 1;
+  for (int64_t dim = 0; dim < input.dim(); ++dim) {
+    elements += (input.size(dim) - 1) * input.stride(dim);
+  }
+  return elements * input.element_size();
+}
+
+// Check independent gradient destinations before collective route admission.
+bool valid_grad_buffers(const Weights &targets, const Weights &weights, const Weights &inputs) {
+  if (targets.empty() || targets.size() != weights.size()) return false;
+  const auto dtype = targets.front().scalar_type();
+  if (dtype != at::kBFloat16 && dtype != at::kFloat) return false;
+
+  using Range = std::pair<uintptr_t, uintptr_t>;
+  std::vector<Range> regions;
+  regions.reserve(targets.size());
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const auto &out = targets[i];
+    if (out.device() != weights[i].device() || out.scalar_type() != dtype || out.requires_grad() ||
+        out.sizes() != weights[i].sizes() || !out.is_contiguous() || out.is_conj() || out.is_neg())
+      return false;
+    const auto start = reinterpret_cast<uintptr_t>(out.data_ptr());
+    if (start % 16) return false;
+    regions.emplace_back(start, start + out.nbytes());
+  }
+  std::sort(regions.begin(), regions.end());
+  for (size_t i = 1; i < regions.size(); ++i) {
+    if (regions[i - 1].second > regions[i].first) return false;
+  }
+  for (const auto &input : inputs) {
+    if (!input.numel()) continue;
+    const auto start = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const auto next = std::upper_bound(regions.begin(), regions.end(), start,
+                                       [](uintptr_t p, const Range &r) { return p < r.second; });
+    if (next != regions.end() && next->first < start + address_span(input)) return false;
+  }
+  return true;
+}
+
 // Wrapping a device pointer through DLPack or symmetric memory may give the
 // same allocation multiple StorageImpl identities. Check the actual addresses.
 // The output is contiguous and a strided input can cover a larger span.
@@ -170,15 +212,8 @@ void check_disjoint(const Tensor &out, const Tensor &input) {
   if (!out.numel() || !input.numel()) return;
   const auto a = reinterpret_cast<uintptr_t>(input.data_ptr());
   const auto b = reinterpret_cast<uintptr_t>(out.data_ptr());
-  size_t bytes = input.nbytes();
-  if (a < b && !input.is_non_overlapping_and_dense()) {
-    size_t span = 1;
-    for (int64_t dim = 0; dim < input.dim(); ++dim) {
-      span += (input.size(dim) - 1) * input.stride(dim);
-    }
-    bytes = span * input.element_size();
-  }
-  TORCH_CHECK(a < b ? b - a >= bytes : a - b >= out.nbytes(), "MegaMoE out overlaps an input");
+  TORCH_CHECK(a < b ? b - a >= address_span(input) : a - b >= out.nbytes(),
+              "MegaMoE out overlaps an input");
 }
 
 // The symmetric-memory caller supplies contiguous owner-local storage. An
@@ -345,6 +380,74 @@ void wgrad(const Tensor &dy, const Tensor &x, const Tensor &offsets, const Weigh
   expert_gemm(rtc::MegaMoEGradGemm::kWgrad, dy, x, {}, offsets, grads, accumulate,
               at::cuda::getCurrentCUDAStream(), 0,
               reduction_rows ? reduction_rows->data_ptr<int>() : nullptr);
+}
+
+void fp8_wgrad(const Tensor &a, const Tensor &b, const Tensor &sa, const Tensor &sb,
+               const Tensor &offsets, const Weights &grads, bool accumulate,
+               const std::optional<Tensor> &reduction_rows) {
+  TORCH_CHECK(a.is_cuda(), "Native FP8 DW requires PPU panels");
+  c10::cuda::CUDAGuard guard(a.device());
+  TORCH_CHECK(rtc::mega_moe_grouped_forward_supported(), "Native FP8 DW requires PPU0015");
+  TORCH_CHECK(!grads.empty() && grads.size() < INT_MAX && a.dim() == 2 && b.dim() == 2 &&
+                  a.size(0) == b.size(0) && a.size(0) <= INT_MAX && a.size(0) % 128 == 0 &&
+                  a.scalar_type() == at::kFloat8_e4m3fn && b.scalar_type() == at::kFloat8_e4m3fn &&
+                  a.is_contiguous() && b.is_contiguous() && aligned(a) && aligned(b) &&
+                  b.device() == a.device(),
+              "Expected aligned FP8 CSR panels with equal 128-aligned row capacity");
+  const int64_t m = a.size(1), n = b.size(1), groups = grads.size();
+  TORCH_CHECK(m > 0 && n > 0 && m <= INT_MAX - 256 && n <= INT_MAX - 256 && m % 64 == 0 &&
+                  n % 128 == 0 && sa.device() == a.device() && sb.device() == a.device() &&
+                  sa.scalar_type() == at::kFloat && sb.scalar_type() == at::kFloat &&
+                  sa.is_contiguous() && sb.is_contiguous() && aligned(sa) && aligned(sb) &&
+                  sa.dim() == 2 && sa.size(0) == a.size(0) / 128 && sa.size(1) == m / 64 &&
+                  sb.dim() == 1 && sb.numel() == a.size(0) / 128 * (n / 128),
+              "Invalid native FP8 DW scale shapes");
+  TORCH_CHECK(offsets.device() == a.device() && offsets.scalar_type() == at::kInt &&
+                  offsets.dim() == 1 && offsets.is_contiguous() && offsets.numel() == groups + 1,
+              "Expected device int32 padded CSR boundaries");
+  if (reduction_rows) {
+    TORCH_CHECK(reduction_rows->device() == a.device() &&
+                    reduction_rows->scalar_type() == at::kInt && reduction_rows->dim() == 1 &&
+                    reduction_rows->numel() == groups && reduction_rows->is_contiguous(),
+                "Expected one device int32 FP8 reduction length per expert");
+  }
+  const auto dtype = grads.front().scalar_type();
+  TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kFloat,
+              "Native FP8 DW outputs must be BF16 or FP32");
+  std::vector<std::pair<uintptr_t, uintptr_t>> regions;
+  for (const auto &matrix : grads) {
+    TORCH_CHECK(matrix.device() == a.device() && matrix.scalar_type() == dtype &&
+                    matrix.dim() == 2 && matrix.size(0) == m && matrix.size(1) == n &&
+                    matrix.is_contiguous() && aligned(matrix),
+                "Invalid independent native FP8 gradient destination");
+    for (const auto *input : {&a, &b, &sa, &sb, &offsets}) check_disjoint(matrix, *input);
+    if (reduction_rows) check_disjoint(matrix, *reduction_rows);
+    const auto begin = reinterpret_cast<uintptr_t>(matrix.data_ptr());
+    regions.emplace_back(begin, begin + matrix.nbytes());
+  }
+  std::sort(regions.begin(), regions.end());
+  for (size_t j = 1; j < regions.size(); ++j)
+    TORCH_CHECK(regions[j - 1].second <= regions[j].first, "Overlapping FP8 DW outputs");
+  rtc::MegaMoEGradArgs p{};
+  p.a = a.data_ptr();
+  p.b = b.data_ptr();
+  p.scale_a = sa.data_ptr<float>();
+  p.scale_b = sb.data_ptr<float>();
+  p.rows = a.size(0);
+  p.output_width = m;
+  p.input_width = n;
+  p.accumulate = accumulate;
+  // Use device lengths to partition short and long experts without a host read.
+  // Keep small output matrices and long-average-K batches on the original path.
+  const bool split_k128 = dtype == at::kBFloat16 && reduction_rows && m % 128 == 0 &&
+                          m * n >= 8 * 1024 * 1024 && a.size(0) <= groups * 512;
+  for (size_t first = 0; first < grads.size(); first += p.kMaxExperts) {
+    p.offsets = offsets.data_ptr<int>() + first;
+    p.reduction_rows = reduction_rows ? reduction_rows->data_ptr<int>() + first : nullptr;
+    p.groups = std::min<size_t>(p.kMaxExperts, grads.size() - first);
+    for (int g = 0; g < p.groups; ++g) p.expert[g] = grads[first + g].data_ptr();
+    rtc::mega_moe_fp8_wgrad(p, dtype == at::kFloat, at::cuda::getCurrentCUDAStream(), split_k128);
+  }
 }
 
 // The transport stream waits only for source-row gradients. Weight gradients
@@ -517,10 +620,15 @@ void init_mega_moe_bindings(pybind11::module &m) {
   pybind11::class_<GradReady>(m, "MegaMoEGradReady")
       .def(pybind11::init<int>(), pybind11::arg("reserve_sms") = 0)
       .def("wait", &GradReady::wait);
+  m.def("_mega_moe_valid_grad_buffers", &valid_grad_buffers);
   m.def("mega_moe_dgrad", &dgrad, pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_wgrad", &wgrad, pybind11::arg("dy"), pybind11::arg("x"), pybind11::arg("offsets"),
         pybind11::arg("grads"), pybind11::arg("accumulate") = false,
         pybind11::arg("reduction_rows") = pybind11::none(),
+        pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("_mega_moe_fp8_wgrad", &fp8_wgrad, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("sa"), pybind11::arg("sb"), pybind11::arg("offsets"), pybind11::arg("grads"),
+        pybind11::arg("accumulate") = false, pybind11::arg("reduction_rows") = pybind11::none(),
         pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_local_backward", &local_backward, pybind11::arg("dy"), pybind11::arg("x"),
         pybind11::arg("probs"), pybind11::arg("offsets"), pybind11::arg("fc1"),
