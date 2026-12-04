@@ -250,7 +250,8 @@ endif()
 
 find_path(NCCL_INCLUDE_DIR
             NAMES nccl.h
-          HINTS "${Python_SITEARCH}/nvidia/nccl"
+          HINTS ENV NCCL_HOME
+                "${Python_SITEARCH}/nvidia/nccl"
                 "/opt/nvidia/nccl"
                 "/usr/local/nccl"
                 "$ENV{CUDA_SDK}/targets/x86_64-linux/include"
