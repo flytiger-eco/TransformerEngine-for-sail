@@ -25,6 +25,7 @@ static_assert(NVTE_BUILD_NUM_PHILOX_ROUNDS > 0,
 #endif
 
 #include <cuda_runtime_api.h>
+#include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
 #include <algorithm>
@@ -530,7 +531,7 @@ struct GroupedTensor {
   // tensor_offsets[i] = element offset to start of tensor i (cumulative sum of numel for tensors 0..i-1)
   // Usage: tensor_i_ptr = (char*)data.dptr + tensor_offsets[i] * element_size
   // If empty and all_same_shape(): offset[i] = i * M * N (where M, N are common dimensions)
-  SimpleTensor tensor_offsets;  // Device pointer to int64_t array of length num_tensors (or empty)
+  SimpleTensor tensor_offsets;  // Device int64_t CSR array of length num_tensors+1 (or empty)
 
   // Logical shape: conceptual 2D shape of the grouped data (REQUIRED)
   // Represents how the 1D flattened data should be interpreted as 2D

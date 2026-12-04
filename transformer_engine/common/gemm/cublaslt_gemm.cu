@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -22,8 +23,16 @@
 #include "../util/handle_manager.h"
 #include "../util/logging.h"
 #include "../util/multi_stream.h"
+#include "../util/system.h"
 #include "./config.h"
 #include "./cutlass_grouped_gemm.cuh"
+#include "./cutlass_grouped_gemm_rtc.h"
+#include "./te_profiling_interface.h"
+
+void cutlass_grouped_gemm_ppu(const NVTETensor* A, const NVTETensor* B, NVTETensor* D,
+                             int num_gemms, bool transa, bool transb, bool grad,
+                             NVTETensor* workspace, bool accumulate, int device,
+                             int math_sm_count, cudaStream_t stream);
 
 namespace {
 
@@ -344,8 +353,8 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
   const int n = transb == CUBLAS_OP_T ? B1 : B0;
   const int k = transa == CUBLAS_OP_T ? A1 : A0;
   NVTE_CHECK((transb == CUBLAS_OP_T ? B0 : B1) == k,
-             "GEMM inputs have incompatible dimensions (A is ", A0, "x", A1, ", B is ", B0, "x", B1,
-             ")");
+  "GEMM inputs have incompatible dimensions (A is ", A0, "x", A1, ", B is ", B0, "x", B1,
+  ")");
   const int ldd = m;
 
   // Return immediately if GEMM is trivial
@@ -812,14 +821,14 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
 
   // D = alpha * (A * B) + beta * C
   NVTE_CHECK_CUBLAS(cublasLtMatmul(handle, operationDesc, alpha, /* alpha */
-                                   param.A,                      /* A */
-                                   Adesc, param.B,               /* B */
-                                   Bdesc, beta,                  /* beta */
-                                   C,                            /* C */
-                                   Cdesc, D,                     /* D */
-                                   Ddesc, &heuristicResult.algo, /* algo */
-                                   aligned_workspace_ptr,        /* workspace */
-                                   workspaceSize, stream));      /* stream */
+                                    param.A,                      /* A */
+                                    Adesc, param.B,               /* B */
+                                    Bdesc, beta,                  /* beta */
+                                    C,                            /* C */
+                                    Cdesc, D,                     /* D */
+                                    Ddesc, &heuristicResult.algo, /* algo */
+                                    aligned_workspace_ptr,        /* workspace */
+                                    workspaceSize, stream));      /* stream */
 
   // Update FP8 scale-inv in output tensor
   // Note: This is a WAR for the case when we have fp8 output but D->scale_inv is not allocated.
@@ -1016,9 +1025,13 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
                               cudaStream_t stream) {
   using namespace transformer_engine;
 
+  if (num_gemms <= 0) return;
   int num_streams = nvte_get_num_compute_streams();
 
   int num_stream_used = std::min(num_streams, num_gemms);
+  // cuBLAS may use every active compute stream's workspace before it rejoins stream.
+  grouped_gemm_rtc::WorkspaceGuard guard(transformer_engine::cuda::current_device(), workspace,
+                                         num_stream_used);
   // wait for current stream to finish
   NVTE_CHECK_CUDA(cudaEventRecord(detail::get_compute_stream_event(0), stream));
   for (int s = 0; s < num_stream_used; s++) {
@@ -1028,20 +1041,21 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
 
   for (int i = 0; i < num_gemms; i++) {
     // Check whether GELU or dGELU epilogue is requested
-    Tensor *pre_gelu_tensor = convertNVTETensor(pre_gelu_out[i]);
+    const auto aux = pre_gelu_out ? pre_gelu_out[i] : nullptr;
+    Tensor *pre_gelu_tensor = convertNVTETensor(aux);
     bool with_gelu_dgelu_epilogue =
         (pre_gelu_tensor != nullptr && pre_gelu_tensor->data.dptr != nullptr);
 
     // Construct config
     MatmulConfig config;
     if (grad) {
-      config.dbias_tensor = bias[i];
+      config.dbias_tensor = bias ? bias[i] : nullptr;
       config.with_dgelu_epilogue = with_gelu_dgelu_epilogue;
     } else {
-      config.bias_tensor = bias[i];
+      config.bias_tensor = bias ? bias[i] : nullptr;
       config.with_gelu_epilogue = with_gelu_dgelu_epilogue;
     }
-    config.epilogue_aux_tensor = pre_gelu_out[i];
+    config.epilogue_aux_tensor = aux;
     config.use_split_accumulator = use_split_accumulator;
     config.sm_count = math_sm_count;
 
@@ -1103,76 +1117,139 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
   }
 
   const int current_device = transformer_engine::cuda::current_device();
-  const bool is_hopper = (transformer_engine::cuda::sm_arch(current_device) == 90);
-  const bool use_cutlass = transformer_engine::getenv<bool>("NVTE_USE_CUTLASS_GROUPED_GEMM", false);
+  const int arch = transformer_engine::cuda::sm_arch(current_device);
+  const bool is_ppu = arch == 80 || arch == 89;
+  const bool is_hopper = arch == 90;
+  const int use_cutlass = transformer_engine::getenv<int>("NVTE_USE_CUTLASS_GROUPED_GEMM", -1);
+  const bool use_cutlass_rtc =
+      transformer_engine::getenv<bool>("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", true);
+#ifdef __HGGCCC__
+  const bool auto_rtc = arch == 89 && use_cutlass_rtc;
+#else
+  const bool auto_rtc = false;
+#endif
   const bool warn_fallback =
       transformer_engine::getenv<bool>("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", false);
 
-  auto cublas_path = [&]() {
+  auto run_cublas = [&]() {
+    transformer_engine::te_profiling::TeProfParam te_prof;
+    if (transformer_engine::te_profiling::TeProfilingInterface::Instance().enabled()) {
+      std::vector<int> te_m(num_gemms), te_n(num_gemms), te_k(num_gemms);
+      for (int i = 0; i < num_gemms; ++i) {
+        const auto *te_in = transformer_engine::convertNVTETensorCheck(B[i]);  // input role: M = tokens
+        const auto *te_wt = transformer_engine::convertNVTETensorCheck(A[i]);  // weight role: N = out, K = in
+        const auto [input_rows, input_cols] = te_in->flat_2d_dims();
+        const auto [weight_rows, weight_cols] = te_wt->flat_2d_dims();
+        te_m[i] = transb ? input_cols : input_rows;
+        te_k[i] = transa ? weight_cols : weight_rows;
+        te_n[i] = transa ? weight_rows : weight_cols;
+      }
+      // Report the real operand dtype. The cuBLAS fallback also serves fp32 and
+      // fp8 inputs, so a blanket "fp16" label for every non-bf16 call would
+      // misdescribe those tags (and let a replay tool treat unsupported inputs
+      // as fp16 workloads).
+      const auto te_dtype =
+          transformer_engine::convertNVTETensorCheck(A[0])->data.dtype;
+      const char *te_dtype_str = [te_dtype] {
+        switch (te_dtype) {
+          case transformer_engine::DType::kBFloat16: return "bf16";
+          case transformer_engine::DType::kFloat16: return "fp16";
+          case transformer_engine::DType::kFloat32: return "fp32";
+          case transformer_engine::DType::kFloat8E4M3: return "fp8_e4m3";
+          case transformer_engine::DType::kFloat8E5M2: return "fp8_e5m2";
+          default: return "other";
+        }
+      }();
+      te_prof.set_grouped_gemm(
+          "GroupedGemmCublas", te_dtype_str,
+          num_gemms, transa ? (transb ? "TT" : "TN") : (transb ? "NT" : "NN"),
+          accumulate, te_m.data(), te_n.data(), te_k.data(), nullptr,
+          current_device, stream);
+    }
+    transformer_engine::te_profiling::TeHgtxGuard te_prof_guard(te_prof);
     multi_stream_cublas_gemm(A, B, D, bias, pre_gelu_out, num_gemms, transa, transb, grad,
                              workspace, accumulate, use_split_accumulator, math_sm_count, stream);
   };
 
-  // Currently only support cutlass group gemm on Hopper Arch
-  if (!(is_hopper && use_cutlass)) {
-    cublas_path();
+  if (use_cutlass == 0 || (use_cutlass < 0 && !auto_rtc) || !(is_ppu || is_hopper)) {
+    run_cublas();
     return;
   }
 
   auto is_empty_arr = [&](const NVTETensor *p) -> bool {
     if (p == nullptr) return true;
     for (int i = 0; i < num_gemms; ++i) {
-      if (transformer_engine::convertNVTETensor(p[i])->has_data()) return false;
+      const auto* tensor = transformer_engine::convertNVTETensor(p[i]);
+      if (tensor && tensor->has_data()) return false;
     }
     return true;
   };
 
-  auto all_groups_uniform_k128 = [&](const NVTETensor *p, bool trans) -> bool {
-    int64_t ref_k = -1;
-    for (size_t i = 0; i < num_gemms; i++) {
-      const auto tensor = transformer_engine::convertNVTETensorCheck(p[i]);
-      const int k = trans ? tensor->data.shape[0] : tensor->data.shape[1];
+  using namespace transformer_engine;
+  const auto input_dtype = convertNVTETensorCheck(A[0])->data.dtype;
+  const auto output_dtype = convertNVTETensorCheck(D[0])->data.dtype;
+  const bool fp32_output = output_dtype == DType::kFloat32;
+  auto should_use_cutlass = [&] {
+    if ((input_dtype != DType::kBFloat16 && input_dtype != DType::kFloat16) ||
+        (!fp32_output && output_dtype != input_dtype) || !is_empty_arr(bias) ||
+        !is_empty_arr(pre_gelu_out))
+      return false;
 
-      if ((k & 127) != 0) return false;
-
-      if (ref_k < 0)
-        ref_k = k;
-      else if (k != ref_k)
+    // All CUTLASS groups share one specialization and vectorized row accesses.
+    // The TMA backend also needs a common K divisible by 128.
+    auto aligned_matrix = [](const SimpleTensor& t) {
+      return t.shape.size() == 2 && t.shape[0] <= std::numeric_limits<int>::max() &&
+             t.shape[1] <= std::numeric_limits<int>::max() && t.shape[1] % 8 == 0 &&
+             (t.dptr || t.shape[0] == 0 || t.shape[1] == 0) &&
+             reinterpret_cast<uintptr_t>(t.dptr) % 16 == 0;
+    };
+    size_t first_k = 0;
+    for (int i = 0; i < num_gemms; ++i) {
+      const auto &a = convertNVTETensorCheck(A[i])->data;
+      const auto &b = convertNVTETensorCheck(B[i])->data;
+      const auto &d = convertNVTETensorCheck(D[i])->data;
+      if (a.dtype != input_dtype || b.dtype != input_dtype || d.dtype != output_dtype ||
+          !aligned_matrix(a) || !aligned_matrix(b) || !aligned_matrix(d))
         return false;
+      const auto k = b.shape[transb ? 0 : 1];
+      NVTE_CHECK(a.shape[transa ? 1 : 0] == k, "Grouped GEMM inputs have incompatible dimensions.");
+      const size_t output_elements = b.shape[transb ? 1 : 0] * a.shape[transa ? 0 : 1];
+      NVTE_CHECK(d.shape[0] * d.shape[1] >= output_elements,
+                 "Grouped GEMM output storage is too small.");
+      if (is_hopper) {
+        if (k % 128 || (i && k != first_k)) return false;
+        first_k = k;
+      }
     }
-
     return true;
   };
 
-  auto is_supported_dtype = [&]() -> bool {
-    auto *inputA = transformer_engine::convertNVTETensorCheck(A[0]);
-    auto *inputB = transformer_engine::convertNVTETensorCheck(B[0]);
-    auto *OutputD = transformer_engine::convertNVTETensorCheck(D[0]);
-    auto A_type = get_cuda_dtype(inputA->data.dtype);
-    auto B_type = get_cuda_dtype(inputB->data.dtype);
-    auto D_type = get_cuda_dtype(OutputD->data.dtype);
-
-    return (A_type == B_type) && (A_type == D_type) &&
-           ((A_type == CUDA_R_16BF) || (A_type == CUDA_R_16F));
-  };
-
-  // CUTLASS Grouped GEMM fast path (SM90/TMA)
-  // Conditions:
-  //  - No fused epilogue: both bias and pre_gelu_out are empty.
-  //  - Supported dtypes only: FP16/BF16 (FP32 accumulate).
-  //  - Uniform K across groups and K % 128 == 0.
-  //  - use_split_accumulator is ignored for FP16/BF16.
-  //  - grad is irrelevant when bias/pre_gelu_out are empty.
-  //
-  // Otherwise, fall back to cuBLAS.
-  if (is_empty_arr(bias) && is_empty_arr(pre_gelu_out) && is_supported_dtype() &&
-      all_groups_uniform_k128(B, transb)) {
+  if (!should_use_cutlass()) {
+    if (warn_fallback) NVTE_WARN("Fallback to cuBLAS grouped GEMM.");
+    run_cublas();
+    return;
+  }
+  if (use_cutlass_rtc && is_ppu) {
+    if (cutlass_grouped_gemm_rtc(A, B, D, num_gemms, transa, transb, workspace, accumulate,
+                                 current_device, math_sm_count, stream))
+      return;
+    NVTE_CHECK(!getenv<bool>("NVTE_FORCE_RTC_NO_FALLBACK", false),
+               "CUTLASS RTC grouped GEMM failed and NVTE_FORCE_RTC_NO_FALLBACK=1.");
+    if (warn_fallback) NVTE_WARN("CUTLASS RTC grouped GEMM unavailable, falling back to cuBLAS.");
+    run_cublas();
+    return;
+  }
+  if (fp32_output) {
+    if (warn_fallback) NVTE_WARN("Using cuBLAS for grouped GEMM with FP32 output.");
+    run_cublas();
+    return;
+  }
+  grouped_gemm_rtc::WorkspaceGuard guard(current_device, workspace, 1);
+  if (is_hopper) {
     cutlass_grouped_gemm(A, B, D, num_gemms, transa, transb, grad, workspace, accumulate,
                          current_device, math_sm_count, stream);
   } else {
-    if (warn_fallback) {
-      NVTE_WARN("Fallback to cuBLAS grouped GEMM.");
-    }
-    cublas_path();
+    cutlass_grouped_gemm_ppu(A, B, D, num_gemms, transa, transb, grad, workspace, accumulate,
+                             current_device, math_sm_count, stream);
   }
 }

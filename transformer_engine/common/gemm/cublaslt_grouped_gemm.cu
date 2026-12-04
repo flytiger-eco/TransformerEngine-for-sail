@@ -22,6 +22,7 @@
 #include "../util/logging.h"
 #include "../util/vectorized_pointwise.h"
 #include "./config.h"
+#include "./cutlass_grouped_gemm_rtc.h"
 
 namespace {
 
@@ -1630,6 +1631,10 @@ inline void launch_grouped_gemm_setup(
 
 size_t nvte_get_grouped_gemm_setup_workspace_size(size_t num_tensors) {
   NVTE_API_CALL(nvte_get_grouped_gemm_setup_workspace_size);
+  if (transformer_engine::native_grouped_gemm_supported_device()) {
+    return std::max(transformer_engine::native_grouped_gemm_workspace_size(num_tensors),
+                    grouped_gemm_setup_workspace_size(num_tensors));
+  }
   return grouped_gemm_setup_workspace_size(num_tensors);
 }
 
@@ -1640,6 +1645,11 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
                        cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm);
   using namespace transformer_engine;
+
+  if (try_native_grouped_gemm(A, transa, B, transb, C, D, alpha, beta, workspace_setup, config,
+                              stream)) {
+    return;
+  }
 
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
@@ -1717,6 +1727,11 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                                             NVTEGroupedMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm_with_discrete_inputA);
   using namespace transformer_engine;
+
+  if (try_native_grouped_gemm(nullptr, transa, B, transb, C, D, alpha, beta, workspace_setup,
+                              config, stream, A_list, num_a_tensors)) {
+    return;
+  }
 
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
@@ -1865,6 +1880,16 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
                                          NVTEGroupedMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm_with_discrete_out);
   using namespace transformer_engine;
+
+  NVTE_CHECK(num_c_tensors == 0 || num_c_tensors == num_d_tensors,
+             "Grouped GEMM: nonempty C_list and D_list counts must match.");
+  NVTE_CHECK(num_c_tensors == 0 || C_list != nullptr,
+             "Grouped GEMM: C_list is null but num_c_tensors > 0.");
+  if (try_native_grouped_gemm(A, transa, B, transb, nullptr, nullptr, alpha, beta, workspace_setup,
+                              config, stream, nullptr, 0, num_c_tensors == 0 ? nullptr : C_list,
+                              D_list, num_d_tensors)) {
+    return;
+  }
 
   // Grouped GEMM requires Blackwell (SM10x and SM110) with cuBLAS 13.3+,
   // or Hopper (SM90) with cuBLAS 13.4+.
@@ -2034,6 +2059,7 @@ void launch_grouped_bias_add(const transformer_engine::GroupedTensor *outputD,
 void nvte_grouped_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                            cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_bias_add);
+  if (transformer_engine::try_native_grouped_bias_add(output, bias, nullptr, false, stream)) return;
   using namespace transformer_engine;
   const GroupedTensor *outputD = convertNVTEGroupedTensorCheck(output);
   const GroupedTensor *bias_tensor = convertNVTEGroupedTensorCheck(bias);
@@ -2043,6 +2069,7 @@ void nvte_grouped_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTens
 void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                                   const NVTETensor scale, cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_scaled_bias_add);
+  if (transformer_engine::try_native_grouped_bias_add(output, bias, scale, true, stream)) return;
   using namespace transformer_engine;
   const GroupedTensor *outputD = convertNVTEGroupedTensorCheck(output);
   const GroupedTensor *bias_tensor = convertNVTEGroupedTensorCheck(bias);
@@ -2072,6 +2099,10 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
                        const NVTETensor beta, NVTETensor workspace_setup,
                        NVTETensor workspace_cublas, NVTEGroupedMatmulConfig config,
                        cudaStream_t stream) {
+  if (transformer_engine::try_native_grouped_gemm(A, transa, B, transb, C, D, alpha, beta,
+                                                  workspace_setup, config, stream)) {
+    return;
+  }
   NVTE_ERROR("nvte_grouped_gemm requires cuBLAS 13.3+, but compile-time cuBLAS version is ",
              CUBLAS_VERSION, ". Please upgrade to cuBLAS 13.3 (shipped with CUDA 13.2) or newer.");
 }
@@ -2082,6 +2113,11 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                                             const NVTETensor alpha, const NVTETensor beta,
                                             NVTETensor workspace_setup, NVTETensor workspace_cublas,
                                             NVTEGroupedMatmulConfig config, cudaStream_t stream) {
+  if (transformer_engine::try_native_grouped_gemm(nullptr, transa, B, transb, C, D, alpha, beta,
+                                                  workspace_setup, config, stream, A_list,
+                                                  num_a_tensors)) {
+    return;
+  }
   NVTE_ERROR(
       "nvte_grouped_gemm_with_discrete_inputA requires cuBLAS 13.3+, but compile-time "
       "cuBLAS version is ",
@@ -2095,6 +2131,15 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
                                          const NVTETensor alpha, const NVTETensor beta,
                                          NVTETensor workspace_setup, NVTETensor workspace_cublas,
                                          NVTEGroupedMatmulConfig config, cudaStream_t stream) {
+  NVTE_CHECK(num_c_tensors == 0 || num_c_tensors == num_d_tensors,
+             "Grouped GEMM: nonempty C_list and D_list counts must match.");
+  NVTE_CHECK(num_c_tensors == 0 || C_list != nullptr,
+             "Grouped GEMM: C_list is null but num_c_tensors > 0.");
+  if (transformer_engine::try_native_grouped_gemm(
+          A, transa, B, transb, nullptr, nullptr, alpha, beta, workspace_setup, config, stream,
+          nullptr, 0, num_c_tensors == 0 ? nullptr : C_list, D_list, num_d_tensors)) {
+    return;
+  }
   NVTE_ERROR(
       "nvte_grouped_gemm_with_discrete_out requires cuBLAS 13.3+, but compile-time "
       "cuBLAS version is ",
@@ -2103,12 +2148,14 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
 
 void nvte_grouped_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                            cudaStream_t stream) {
+  if (transformer_engine::try_native_grouped_bias_add(output, bias, nullptr, false, stream)) return;
   NVTE_ERROR("nvte_grouped_bias_add requires cuBLAS 13.3+, but compile-time cuBLAS version is ",
              CUBLAS_VERSION, ". Please upgrade to cuBLAS 13.3 (shipped with CUDA 13.2) or newer.");
 }
 
 void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                                   const NVTETensor scale, cudaStream_t stream) {
+  if (transformer_engine::try_native_grouped_bias_add(output, bias, scale, true, stream)) return;
   NVTE_ERROR(
       "nvte_grouped_scaled_bias_add requires cuBLAS 13.3+, but compile-time cuBLAS version "
       "is ",
@@ -2116,6 +2163,9 @@ void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGrou
 }
 
 size_t nvte_get_grouped_gemm_setup_workspace_size(size_t num_tensors) {
+  if (transformer_engine::native_grouped_gemm_supported_device()) {
+    return transformer_engine::native_grouped_gemm_workspace_size(num_tensors);
+  }
   NVTE_ERROR(
       "nvte_get_grouped_gemm_setup_workspace_size requires cuBLAS 13.3+, but compile-time cuBLAS "
       "version is ",

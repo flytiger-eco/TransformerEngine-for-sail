@@ -237,6 +237,17 @@ std::vector<std::pair<size_t, size_t>> test_cases = {
   {2048, 12288},
 };
 
+std::vector<std::pair<size_t, size_t>> tuned_test_cases = [] {
+  std::vector<std::pair<size_t, size_t>> v{{1, 1024}, {2, 1024}, {3, 1024}, {543, 512},
+                                           {545, 1024}, {546, 1024}, {547, 1024}, {257, 5120}};
+  for (size_t rows : {4, 256, 4096}) {
+    for (size_t hidden : {512, 768, 1024, 2048, 4096, 8192}) {
+      v.emplace_back(rows, hidden);
+    }
+  }
+  return v;
+}();
+
 }  // namespace
 
 class NormTestSuite : public ::testing::TestWithParam<std::tuple<bool,
@@ -314,4 +325,42 @@ INSTANTIATE_TEST_SUITE_P(
       std::to_string(std::get<6>(info.param)) + "X" +
       std::to_string(std::get<7>(info.param));
     return name;
+  });
+
+INSTANTIATE_TEST_SUITE_P(
+  OperatorTunedOutputTest, NormTestSuite,
+  ::testing::Values(
+    NormTestSuite::ParamType{false, RMSNorm, DType::kFloat32, DType::kFloat32,
+                             {2048, 512}, false, false, false},
+    NormTestSuite::ParamType{false, RMSNorm, DType::kFloat32, DType::kFloat8E4M3,
+                             {2048, 512}, false, false, false},
+    NormTestSuite::ParamType{false, RMSNorm, DType::kBFloat16, DType::kBFloat16,
+                             {2048, 768}, true, false, false},
+    NormTestSuite::ParamType{false, RMSNorm, DType::kBFloat16, DType::kFloat8E4M3,
+                             {2048, 768}, true, false, false}));
+
+// Tuned-bucket suite: Te backend, RMSNorm, matched in/out dtypes only (the tuned
+// table registers matched WTYPE/ITYPE/OTYPE triples; mixed dtypes stay on the
+// general path and are already covered above). Both plain Backward and fused
+// BackwardAdd are covered, since the launch-geometry change touches both tables.
+INSTANTIATE_TEST_SUITE_P(
+  OperatorTunedTest,
+  NormTestSuite,
+  ::testing::ValuesIn([] {
+    std::vector<NormTestSuite::ParamType> v;
+    for (const auto& dt : {DType::kFloat32, DType::kBFloat16, DType::kFloat16}) {
+      for (const auto& shape : tuned_test_cases) {
+        for (const bool fused_bwd_add : {false, true}) {
+          v.emplace_back(false, NormType::RMSNorm, dt, dt, shape, false, false, fused_bwd_add);
+        }
+      }
+    }
+    return v;
+  }()),
+  [](const testing::TestParamInfo<NormTestSuite::ParamType>& info) {
+    return "TeTuned_" +
+      test::typeName(std::get<2>(info.param)) + "X" +
+      std::to_string(std::get<4>(info.param).first) + "X" +
+      std::to_string(std::get<4>(info.param).second) + "X" +
+      (std::get<7>(info.param) ? "fusedadd" : "bwd");
   });

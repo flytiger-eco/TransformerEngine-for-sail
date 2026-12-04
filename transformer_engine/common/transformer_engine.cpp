@@ -474,8 +474,10 @@ size_t GetTensorHandlePoolCapacity(size_t pool_size_mb, size_t handle_size, cons
 class TensorAllocator {
  public:
   static TensorAllocator &instance() {
-    static TensorAllocator allocator;
-    return allocator;
+    // Autograd workers can destroy thread-local TensorWrappers after static destruction.
+    // Keep the handle pool alive until process exit so those handles can still be returned.
+    static TensorAllocator *const allocator = new TensorAllocator;
+    return *allocator;
   }
 
   ~TensorAllocator() {}

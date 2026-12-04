@@ -4,6 +4,9 @@
 
 cmake_minimum_required(VERSION 3.21)
 
+# Repo root, used by the actlize effective-tree materialization below.
+set(NVTE_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR}/../..)
+
 # Language options
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -164,6 +167,71 @@ set(CUTLASS_INCLUDE_DIR
 set(CUTLASS_TOOLS_INCLUDE_DIR
   "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/cutlass/tools/util/include")
 
+# The RTC grouped-GEMM path was developed against a separate cutlass3 checkout.
+# v2.16_dev uses the actlize submodule as the CUTLASS 3.x + PPU header source
+# (actlize is a PPU-modified CUTLASS 3.x). Redirect the legacy names there.
+set(ACTLIZE_INCLUDE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/actlize/include")
+set(ACTLIZE_TOOLS_INCLUDE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/actlize/tools/util/include")
+
+# TE-maintained overlay over the actlize submodule: CUDA-converted headers that
+# carry the RTC grouped-GEMM mainloop and epilogue implementations.
+# The submodule itself stays at pristine upstream v1.0.0 and is never modified
+# in place.
+set(ACTLIZE_OVERLAY_INCLUDE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/gemm/actlize_overlay/include")
+
+# Materialize the single effective include tree that the whole build (the host
+# nvcc TU and runtime NVRTC alike) compiles against: a copy of the pristine
+# actlize headers with the overlay files copied over them. One physical tree
+# is REQUIRED: these headers use #pragma once (per-path dedup), so a pure
+# -I-order overlay would expand both the overlay copy and the submodule copy
+# and fail with redefinition errors (some includes also resolve relatively
+# from the include root before -I is consulted). Like the cudafy step below,
+# this snapshot is taken at configure time -- re-run cmake after editing
+# actlize or overlay headers.
+set(NVTE_GG_EFFECTIVE_ACTLIZE "${CMAKE_BINARY_DIR}/actlize_effective")
+set(NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE "${NVTE_GG_EFFECTIVE_ACTLIZE}/include")
+set(NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE
+  "${NVTE_GG_EFFECTIVE_ACTLIZE}/tools/util/include")
+# Rebuild the host and runtime views together when a maintained header changes.
+file(GLOB_RECURSE NVTE_GG_OVERLAY_HEADERS CONFIGURE_DEPENDS
+     "${ACTLIZE_OVERLAY_INCLUDE_DIR}/*.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${NVTE_GG_OVERLAY_HEADERS}
+             "${CMAKE_CURRENT_SOURCE_DIR}/gemm/rtc/cutlass_grouped_gemm.cu")
+file(COPY "${ACTLIZE_INCLUDE_DIR}/"
+     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/")
+file(COPY "${ACTLIZE_OVERLAY_INCLUDE_DIR}/cutlass/"
+     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/cutlass/")
+# cudafy.py locates tools headers as <include_dir>/../tools/util/include, so
+# the effective tree must mirror the actlize repo layout.
+file(COPY "${ACTLIZE_TOOLS_INCLUDE_DIR}/"
+     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}/")
+
+# Run cudafy on the effective tree (hggc -> cuda mechanical conversion).
+# Idempotent; the overlay files are already in CUDA form and pass through
+# unchanged, and the submodule working tree is left pristine.
+execute_process(
+  COMMAND python3 ${NVTE_ROOT_DIR}/3rdparty/cudafy-for-sail/cudafy.py
+          actlize --version=1.0.0 ${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}
+  WORKING_DIRECTORY ${NVTE_ROOT_DIR}
+  RESULT_VARIABLE CUDAFY_RESULT
+  OUTPUT_VARIABLE CUDAFY_OUTPUT
+  ERROR_VARIABLE CUDAFY_OUTPUT
+)
+if(NOT CUDAFY_RESULT EQUAL 0)
+  message(FATAL_ERROR "cudafy.py failed (exit code ${CUDAFY_RESULT}):\n${CUDAFY_OUTPUT}")
+endif()
+message(STATUS "cudafy.py actlize (effective tree) done")
+
+# The RTC grouped-GEMM path compiles against the effective tree: pristine
+# actlize + TE overlay files, cudafy-converted. Runtime NVRTC resolves this
+# same directory via the build-time baked path (string_path_cutlass3_include).
+set(CUTLASS3_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}")
+set(CUTLASS3_TOOLS_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}")
+
 # Python
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
@@ -182,9 +250,11 @@ endif()
 
 find_path(NCCL_INCLUDE_DIR
             NAMES nccl.h
-          HINTS "${Python_SITEARCH}/nvidia/nccl"
+          HINTS ENV NCCL_HOME
+                "${Python_SITEARCH}/nvidia/nccl"
                 "/opt/nvidia/nccl"
                 "/usr/local/nccl"
+                "$ENV{CUDA_SDK}/targets/x86_64-linux/include"
             PATH_SUFFIXES include
             REQUIRED)
 
@@ -265,6 +335,9 @@ list(APPEND transformer_engine_cpp_sources
      cast/nvfp4/rtc_dispatch.cpp
      fused_attn/config_and_params.cpp
      gemm/config.cpp
+     gemm/cutlass_grouped_gemm_rtc_kernel.cpp
+     rtc/mega_moe.cpp
+     rtc/mega_moe_fused.cpp
      normalization/common.cpp
      normalization/rtc_dispatch.cpp
      normalization/layernorm/ln_api.cpp
@@ -285,6 +358,9 @@ if(NVTE_WITH_CUTEDSL)
   list(APPEND transformer_engine_cpp_sources init_python.cpp)
 endif()
 
+set(rtc_grouped_gemm_launch_sources
+    gemm/cutlass_grouped_gemm_rtc.cu
+    gemm/cutlass_grouped_gemm_rtc_grouped_tensor.cu)
 list(APPEND transformer_engine_cuda_sources
      common.cu
      multi_tensor/adam.cu
@@ -306,6 +382,7 @@ list(APPEND transformer_engine_cuda_sources
      fused_attn/utils.cu
      gemm/cublaslt_gemm.cu
      gemm/cublaslt_grouped_gemm.cu
+     ${rtc_grouped_gemm_launch_sources}
      normalization/layernorm/ln_bwd_semi_cuda_kernel.cu
      normalization/layernorm/ln_fwd_cuda_kernel.cu
      normalization/rmsnorm/rmsnorm_bwd_semi_cuda_kernel.cu
@@ -323,7 +400,8 @@ list(APPEND transformer_engine_cuda_sources
      fused_rope/fused_rope.cu
      fused_router/fused_moe_aux_loss.cu
      fused_router/fused_score_for_moe_aux_loss.cu
-     fused_router/fused_topk_with_score_function.cu
+     fused_router/fused_topk_with_score_function_forward.cu
+     fused_router/fused_topk_with_score_function_backward.cu
      recipe/current_scaling.cu
      recipe/delayed_scaling.cu
      recipe/fp8_block_scaling.cu
@@ -429,6 +507,48 @@ foreach(cuda_source IN LISTS transformer_engine_cuda_arch_specific_sources)
   endif()
 endforeach()
 
+# The host launchers and NVRTC use the same PPU CUTLASS definitions for Params
+# and shared storage. Apply those includes only to the launchers in the main target.
+set_property(
+  SOURCE ${rtc_grouped_gemm_launch_sources}
+  APPEND PROPERTY INCLUDE_DIRECTORIES
+  "${CUTLASS3_INCLUDE_DIR}"
+  "${CUTLASS3_TOOLS_INCLUDE_DIR}")
+# The ArchTag template argument selects PPU0010 (SM80) or PPU0015 (SM89).
+set_property(
+  SOURCE ${rtc_grouped_gemm_launch_sources}
+  APPEND PROPERTY COMPILE_DEFINITIONS USE_SAIL=1)
+
+# HGTX (PPU's NVTX equivalent) per-launch tag instrumentation for the grouped
+# GEMM backends (RTC / static PPU CUTLASS / cuBLAS fallback), a port of
+# DeepGemm's profiling_interface.cuh (see DeepGemm/nvtx_tag_replay_guide.md).
+# The tag headers are header-only via the PPU SDK's hgtx3/hgToolsExt.h;
+# when that header is absent (non-PPU hosts) the instrumentation compiles to
+# a no-op and these sources build unchanged. Runtime switches (export before
+# process start, same contract as DeepGemm):
+#   PPU_LIB_PERF_INSTRUMENT=1  HGTX range push/pop around every launch
+#   PPU_LIB_SHOW_PARAMS=1      print the full [TE] --format= tag to stdout
+#   acu --hgtx --hgtx-include 'tengine@<range_name>/' filters by tag.
+set(NVTE_HGTX_SDK_INCLUDE
+    "/usr/local/PPU_SDK/targets/x86_64-linux/include"
+    CACHE PATH "Directory providing hgtx3/hgToolsExt.h for grouped GEMM HGTX tags")
+if(EXISTS "${NVTE_HGTX_SDK_INCLUDE}/hgtx3/hgToolsExt.h")
+  message(STATUS "HGTX grouped GEMM tag instrumentation enabled (${NVTE_HGTX_SDK_INCLUDE})")
+  set(NVTE_HGTX_SOURCES
+      gemm/cublaslt_gemm.cu
+      gemm/cutlass_grouped_gemm_ppu.cu
+      gemm/cutlass_grouped_gemm_rtc.cu)
+  # Include path points at the hgtx3 directory itself, NOT .../include: that
+  # tree shadows same-named CUDA SDK headers (vector_types.h, host_defines.h,
+  # driver_types.h, cub/, ...) and breaks the CUDA host compile of these TUs.
+  set_property(SOURCE ${NVTE_HGTX_SOURCES} APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${NVTE_HGTX_SDK_INCLUDE}/hgtx3")
+  set_property(SOURCE ${NVTE_HGTX_SOURCES} APPEND PROPERTY
+               COMPILE_DEFINITIONS NVTE_ENABLE_HGTX=1)
+else()
+  message(STATUS "HGTX grouped GEMM tag instrumentation disabled (no hgtx3/hgToolsExt.h under ${NVTE_HGTX_SDK_INCLUDE})")
+endif()
+
 add_library(transformer_engine SHARED ${transformer_engine_SOURCES})
 nvte_enable_bolt_compatible_compile_options(transformer_engine)
 
@@ -479,12 +599,42 @@ set_property(
   PROPERTY
   COMPILE_OPTIONS "-g0;-dopt=on")
 
+# PPU (SM80/SM89) grouped GEMM is built into a separate static library so that it
+# can be compiled against actlize headers without affecting the rest of the library.
+set(transformer_engine_grouped_gemm_sources
+    gemm/cutlass_grouped_gemm_ppu.cu
+    )
+
+add_library(transformer_engine_groupgemm_ppu STATIC ${transformer_engine_grouped_gemm_sources})
+set_property(TARGET transformer_engine_groupgemm_ppu PROPERTY POSITION_INDEPENDENT_CODE ON)
+set_property(TARGET transformer_engine_groupgemm_ppu PROPERTY CUDA_ARCHITECTURES OFF)
+
+set_property(
+  SOURCE gemm/cutlass_grouped_gemm_ppu.cu
+  APPEND
+  PROPERTY
+  COMPILE_OPTIONS "--generate-code=arch=compute_80a,code=sm_80a;--generate-code=arch=compute_89,code=sm_89;-g0")
+
+target_include_directories(transformer_engine_groupgemm_ppu PRIVATE
+                          ${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}
+                          ${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE})
+target_include_directories(transformer_engine_groupgemm_ppu PUBLIC
+                          "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(transformer_engine_groupgemm_ppu PRIVATE
+                          "${CUDNN_FRONTEND_INCLUDE_DIR}")
+target_compile_definitions(transformer_engine_groupgemm_ppu PRIVATE
+                          NV_CUDNN_FRONTEND_USE_DYNAMIC_LOADING
+                          )
+target_link_libraries(transformer_engine PUBLIC transformer_engine_groupgemm_ppu)
+
 # Configure dependencies
 target_link_libraries(transformer_engine PUBLIC
                       CUDA::cublas
                       CUDA::cudart
                       CUDNN::cudnn_all)
 target_link_libraries(transformer_engine PRIVATE ${CMAKE_DL_LIBS})
+# util/rtc.cpp calls NVRTC directly, so link it explicitly into the shared library.
+target_link_libraries(transformer_engine PRIVATE CUDA::nvrtc)
 
 if(NVTE_WITH_CUTEDSL)
   target_include_directories(transformer_engine PRIVATE ${TVM_FFI_INCLUDE_DIR})
@@ -670,12 +820,24 @@ endfunction()
 list(GET CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES 0 cuda_include_path)
 make_string_header("${cuda_include_path}"
                    string_path_cuda_include)
+make_string_header("${CUTLASS3_INCLUDE_DIR}"
+                   string_path_cutlass3_include)
 make_string_header_from_file(transpose/rtc/cast_transpose_fusion.cu
                              string_code_transpose_rtc_cast_transpose_fusion_cu)
 make_string_header_from_file(transpose/rtc/cast_transpose.cu
                              string_code_transpose_rtc_cast_transpose_cu)
+# file(READ) embeds RTC sources. Regenerate the string header when the kernel changes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/transpose/rtc/cast_transpose.cu"
+             "${CMAKE_CURRENT_SOURCE_DIR}/transpose/rtc/cast_transpose_pipeline.cu")
+make_string_header_from_file(transpose/rtc/cast_transpose_pipeline.cu
+                             string_code_transpose_rtc_cast_transpose_pipeline_cu)
 make_string_header_from_file(transpose/rtc/transpose.cu
                              string_code_transpose_rtc_transpose_cu)
+make_string_header_from_file(transpose/rtc/transpose_pipeline.cu
+                             string_code_transpose_rtc_transpose_pipeline_cu)
+make_string_header_from_file(transpose/rtc/transpose_sync2.cu
+                             string_code_transpose_rtc_transpose_sync2_cu)
 make_string_header_from_file(transpose/rtc/swap_first_dims.cu
                              string_code_transpose_rtc_swap_first_dims_cu)
 make_string_header_from_file(fused_softmax/scaled_masked_softmax.cu
@@ -684,6 +846,23 @@ make_string_header_from_file(fused_softmax/scaled_upper_triang_masked_softmax.cu
                              string_code_fused_softmax_scaled_upper_triang_masked_softmax_cu)
 make_string_header_from_file(fused_softmax/scaled_aligned_causal_masked_softmax.cu
                              string_code_fused_softmax_scaled_aligned_causal_masked_softmax_cu)
+make_string_header_from_file(gemm/rtc/cutlass_grouped_gemm.cu
+                             string_code_gemm_rtc_cutlass_grouped_gemm_cu)
+foreach(kernel mega_moe mega_moe_backward mega_moe_backward_gemm)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               "${CMAKE_CURRENT_SOURCE_DIR}/rtc/${kernel}.cu")
+  make_string_header_from_file(rtc/${kernel}.cu string_code_${kernel}_cu)
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/rtc/mega_moe_device.cuh")
+foreach(header mega_moe_grad_args.h mega_moe_fused_args.h mega_moe_fused_route.cuh mega_moe_fused_protocol.cuh
+               mega_moe_fused_l1.cuh mega_moe_fused_l2.cuh mega_moe_train.cuh)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               "${CMAKE_CURRENT_SOURCE_DIR}/rtc/${header}")
+  string(REPLACE "." "_" symbol "${header}")
+  make_string_header_from_file(rtc/${header} string_code_${symbol})
+endforeach()
+make_string_header_from_file(rtc/mega_moe_device.cuh string_code_mega_moe_device_cuh)
 make_string_header_from_file(utils.cuh
                              string_code_utils_cuh)
 make_string_header_from_file(util/math.h
@@ -756,6 +935,16 @@ target_compile_definitions(transformer_engine
                            NVTE_BUILD_LEGACY_STATIC_NORM=$<BOOL:${NVTE_BUILD_LEGACY_STATIC_NORM}>)
 
 # Compiler options
+option(NVTE_FUSED_ROUTER_FWD_NO_SIMT "Use --no-simt for fused router forward when supported" ON)
+if(NVTE_FUSED_ROUTER_FWD_NO_SIMT)
+  include(CheckCompilerFlag)
+  check_compiler_flag(CUDA "--no-simt" NVTE_CUDA_HAS_NO_SIMT)
+  if(NVTE_CUDA_HAS_NO_SIMT)
+    set_property(SOURCE fused_router/fused_topk_with_score_function_forward.cu
+                 APPEND PROPERTY COMPILE_OPTIONS "--no-simt")
+  endif()
+endif()
+
 set(nvte_sources_with_fast_math)
 list(APPEND nvte_sources_with_fast_math fused_softmax/scaled_masked_softmax.cu
                                         fused_softmax/scaled_upper_triang_masked_softmax.cu
@@ -852,3 +1041,20 @@ if(NVTE_WITH_NCCL_EP)
   install(DIRECTORY "${NCCL_EP_INCLUDE_DIR}/nccl_ep"
           DESTINATION nccl_ep/include)
 endif()
+
+# Install CUTLASS 3.x + PPU headers for runtime NVRTC compilation.
+# Wheels resolve this directory relative to the installed shared library.
+install(DIRECTORY "${CUTLASS3_INCLUDE_DIR}/cutlass"
+                  "${CUTLASS3_INCLUDE_DIR}/cute"
+                  "${CUTLASS3_INCLUDE_DIR}/ppu"
+        DESTINATION include/cutlass3
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl"
+                       PATTERN "*.cuh")
+# The shared RTC traits include ppu_include.hpp, which needs accutlass.hpp
+# alongside the installed cutlass/ tree.
+foreach(_ppu_root_header ppu_include.hpp accutlass.hpp)
+  if(EXISTS "${CUTLASS3_INCLUDE_DIR}/${_ppu_root_header}")
+    install(FILES "${CUTLASS3_INCLUDE_DIR}/${_ppu_root_header}"
+            DESTINATION include/cutlass3)
+  endif()
+endforeach()

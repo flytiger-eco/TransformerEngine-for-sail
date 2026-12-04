@@ -210,6 +210,12 @@ backend-selection overview.
    :Default: ``1``
    :Description: Enable or disable FlashAttention 3 (the ``flash-attn-3`` package) for DotProductAttention, without affecting FlashAttention 2 or 4. When set to ``0``, FlashAttention 3 will not be used even if it is installed.
 
+.. envvar:: NVTE_FLASH_ATTN_V3_DETERMINISTIC_LARGE_HEAD_DIM
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Allow FlashAttention 3 for deterministic PyTorch training when the larger of the Q/K and V head dimensions is at least 256. Set to ``1`` before launching the process only if the installed FA3 build supports deterministic forward and backward for the configuration. Request determinism separately with :envvar:`NVTE_ALLOW_NONDETERMINISTIC_ALGO` set to ``0`` or with ``torch.use_deterministic_algorithms(True)``.
+
 .. envvar:: NVTE_FLASH_ATTN_V4
 
    :Type: ``int`` (0 or 1)
@@ -360,8 +366,8 @@ Kernel Configuration
 .. envvar:: NVTE_USE_CUTLASS_GROUPED_GEMM
 
    :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Use CUTLASS implementation for grouped GEMM operations instead of cuBLAS. When set to ``1``, enables CUTLASS grouped GEMM kernels, which may provide better performance for certain workloads on Hopper (SM90) GPUs.
+   :Default: unset
+   :Description: On PPU SM89, grouped GEMM automatically selects CUTLASS RTC for compatible groups of small matrices and cuBLAS for larger workloads. Other architectures default to cuBLAS. Set to ``0`` to select cuBLAS or ``1`` to request CUTLASS for all compatible workloads on SM80, SM89, and SM90.
 
 .. envvar:: NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK
 
