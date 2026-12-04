@@ -9,6 +9,7 @@
 #include "mega_moe_fused_args.h"
 #include "mega_moe_fused_protocol.cuh"
 
+
 namespace {
 using namespace transformer_engine::rtc;
 using B = cutlass::bfloat16_t;
@@ -168,11 +169,71 @@ __device__ void scatter_output(const MegaMoETrainArgs &p, int tile, int column) 
   __syncthreads();
 }
 
-// The router pads owner blocks to 256 rows. Every output tile is full and
-// aligned, so the matrix loop can use the native full-tile BF16 store directly.
-template <class Epilogue = Traits::CollectiveEpilogue>
+/*
+ * Register scatter adapted from t-head/DeepGEMM-for-sail (MIT License).
+ * Copyright (c) 2022-2026 T-Head (Shanghai) Semiconductor Co., Ltd.
+ * Copyright (c) 2025 DeepSeek
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+// Send register-owned BF16 pairs to the original route slots. The following
+// stream-ordered peer barrier publishes them before combine reads those slots.
+template <class Acc, class Mma>
+__device__ __forceinline__ void scatter_registers(const MegaMoETrainArgs &p, int tile,
+                                                  int column, const Acc &acc, Mma mma) {
+  using namespace cute;
+  auto thread = mma.get_thread_slice(static_cast<int>(threadIdx.x));
+  auto positions = thread.partition_C(make_identity_tensor(Shape<Int<256>, Int<256>>{}));
+  const auto *routes = static_cast<const int64_t *>(p.route) + tile * 256;
+  CUTLASS_PRAGMA_UNROLL
+  for (int wm = 0; wm < size<1>(positions); ++wm) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int mm = 0; mm < size<0, 1>(positions); ++mm) {
+      const int row = get<0>(positions(make_coord(_0{}, mm, _0{}), wm, _0{}));
+      const int64_t key = routes[row];
+      if (key < 0) continue;
+      const int peer = static_cast<int>(key >> 32);
+      auto *dst = static_cast<B *>(p.peer[peer]) +
+                  (int64_t(p.capacity) + static_cast<unsigned>(key)) * TRAIN_N + column * 256;
+      CUTLASS_PRAGMA_UNROLL
+      for (int wn = 0; wn < size<2>(positions); ++wn) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int mn = 0; mn < size<0, 2>(positions); ++mn) {
+          const int col = get<1>(positions(make_coord(_0{}, mm, mn), wm, wn));
+          const auto *values = raw_pointer_cast(acc(make_coord(_, mm, mn), wm, wn).data());
+          cutlass::Array<float, 2> pair{{values[0], values[1]}};
+          auto bf16 = cutlass::NumericArrayConverter<B, float, 2>{}(pair);
+          uint32_t packed;
+          __builtin_memcpy(&packed, bf16.data(), sizeof(packed));
+          *reinterpret_cast<uint32_t *>(dst + col) = packed;
+        }
+      }
+    }
+  }
+}
+
+// Owner blocks have 256 rows. Keep the full-tile store for aligned N and use
+// the native predicated epilogue only for the final partial local-output tile.
+template <class Epilogue = Traits::CollectiveEpilogue, bool DirectReturn = false>
 __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B *out, int column,
-                                                  char *smem) {
+                                                  char *smem, const MegaMoETrainArgs *p = nullptr,
+                                                  int tile = 0) {
   using namespace cute;
   using Mainloop = Traits::CollectiveMainloop;
   using Shape = Mainloop::TileShape;
@@ -193,8 +254,59 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
            make_coord(256, TRAIN_N - column * 256, 0), static_cast<int>(threadIdx.x), smem);
   cp_async_wait<0>();
   __syncthreads();
-  Epilogue::store_full_tile(out, 256, TRAIN_N, Shape{}, coordinate, acc, mma,
-                            static_cast<int>(threadIdx.x));
+#if TRAIN_ACTIVATION_GRAD
+  static_assert(!NVTE_GG_TRANS_B && TRAIN_PULL && !TRAIN_SCATTER_ONLY && TRAIN_N % 128 == 0);
+  auto *staging = reinterpret_cast<B *>(smem);
+  ScatterEpilogue::store_full_tile(staging, 256, 256, Shape{}, coordinate, acc, mma, threadIdx.x);
+  __syncthreads();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  using Vec = cutlass::AlignedArray<B, 8>;
+  for (int row = warp; row < 256; row += 16) {
+    const int global_row = tile * 256 + row;
+    const int64_t offset = int64_t(global_row) * (2 * TRAIN_N) + column * 256 + lane * 8;
+    float sum = 0.f;
+    // In a partial N tile, inactive lanes contribute zero to the warp's dp.
+    if (TRAIN_N % 256 == 0 || column * 256 + lane * 8 < TRAIN_N) {
+      const auto *z = static_cast<const B *>(p->grad_z) + offset;
+      auto *dz = static_cast<B *>(p->d) + offset;
+      const Vec gate = *reinterpret_cast<const Vec *>(z);
+      const Vec up = *reinterpret_cast<const Vec *>(z + TRAIN_N);
+      const Vec grad = *reinterpret_cast<const Vec *>(staging + row * kReturnStride + lane * 8);
+      Vec dg, du;
+      const float prob = p->prob[global_row];
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 8; ++i) {
+        const float g = static_cast<float>(gate[i]);
+        const float u = static_cast<float>(up[i]);
+        const float h = static_cast<float>(grad[i]);
+        float sig = __ppu_rcpf(1.f + __expf(-g)), silu = g * sig, scaled = h * prob;
+        dg[i] = B(scaled * u * sig * (1.f + g * (1.f - sig)));
+        du[i] = B(scaled * silu);
+        sum += h * (silu * u);
+      }
+      *reinterpret_cast<Vec *>(dz) = dg;
+      *reinterpret_cast<Vec *>(dz + TRAIN_N) = du;
+    }
+    CUTLASS_PRAGMA_UNROLL
+    for (int delta = 16; delta > 0; delta /= 2) sum += __shfl_down_sync(0xffffffffu, sum, delta);
+    if (lane == 0) p->partial_dp[int64_t(global_row) * ((TRAIN_N + 255) / 256) + column] = sum;
+  }
+#else
+  if constexpr (DirectReturn)
+    scatter_registers(*p, tile, column, acc, mma);
+  else if constexpr (TRAIN_N % 256 != 0) {
+    if (column == TRAIN_N / 256)
+      Epilogue::compute_native(static_cast<const B *>(nullptr), out, 256, TRAIN_N, Shape{},
+                                coordinate, acc, mma, static_cast<int>(threadIdx.x), 1.f, 0.f,
+                                true, smem, Int<Gemm::SharedStorageSize>{});
+    else
+      Epilogue::store_full_tile(out, 256, TRAIN_N, Shape{}, coordinate, acc, mma,
+                                static_cast<int>(threadIdx.x));
+  } else {
+    Epilogue::store_full_tile(out, 256, TRAIN_N, Shape{}, coordinate, acc, mma,
+                              static_cast<int>(threadIdx.x));
+  }
+#endif
   __syncthreads();
 }
 
@@ -211,6 +323,13 @@ __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, in
   __syncthreads();
 }
 
+__device__ __forceinline__ void transfer(const MegaMoETrainArgs &p, int tile, int column) {
+  if constexpr (TRAIN_PULL)
+    pull_rows(p, 0, 1, tile, tile + 1);
+  else
+    scatter_output(p, tile, column);
+}
+
 __device__ __forceinline__ void grid_barrier(int *counter) {
   // Every CTA is resident in this cooperative launch. A separate zeroed
   // counter per transition ensures that a fast CTA cannot skip a generation.
@@ -223,7 +342,7 @@ __device__ __forceinline__ void grid_barrier(int *counter) {
 
 __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta, int ctas,
                                              int first, int end, char *smem) {
-  constexpr int columns = TRAIN_N / 256;
+  constexpr int columns = (TRAIN_N + 255LL) / 256;
   for (int task = first * columns + cta; task < end * columns; task += ctas) {
     int tile = task / columns, column = task % columns;
     if constexpr (NVTE_GG_TRANS_B && TRAIN_N == 6144) {
@@ -241,18 +360,23 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
     const auto *x = static_cast<const B *>(p.a) + int64_t(tile) * 256 * TRAIN_K;
     const auto *weight = static_cast<const B *>(p.weight[p.expert[tile]]);
     auto *out = static_cast<B *>(p.d) + int64_t(tile) * 256 * TRAIN_N;
-    project_full_tile(x, weight, out, column, smem);
+    project_full_tile(x, weight, out, column, smem, &p, tile);
   }
 }
 
 __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, char *smem) {
   const int cta = blockIdx.x, ctas = gridDim.x;
-  if constexpr ((NVTE_GG_TRANS_B && TRAIN_N == 6144) || (!NVTE_GG_TRANS_B && TRAIN_N == 3072)) {
+  if (!p.tiles) return;
+  constexpr bool fanout_pipeline = TRAIN_FANOUT && TRAIN_K == 3072 &&
+                                   ((NVTE_GG_TRANS_B && TRAIN_N == 2048) ||
+                                    (!NVTE_GG_TRANS_B && TRAIN_N == 1024));
+  if constexpr (fanout_pipeline || (NVTE_GG_TRANS_B && TRAIN_N == 6144) ||
+                (!NVTE_GG_TRANS_B && TRAIN_N == 3072)) {
     // Warm up a prefix using all CTAs, then overlap the remaining peer reads
     // with FC1 or dgrad2 on the rows that are already local. Dgrad2 has half
     // as many output tiles, so it uses more producers and a longer prefix.
-    constexpr int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
-    constexpr int prefix_divisor = NVTE_GG_TRANS_B ? 4 : 3;
+    constexpr int copy_ctas = fanout_pipeline ? 12 : NVTE_GG_TRANS_B ? 7 : 10;
+    constexpr int prefix_divisor = fanout_pipeline ? 3 : NVTE_GG_TRANS_B ? 4 : 3;
     const int producers = min(copy_ctas, ctas - 1);
     const int first_tiles = producers ? max(1, p.tiles / prefix_divisor) : p.tiles;
     pull_rows(p, cta, ctas, 0, first_tiles);
@@ -271,13 +395,155 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
 }
 }  // namespace
 
+#if NVTE_MOE_BF16_SHARED
+namespace {
+using SharedGemm = cutlass::gemm::kernel::NvteNativeGrouped<
+    Traits::CollectiveMainloop, Traits::CollectiveEpilogue, false,
+    TRAIN_SHARED_N, TRAIN_SHARED_K>;
+
+__device__ __forceinline__ void shared_routed_tile(const MegaMoETrainArgs &p,
+                                                   int tile, int col, char *smem) {
+  constexpr int columns = (TRAIN_N + 255LL) / 256;
+    cutlass::gemm::kernel::NativeExpert e{};
+    e.m = 256;
+    e.n = TRAIN_N;
+    e.k = TRAIN_K;
+    e.alpha = 1.f;
+    e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(tile) * 256 * TRAIN_K * sizeof(B);
+    e.b = reinterpret_cast<uint64_t>(p.weight[p.expert[tile]]);
+    e.d = reinterpret_cast<uint64_t>(p.d) + int64_t(tile) * 256 * TRAIN_N * sizeof(B);
+    if constexpr (TRAIN_SCATTER_ONLY) {
+      static_assert(!TRAIN_SCATTER_ONLY || !TRAIN_PULL);
+      const int column = tile & 1 ? columns - 1 - col : col;
+      auto *staging = reinterpret_cast<B *>(smem);
+      if constexpr (TRAIN_DIRECT_RETURN) {
+        project_full_tile<Traits::CollectiveEpilogue, true>(
+            reinterpret_cast<const B *>(e.a), reinterpret_cast<const B *>(e.b), nullptr,
+            column, smem, &p, tile);
+      } else {
+        // Adjacent M tiles visit W2's column tiles in opposite orders.
+        project_full_tile<ScatterEpilogue>(reinterpret_cast<const B *>(e.a),
+                                           reinterpret_cast<const B *>(e.b), staging, column, smem);
+      }
+      if constexpr (!TRAIN_DIRECT_RETURN) scatter_shared(p, tile, column, staging);
+    } else {
+#if TRAIN_ACTIVATION_GRAD
+      B *saved = nullptr;
+      project_full_tile(reinterpret_cast<const B *>(e.a), reinterpret_cast<const B *>(e.b), saved,
+                        col, smem, &p, tile);
+#else
+      Gemm::run_tile(e, 0, col, smem);
+#endif
+      if constexpr (!TRAIN_PULL) {
+        fused_moe::release_warp_writes();
+        __syncthreads();
+        transfer(p, tile, col);
+      }
+    }
+}
+
+__device__ __forceinline__ void shared_tile(const MegaMoETrainSharedArgs &s,
+                                            int task, char *smem) {
+  constexpr int columns = (TRAIN_SHARED_N + 255LL) / 256;
+  cutlass::gemm::kernel::NativeExpert e{};
+  e.m = 256; e.n = TRAIN_SHARED_N; e.k = TRAIN_SHARED_K; e.alpha = 1.f;
+  e.a = reinterpret_cast<uint64_t>(s.a) + int64_t(task / columns) * 256 * TRAIN_SHARED_K * sizeof(B);
+  e.b = reinterpret_cast<uint64_t>(s.weight);
+  e.d = reinterpret_cast<uint64_t>(s.d) + int64_t(task / columns) * 256 * TRAIN_SHARED_N * sizeof(B);
+  SharedGemm::run_tile(e, 0, task % columns, smem);
+}
+
+__device__ __forceinline__ int claim_shared(const MegaMoETrainSharedArgs &s, int tasks) {
+  const int task = atomicAdd(s.next, 1);
+  return task < tasks ? task : -1;
+}
+
+__device__ __forceinline__ int shared_ready(const int *signal) {
+  int value;
+  asm volatile("ppu.ld.acquire.sys.b32 %0, [%1];" : "=r"(value) : "l"(signal) : "memory");
+  return value;
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainSharedArgs s) {
+  extern __shared__ char smem[];
+  const auto &p = s.routed;
+  constexpr int columns = (TRAIN_N + 255LL) / 256;
+  constexpr int shared_columns = (TRAIN_SHARED_N + 255LL) / 256;
+  const int route_tasks = p.tiles * columns, shared_tasks = (s.rows / 256) * shared_columns;
+  const int cta = blockIdx.x;
+  // Return inputs are ready at entry. Keep native static stripes and let each
+  // CTA take shared work after its own routed stripe, without a route atomic.
+  if constexpr (!TRAIN_PULL) {
+    for (int task = cta; task < route_tasks; task += gridDim.x)
+      shared_routed_tile(p, task / columns, task % columns, smem);
+    if (shared_tasks) {
+      while (true) {
+        auto *control = reinterpret_cast<int *>(smem);
+        if (!threadIdx.x) *control = claim_shared(s, shared_tasks);
+        __syncthreads();
+        const int task = *control;
+        __syncthreads();
+        if (task < 0) break;
+        shared_tile(s, task, smem);
+        __syncthreads();
+      }
+    }
+  } else {
+    const int copies = min(8, static_cast<int>(gridDim.x) - 1);
+    if (cta < copies) {
+      for (int tile = cta; tile < p.tiles; tile += copies) {
+        transfer(p, tile, 0);
+        if (!threadIdx.x) fused_moe::publish(p.ready + tile, 1);
+      }
+    }
+    // FC1 consumes routed work first; dH reserves eight early shared workers.
+    const bool prefer_shared = cta >= copies && cta < copies + TRAIN_SHARED_WORKERS;
+    int pending = -1, exhausted = 0, shared_exhausted = shared_tasks == 0;
+    while (true) {
+      int kind = 0, task = -1, finished = 0;
+      if (!threadIdx.x) {
+        if (prefer_shared) {
+          task = shared_exhausted ? -1 : claim_shared(s, shared_tasks);
+          if (task < 0) shared_exhausted = 1;
+          else kind = 1;
+        }
+        if (!kind) {
+          if (pending < 0 && !exhausted) {
+            pending = atomicAdd(p.ready + p.tiles, 1);
+            if (pending >= route_tasks) { pending = -1; exhausted = 1; }
+          }
+          if (pending >= 0 && shared_ready(p.ready + pending / columns) == 1) {
+            task = pending; pending = -1; kind = 2;
+          } else {
+            task = shared_exhausted ? -1 : claim_shared(s, shared_tasks);
+            if (task < 0) shared_exhausted = 1;
+            else kind = 1;
+          }
+        }
+        if (!kind && exhausted && shared_exhausted) finished = 1;
+      }
+      auto *control = reinterpret_cast<int *>(smem);
+      if (!threadIdx.x) { control[0] = kind; control[1] = task; control[2] = finished; }
+      __syncthreads();
+      const int selected = control[0], work = control[1], done = control[2];
+      __syncthreads();
+      if (done) break;
+      if (selected == 1) shared_tile(s, work, smem);
+      else if (selected == 2) shared_routed_tile(p, work / columns, work % columns, smem);
+      __syncthreads();
+    }
+  }
+  if constexpr (TRAIN_SCATTER_ONLY) fused_moe::release_warp_writes();
+}
+#else
 extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainArgs p) {
   extern __shared__ char smem[];
   if constexpr (TRAIN_PULL) {
     pull_then_project(p, smem);
     return;
   }
-  constexpr int columns = TRAIN_N / 256;
+  constexpr int columns = (TRAIN_N + 255LL) / 256;
   for (int task = blockIdx.x; task < p.tiles * columns; task += gridDim.x) {
     const int tile = task / columns, col = task % columns;
     const auto *x = static_cast<const B *>(p.a) + int64_t(tile) * 256 * TRAIN_K;
@@ -286,8 +552,15 @@ extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainAr
       // Adjacent row tiles visit weight columns in opposite order.
       const int column = tile & 1 ? columns - 1 - col : col;
       auto *staging = reinterpret_cast<B *>(smem);
-      project_full_tile<ScatterEpilogue>(x, weight, staging, column, smem);
-      scatter_shared(p, tile, column, staging);
+      if constexpr (TRAIN_DIRECT_RETURN) {
+        project_full_tile<Traits::CollectiveEpilogue, true>(
+            x, weight, nullptr,
+            column, smem, &p, tile);
+      } else {
+        // Adjacent M tiles visit W2's column tiles in opposite orders.
+        project_full_tile<ScatterEpilogue>(x, weight, staging, column, smem);
+      }
+      if constexpr (!TRAIN_DIRECT_RETURN) scatter_shared(p, tile, column, staging);
     } else {
       cutlass::gemm::kernel::NativeExpert e{};
       e.m = 256;
@@ -306,3 +579,4 @@ extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainAr
   // The following stream-ordered peer barrier publishes the completed slots.
   if constexpr (TRAIN_SCATTER_ONLY) fused_moe::release_warp_writes();
 }
+#endif  // NVTE_MOE_BF16_SHARED

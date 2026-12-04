@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
@@ -104,6 +105,13 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
   // pipeline offsets. The kernel checks each device-side count before using
   // this candidate, so the same launch accepts an arbitrary CSR partition.
   const int mean = p.rows / p.groups;
+  // Long, zero-padded training reductions favor the established static-stride
+  // mainloop. Keep the live-K/dense schedules for short expert batches.
+  const bool static_wgrad =
+      wgrad && !fp16 && !fp32_out && !p.accumulate && !p.reduction_rows &&
+      p.groups > 1 && mean >= 2560 && n >= 256 && n % 256 == 0 &&
+      p.output_width % 256 == 0;
+  const bool dw_pipeline = static_wgrad && p.output_width >= n;
   const bool fixed_wgrad = wgrad && !p.accumulate && !fp32_out && p.groups > 1 && n >= 2048 &&
                            n % 256 == 0 && p.output_width % 256 == 0 && p.rows % p.groups == 0 &&
                            mean >= 512 && mean <= 1536 && mean % 256 == 0;
@@ -120,19 +128,23 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
       wgrad && !fp16 && !fp32_out && !p.accumulate && !p.reserve_sms && p.reduction_rows &&
       p.groups == p.kMaxExperts && mean >= 1024 && mean <= 1280 &&
       ((p.output_width == 1024 && n == 2048) || (p.output_width == 2048 && n == 512));
-  const int common_n = fixed || fixed_wgrad || ragged_columns || direct_tiles ? n : 0;
+  const int common_n = fixed || fixed_wgrad || ragged_columns || direct_tiles || static_wgrad ? n : 0;
   const int common_k =
       fixed_wgrad ? mean : (fixed ? (recompute ? p.input_width : p.output_width) : 0);
-  const int weight_rows = fixed_wgrad || ragged_columns || direct_tiles ? p.output_width : 0;
+  const int weight_rows = fixed_wgrad || ragged_columns || direct_tiles || static_wgrad ? p.output_width : 0;
   const bool four_columns =
       fixed_wgrad && mean == 512 && n % 1024 == 0 &&
       int64_t(p.output_width / 256) * (n / 1024) * p.groups >= cuda::sm_count() * 2;
   // For 16 experts with a 1024x2048 weight gradient, long reductions run faster
   // with the regular ragged tiles. Keep the fixed-K case at mean == 1536.
   const bool prefer_ragged = p.groups == 16 && p.output_width == 1024 && n == 2048 && mean > 1536;
-  bool dense = ragged_columns && !fp16 && mean >= 1536 && !prefer_ragged;
+  const bool medium_qwen_dw1 = p.groups == 32 && p.output_width == 2048 && n == 3072 && mean >= 768;
+  const bool medium_dw2 =
+      p.groups == 32 && p.output_width == 3072 && n == 1024 && mean >= 1024 && mean <= 2304;
+  bool dense =
+      ragged_columns && !fp16 && (mean >= 1536 || medium_qwen_dw1 || medium_dw2) && !prefer_ragged;
   bool compact_wgrad =
-      ragged_columns && !fp16 && !p.reserve_sms && n >= 2048 && p.output_width >= 2048 &&
+      !dense && ragged_columns && !fp16 && !p.reserve_sms && n >= 2048 && p.output_width >= 2048 &&
       int64_t(p.rows) <= int64_t(1024) * p.groups &&
       int64_t(p.output_width / 128) * (n / 256) * p.groups <= std::numeric_limits<int>::max();
   if (dense || compact_wgrad) {
@@ -143,16 +155,51 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     dense = dense && aligned;
     compact_wgrad = compact_wgrad && aligned;
   }
+  // Compile the medium four-column ring separately from the independent-tile
+  // mainloop so the two schedules do not share register allocation.
+  // A 64-expert input retains its full row count in both 32-pointer windows.
+  // Keep the 4096-wide ring for the larger packed batches as well.
+  const bool wide_dw1 = p.output_width == 4096 && n == 8192 && mean >= 1536 && mean <= 3072 &&
+                        (p.groups == 16 || p.groups == 32);
+  const bool ring_wgrad =
+      dense &&
+      (medium_dw2 || wide_dw1 ||
+       (p.output_width == 2048 && ((n == 3072 && mean <= 1536) || (n == 4096 && mean <= 6144))));
   // Give the 32-expert long ring its own RTC cache key. Smaller groups keep mode 2.
   const bool long_w1_columns =
       ragged_columns && !fp16 && !dense && p.groups == 32 && p.output_width == 1024 && n == 2048;
   const int column_mode =
       long_w1_columns ? 3 : (ragged_columns ? 2 : static_cast<int>(four_columns));
+  const bool short_qwen122 =
+      p.reduction_rows && mean >= 128 &&
+      ((p.output_width == 2048 && n == 3072) || (p.output_width == 3072 && n == 1024));
+  const bool accumulated = wgrad && p.accumulate && !fp16 && !fp32_out && !p.reserve_sms &&
+                           p.groups == 32 && (mean >= 512 || short_qwen122) && mean <= 4096;
+  const bool aligned_gradient =
+      accumulated &&
+      ((reinterpret_cast<uintptr_t>(p.a) | reinterpret_cast<uintptr_t>(p.b)) % 16 == 0) &&
+      std::all_of(p.expert, p.expert + p.groups,
+                  [](const void *ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; });
+  const bool narrow_gradient = p.reduction_rows && mean <= 2048;
+  const int accumulate_tile = !aligned_gradient
+                                  ? 0
+                                  : (p.output_width == 2048 && n == 3072                      ? 1
+                                     : p.output_width == 3072 && n == 1024                    ? 2
+                                     : p.output_width == 2048 && n == 4096                    ? 3
+                                     : p.output_width == 4096 && n == 1024                    ? 4
+                                     : mean <= 1536 && p.output_width == 4096 && n == 8192    ? 5
+                                     : mean <= 1536 && p.output_width == 8192 && n == 2048    ? 6
+                                     : narrow_gradient && p.output_width == 1280 && n == 2560 ? 7
+                                     : narrow_gradient && p.output_width == 2560 && n == 640  ? 8
+                                                                                              : 0);
   const int threads = compact_wgrad ? 256 : 512;
   const int smem = compact_wgrad ? 98304 : 196608;
-  const auto label = concat_strings(name, "_", fp16, "_", fp32_out, "_", common_n, "_", common_k,
-                                    "_", weight_rows, "_", column_mode, "_", dense,
-                                    compact_wgrad ? "_m128" : "", direct_tiles ? "_direct" : "");
+  const auto label =
+      concat_strings(name, "_", fp16, "_", fp32_out, "_", common_n, "_", common_k, "_", weight_rows,
+                     "_", column_mode, "_", dense, compact_wgrad ? "_m128" : "",
+                     ring_wgrad ? "_ring4" : "", direct_tiles ? "_direct" : "",
+                     accumulate_tile ? concat_strings("_beta", accumulate_tile) : "", "_static",
+                     static_wgrad, "_pipe", dw_pipeline);
   // Function attributes belong to a device even if its architecture shares a compiled image.
   static std::mutex mutex;
   static std::map<std::pair<int, std::string>, int> residency;
@@ -171,11 +218,16 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
                       concat_strings("-DNVTE_MOE_FP16=", int(fp16)),
                       concat_strings("-DNVTE_GG_COMMON_K=", recompute ? 0 : common_k),
                       concat_strings("-DNVTE_MOE_WEIGHT_ROWS=", weight_rows),
+                      concat_strings("-DNVTE_MOE_STATIC_WGRAD=", static_cast<int>(static_wgrad)),
+                      concat_strings("-DNVTE_MOE_DW_PIPELINE=", static_cast<int>(dw_pipeline)),
                       concat_strings("-DNVTE_MOE_FOUR_COLUMNS=", column_mode),
                       concat_strings("-DNVTE_MOE_DENSE_WGRAD=", static_cast<int>(dense)),
+                      concat_strings("-DNVTE_MOE_DW_RING=", static_cast<int>(ring_wgrad)),
                       concat_strings("-DNVTE_MOE_WGRAD_M128=", static_cast<int>(compact_wgrad)),
                       concat_strings("-DNVTE_MOE_COMMON_N=", common_n),
                       concat_strings("-DNVTE_MOE_COMMON_K=", common_k)});
+      if (accumulate_tile)
+        options.emplace_back(concat_strings("-DNVTE_MOE_ACCUMULATE_TILE=", accumulate_tile));
       if (direct_tiles) options.emplace_back("-DNVTE_MOE_DIRECT_WGRAD=1");
       manager.compile(label, name, string_code_mega_moe_backward_gemm_cu,
                       "mega_moe_backward_gemm.cu", options,
@@ -194,7 +246,11 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
   if (wgrad) {
     const int64_t count = tiles(p.output_width, 256) * tiles(p.input_width, 256) * p.groups;
     // Leave the requested CUs available for the concurrent source-gradient return.
-    blocks = int(std::min<int64_t>(std::max(1, sm - p.reserve_sms), count));
+    const bool ragged_qwen122 = (accumulate_tile == 1 || accumulate_tile == 2) &&
+                                p.reduction_rows && mean >= 1024 && mean <= 1536 && mean % 256;
+    // Extra CTAs redistribute uneven expert reductions as each CU finishes its tiles.
+    const int grid = ragged_qwen122 ? 4 * sm : std::max(1, sm - p.reserve_sms);
+    blocks = int(std::min<int64_t>(grid, count));
   }
   manager.launch(label, blocks * blocks_per_sm, threads, smem, stream, p);
 }
