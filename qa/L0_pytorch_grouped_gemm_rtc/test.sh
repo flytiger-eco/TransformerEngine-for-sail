@@ -6,8 +6,8 @@
 # Build separate wheels and venvs and measure every case in AB/BA order on one PPU pod.
 # The optional fourth argument points to a NAS wheel cache with a commit file beside each wheel:
 #   - Head: Prefer the wheel produced by ppu-890-build and skip the local build on a hit.
-#   - Base: Use the merge-base SHA as the cache key. Build and populate the cache on a miss.
-# Check the commit file before reusing any wheel; a mismatch falls back to a local build.
+#   - Base: Use the merge-base SHA plus the build-overlay digest as the cache key.
+# Check both commit and baseline-patch markers before reuse; a mismatch builds locally.
 # Cached and local wheels use identical build settings (same image, NVTE_CUDA_ARCHS="80;89",
 # and pip wheel --no-build-isolation --no-deps), so paired measurements stay comparable.
 set -euo pipefail
@@ -28,28 +28,33 @@ export MAX_JOBS="${MAX_JOBS:-16}" NVTE_BUILD_THREADS_PER_JOB="${NVTE_BUILD_THREA
 unset PYTHONPATH NVTE_CUTLASS3_INCLUDE_DIR
 
 git -C "$SOURCE" worktree add --detach "$SCRATCH/base" "$BASE_SHA"
+compat_flags=()
+if [[ "${5:-grouped-gemm}" == "mega-moe" ]]; then compat_flags+=(--mega-moe); fi
+BASE_COMPAT_DIGEST=$(python3 "$GATE" prepare-baseline --source "$SOURCE" --tree "$SCRATCH/base" \
+    --base-sha "$BASE_SHA" --output "$OUT" "${compat_flags[@]}")
+BASE_CACHE_SUFFIX="${BASE_COMPAT_DIGEST:+-compat-$BASE_COMPAT_DIGEST}"
 
 # Verify a wheel directory against the requested SHA and print the directory path on success.
 # The directory must contain transformer_engine*.whl and a commit file matching the requested SHA.
 verify_wheel_dir() {
-    local dir="$1" sha="$2"
+    local dir="$1" sha="$2" compat_digest="${3:-}"
     [[ -n "$dir" && -d "$dir" ]] || return 1
     local marker
     marker=$(cat "$dir/commit" 2>/dev/null || true)
     [[ "$marker" == "$sha" ]] || return 1
+    [[ "$(cat "$dir/baseline-patch" 2>/dev/null || true)" == "$compat_digest" ]] || return 1
     ls "$dir"/transformer_engine*.whl >/dev/null 2>&1 || return 1
     printf '%s\n' "$dir"
 }
 
 # Publish a wheel and its commit marker to the NAS reuse directory for the base cache.
-# PRs share the cache by SHA. Never replace a valid published entry that another job may be using.
+# PRs share the cache by SHA and overlay digest. Never replace another job's valid entry.
 # Treat an existing nonempty directory with the same name as another job's successful publication.
 # Rename the staged directory atomically. If staging fails, return an error without publishing it.
 publish_wheel_cache() {
-    local dest="$1" src_dir="$2" sha="$3"
+    local dest="$1" src_dir="$2" sha="$3" compat_digest="${4:-}"
     mkdir -p "$(dirname "$dest")"
-    if [[ -d "$dest" ]] && ls "$dest"/transformer_engine*.whl >/dev/null 2>&1 \
-       && [[ "$(cat "$dest/commit" 2>/dev/null || true)" == "$sha" ]]; then
+    if verify_wheel_dir "$dest" "$sha" "$compat_digest" >/dev/null; then
         echo "[RTC CI] A valid cache already exists; leaving it unchanged: $dest"
         return 0
     fi
@@ -58,6 +63,7 @@ publish_wheel_cache() {
     # Abort on staging errors so later jobs cannot install an incomplete wheel.
     if ! { cp "$src_dir"/transformer_engine*.whl "$tmp/" \
             && printf '%s\n' "$sha" > "$tmp/commit" \
+            && printf '%s\n' "$compat_digest" > "$tmp/baseline-patch" \
             && ls "$tmp"/transformer_engine*.whl >/dev/null 2>&1; }; then
         rm -rf "$tmp" 2>/dev/null || true
         return 1
@@ -76,7 +82,7 @@ build_arm() {
     # sha identifies the arm's commit for validation; reuse_dir is the candidate wheel directory. Both are optional.
     # The legacy two-argument form (used by CPU tests) leaves both empty and builds locally.
     local arm="$1" tree="$2"
-    local sha="" reuse_dir=""
+    local sha="" reuse_dir="" compat_digest="${5:-}"
     if (( $# >= 3 )); then sha="$3"; fi
     if (( $# >= 4 )); then reuse_dir="$4"; fi
     git -C "$tree" submodule update --init --recursive
@@ -131,7 +137,7 @@ PY
     local reuse_from=""
     # If the caller only passes arm and tree, as in CPU tests, fall back to a local build.
     if [[ -n "${WHEEL_REUSE:-}" && -n "$reuse_dir" ]]; then
-        reuse_from=$(verify_wheel_dir "$reuse_dir" "$sha" || true)
+        reuse_from=$(verify_wheel_dir "$reuse_dir" "$sha" "$compat_digest" || true)
     fi
     if [[ -n "$reuse_from" ]]; then
         echo "[RTC CI] $arm arm is reusing wheel: $reuse_from (commit=$sha; skipping local build)"
@@ -144,8 +150,9 @@ PY
         )
         # Cache the base wheel after a successful build. The head cache is populated by ppu-890-build.
         if [[ "$arm" == "base" && -n "${WHEEL_REUSE:-}" ]]; then
-            publish_wheel_cache "$WHEEL_REUSE/cache-$sha" "$SCRATCH/$arm-wheel" "$sha" \
-                && echo "[RTC CI] Base wheel cached at $WHEEL_REUSE/cache-$sha" \
+            local cache_dir="$WHEEL_REUSE/cache-$sha${compat_digest:+-compat-$compat_digest}"
+            publish_wheel_cache "$cache_dir" "$SCRATCH/$arm-wheel" "$sha" "$compat_digest" \
+                && echo "[RTC CI] Base wheel cached at $cache_dir" \
                 || echo "[RTC CI] warning: Failed to cache the base wheel; measurements are unaffected"
         fi
     fi
@@ -184,7 +191,9 @@ PY
     )
 }
 
-build_arm base "$SCRATCH/base" "$BASE_SHA" "${WHEEL_REUSE:+$WHEEL_REUSE/cache-$BASE_SHA}" 2>&1 | tee "$OUT/base-build.log"
+build_arm base "$SCRATCH/base" "$BASE_SHA" \
+    "${WHEEL_REUSE:+$WHEEL_REUSE/cache-$BASE_SHA$BASE_CACHE_SUFFIX}" "$BASE_COMPAT_DIGEST" \
+    2>&1 | tee "$OUT/base-build.log"
 
 # If the workflow is waiting for the parallel ppu-890-build wheel, let its background
 # subshell publish it to wheels/build-<sha>/. Wait until its PID file is gone or the wheel is ready,

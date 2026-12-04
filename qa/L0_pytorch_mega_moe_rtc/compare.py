@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import os
+import runpy
 import statistics
 import sys
 from pathlib import Path
@@ -28,11 +29,15 @@ comparison.add_argument(
 )
 args = parser.parse_args()
 out = args.out
+compatibility = runpy.run_path(str(Path(__file__).resolve().parents[2] / ".github/scripts/rtc_grouped_gemm_gate.py"))
+baseline = compatibility["load_baseline_metadata"](out, args.baseline_commit) if args.baseline_commit else None
 arms = ["head", "deepep"] if args.head_vs_deepep else ["base", "head", "deepep"]
 failed = False
 charts = []
 columns = ["Case", "EP", "Stage"]
 titles = {"base": "MegaMoE baseline", "head": "MegaMoE PR", "deepep": "DeepEP + TE RTC GroupGEMM"}
+if baseline and baseline["status"] == "patched":
+    titles["base"] += " (patched base)"
 columns.extend(titles[arm] + " (ms)" for arm in arms)
 if "base" in arms:
     columns.append("Baseline / PR")
@@ -203,6 +208,7 @@ if args.baseline_commit:
             "",
             f"MegaMoE baseline uses merge-base `{args.baseline_commit}`. "
             "Ratios divide the named reference latency by the PR latency.",
+            compatibility["baseline_description"](baseline),
         ]
     )
 report = "\n".join(summary + charts) + "\n"

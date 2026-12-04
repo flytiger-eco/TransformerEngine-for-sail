@@ -981,6 +981,198 @@ def test_base_grouped_series_uses_base_api_samples(tmp_path, monkeypatch):
         GATE.compare(CASES, [(base, head)], 0.05)
 
 
+@pytest.mark.parametrize("location", ["nccl-home", "pccl-home", "python", "explicit"])
+def test_nccl_discovery_hints(tmp_path, location):
+    cmake = (ROOT / "transformer_engine/common/CMakeLists.txt").read_text()
+    find = re.search(r"find_path\(NCCL_INCLUDE_DIR\s.*?REQUIRED\)", cmake, re.S).group()
+    prefix = tmp_path / "sdk"
+    include = prefix / ("nccl_wrapper/include" if location == "pccl-home" else "include")
+    if location == "python":
+        include = prefix / "nvidia/nccl/include"
+    include.mkdir(parents=True)
+    (include / "nccl.h").write_text("#define NCCL_MAJOR 2\n")
+    setup = ('set(CMAKE_IGNORE_PREFIX_PATH "/usr/local/pccl/nccl_wrapper;/opt/nvidia/nccl;/usr/local/nccl")\n'
+             'set(CMAKE_IGNORE_PATH "/usr/local/pccl/nccl_wrapper/include")\n')
+    if location == "explicit":
+        setup += f'set(NCCL_INCLUDE_DIR "{include}" CACHE PATH "")\n'
+    if location == "python":
+        setup += f'set(Python_SITEARCH "{prefix}")\n'
+    script = tmp_path / "find.cmake"
+    script.write_text(setup + find + f'\nif(NOT NCCL_INCLUDE_DIR STREQUAL "{include}")\n'
+                      'message(FATAL_ERROR "Unexpected NCCL header path: ${NCCL_INCLUDE_DIR}")\nendif()\n')
+    env = {**os.environ, "NCCL_HOME": "", "PCCL_HOME": "", "CUDA_SDK": ""}
+    if location == "nccl-home":
+        env["NCCL_HOME"] = str(prefix)
+    if location == "pccl-home":
+        env["PCCL_HOME"] = str(prefix)
+    subprocess.run(["cmake", "-P", str(script)], env=env, check=True, capture_output=True)
+
+
+@pytest.fixture
+def baseline_tree(tmp_path):
+    tree = tmp_path / "baseline"
+    subprocess.run(["git", "clone", "--shared", "--no-checkout", str(ROOT), str(tree)],
+                   check=True, capture_output=True)
+    sha = "3326e96e83035d66662b6e613cefa70e7087819f"
+    subprocess.run(["git", "-C", str(tree), "checkout", "--detach", sha], check=True, capture_output=True)
+    return tree, sha
+
+
+def test_baseline_overlay_preserves_kernels(tmp_path, baseline_tree, monkeypatch):
+    tree, sha = baseline_tree
+    args = argparse.Namespace(source=ROOT, tree=tree, base_sha=sha,
+                              output=tmp_path / "out", mega_moe=True)
+    before = subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"])
+    assert GATE.prepare_baseline(args) == 0
+    metadata = GATE.load_baseline_metadata(args.output, sha)
+    assert metadata["status"] == "patched"
+    assert set(metadata["paths"]) == set(GATE.BASELINE_COMPAT_PATHS) | set(GATE.BASELINE_BUILD_PATHS)
+    assert subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"]) == before
+    changed = subprocess.check_output(["git", "-C", str(tree), "diff", "--name-only"], text=True).splitlines()
+    assert set(changed) == set(metadata["paths"])
+    assert "Patched base" in (args.output / "comparison.md").read_text()
+    assert (tree / "transformer_engine/common/cmake/cuDNN.cmake").read_text().count('VERSION_LESS "8.9.5"') == 1
+    original = subprocess.check_output
+
+    def clean_status(command, *a, **kw):
+        if command[-2:] == ["status", "--porcelain"]:
+            return b""
+        return original(command, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_output", clean_status)
+    assert GATE.prepare_baseline(args) == 0
+    assert GATE.load_baseline_metadata(args.output, sha)["status"] == "unmodified"
+    assert (args.output / "base-compatibility.patch").read_bytes() == b""
+
+
+@pytest.mark.parametrize("failure", ["dirty", "sha", "patch"])
+def test_baseline_overlay_fail_closed(tmp_path, baseline_tree, monkeypatch, failure):
+    tree, sha = baseline_tree
+    args = argparse.Namespace(source=ROOT, tree=tree, base_sha=sha, output=tmp_path / "out")
+    if failure == "dirty":
+        (tree / "setup.py").write_text("modified baseline\n")
+    elif failure == "sha":
+        args.base_sha = "wrong"
+    else:
+        monkeypatch.setattr(GATE, "baseline_compat_patches", lambda *a: [
+            ("transformer_engine/common/__init__.py", b"not an applicable patch")
+        ])
+    before = subprocess.check_output(["git", "-C", str(tree), "diff"])
+    assert GATE.prepare_baseline(args) == 3
+    assert subprocess.check_output(["git", "-C", str(tree), "diff"]) == before
+    with pytest.raises(ValueError):
+        GATE.load_baseline_metadata(args.output, args.base_sha)
+
+
+@pytest.mark.parametrize("cached,requested,expected", [
+    (None, "", 0), (None, "overlay", 1), ("overlay", "overlay", 0),
+    ("overlay", "", 1), ("other-overlay", "overlay", 1),
+])
+def test_wheel_overlay_marker(tmp_path, cached, requested, expected):
+    directory = tmp_path / "wheel"
+    directory.mkdir()
+    (directory / "commit").write_text("base\n")
+    (directory / "transformer_engine-test.whl").touch()
+    if cached is not None:
+        (directory / "baseline-patch").write_text(cached + "\n")
+    script = (ROOT / "qa/L0_pytorch_grouped_gemm_rtc/test.sh").read_text()
+    function = re.search(r"(?ms)^verify_wheel_dir\(\) \{.*?^\}", script).group()
+    result = subprocess.run(["bash", "-c", function + '\nverify_wheel_dir "$1" base "$2"',
+                             "cache-test", str(directory), requested], capture_output=True)
+    assert result.returncode == expected
+
+
+def test_publish_overlay_cache(tmp_path):
+    script = (ROOT / "qa/L0_pytorch_grouped_gemm_rtc/test.sh").read_text()
+    functions = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", script).group()
+                           for name in ("verify_wheel_dir", "publish_wheel_cache"))
+    source, dest = tmp_path / "source", tmp_path / "cache-base-compat-overlay"
+    source.mkdir()
+    wheel = source / "transformer_engine-test.whl"
+    wheel.write_bytes(b"first wheel")
+    command = ["bash", "-c", functions + '\npublish_wheel_cache "$1" "$2" base overlay',
+               "cache-test", str(dest), str(source)]
+    subprocess.run(command, check=True, capture_output=True)
+    assert (dest / "baseline-patch").read_text().strip() == "overlay"
+    wheel.write_bytes(b"replacement wheel")
+    subprocess.run(command, check=True, capture_output=True)
+    assert (dest / wheel.name).read_bytes() == b"first wheel"
+    assert 'cache-$BASE_SHA$BASE_CACHE_SUFFIX' in script
+    assert 'cache-$sha${compat_digest:+-compat-$compat_digest}' in script
+
+
+@pytest.mark.parametrize("failure", ["", "measurements", "digest", "sha", "kernel-path", "preparation"])
+def test_patched_baseline_report(tmp_path, failure):
+    patch = b"audited compatibility patch"
+    metadata = {"base_sha": "base", "status": "patched",
+                "source_commit": GATE.BASELINE_COMPAT_COMMIT,
+                "patch_digest": hashlib.sha256(patch).hexdigest(),
+                "paths": ["transformer_engine/common/cmake/cuDNN.cmake"]}
+    if failure == "digest":
+        metadata["patch_digest"] = "wrong"
+    elif failure == "sha":
+        metadata["base_sha"] = "other"
+    elif failure == "kernel-path":
+        metadata["paths"] = ["transformer_engine/common/gemm/rtc/kernel.cu"]
+    elif failure == "preparation":
+        metadata["status"] = "incompatible"
+    (tmp_path / "base-compatibility.json").write_text(json.dumps(metadata))
+    (tmp_path / "base-compatibility.patch").write_bytes(patch)
+    if failure != "measurements":
+        for arm in ("base", "head"):
+            directory = tmp_path / arm / "sweep-0"
+            directory.mkdir(parents=True)
+            (directory / "results.json").write_text(json.dumps(payload([100.0] * len(CASES))))
+    args = argparse.Namespace(output=tmp_path, cases=GATE.DEFAULT_CASES, sweeps=1,
+                              tolerance=0.05, policy="advisory", base_sha="base", head_sha="head")
+    assert GATE.report(args) == (3 if failure else 0)
+    gate = json.loads((tmp_path / "gate.json").read_text())
+    assert gate["baseline_compatibility"] == metadata
+    assert ("Patched base" if failure != "preparation" else "incompatible") in (tmp_path / "gate.md").read_text()
+
+
+@pytest.mark.parametrize("shift,valid", [(3, True), (-3, True), (0, False), (2, False), (-2, False)])
+def test_swizzle_constant_expression(tmp_path, shift, valid):
+    header = ROOT / "transformer_engine/common/cast/mxfp8/specialized/swizzle.cuh"
+    source = tmp_path / "swizzle.cpp"
+    source.write_text(
+        '#include <algorithm>\n#include <type_traits>\n'
+        '#define __host__\n#define __device__\n#define __forceinline__ inline\n'
+        f'#include "{header}"\n'
+        f'using Swizzle = transformer_engine::swz::Swizzle<3, 0, {shift}>;\n'
+        'static_assert(sizeof(Swizzle) > 0);\n'
+        'static_assert(Swizzle::swz(0) == 0);\n'
+        'static_assert(Swizzle::swz(Swizzle::swz(8)) == 8);\n'
+    )
+    result = subprocess.run(["c++", "-std=c++17", "-fsyntax-only", str(source)], capture_output=True)
+    assert (result.returncode == 0) == valid, result.stderr.decode()
+
+
+@pytest.mark.parametrize("status", ["patched", "unmodified", "incompatible"])
+def test_mega_moe_baseline_report(tmp_path, status):
+    patch = b"audited build overlay"
+    metadata = {"base_sha": "base", "status": status,
+                "source_commit": GATE.BASELINE_COMPAT_COMMIT,
+                "patch_digest": hashlib.sha256(patch).hexdigest() if status == "patched" else "",
+                "paths": [GATE.BASELINE_BUILD_PATHS[0]] if status == "patched" else []}
+    (tmp_path / "base-compatibility.json").write_text(json.dumps(metadata))
+    (tmp_path / "base-compatibility.patch").write_bytes(patch)
+    (tmp_path / "cases.txt").write_text("")
+    result = subprocess.run([
+        sys.executable, str(ROOT / "qa/L0_pytorch_mega_moe_rtc/compare.py"),
+        str(tmp_path), "--baseline-commit", "base",
+    ], capture_output=True, text=True)
+    assert (result.returncode == 0) == (status != "incompatible"), result.stderr
+    if status != "incompatible":
+        report = (tmp_path / "comparison.md").read_text()
+        assert GATE.baseline_description(metadata) in report
+        assert "merge-base `base`" in report
+        if status == "patched":
+            assert "(patched base)" in report
+    else:
+        assert not (tmp_path / "comparison.md").exists()
+
+
 def test_nexpand_required_on_designated_head_cases():
     tag = next(case for case in CASES if ",n_expand:4" in case)
     for api in ("ordinary", "grouped_tensor"):

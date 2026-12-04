@@ -4,6 +4,7 @@
 """Measure RTC GroupGemm cases, check paired performance, and report without torch."""
 
 import argparse
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -61,6 +62,158 @@ SCOPE_PATHS = (
     ".github/workflows/ppu-890-rtc-grouped-gemm-gate.yml",
 )
 SCOPE = re.compile("^(?:" + "|".join(fnmatch.translate(path) for path in SCOPE_PATHS) + ")")
+
+
+BASELINE_COMPAT_COMMIT = "47a52b562a57c52ef327cece315b6a565fb3e087"
+BASELINE_BUILD_PATHS = (
+    "transformer_engine/common/CMakeLists.txt",
+    "transformer_engine/common/cast/mxfp8/specialized/swizzle.cuh",
+)
+BASELINE_COMPAT_PATHS = (
+    "transformer_engine/common/__init__.py",
+    "transformer_engine/common/cmake/cuDNN.cmake",
+    "transformer_engine/common/cudnn_min_version.h",
+    "transformer_engine/common/cudnn/attention.py",
+    "transformer_engine/common/fused_attn/fused_attn.cpp",
+    "transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu",
+    "transformer_engine/common/normalization/common.cpp",
+    "transformer_engine/jax/cpp_extensions/normalization.py",
+)
+
+
+def baseline_compat_patches(source, tree):
+    patches = []
+    for path in BASELINE_COMPAT_PATHS:
+        patch = subprocess.check_output([
+            "git", "-C", str(source), "diff", "--no-ext-diff", "--no-textconv",
+            BASELINE_COMPAT_COMMIT + "^", BASELINE_COMPAT_COMMIT, "--", path,
+        ])
+        if not patch:
+            raise ValueError(f"Missing frozen compatibility patch: {path}")
+        patches.append((path, patch))
+    def add_replacement(path, old, new):
+        before = (Path(tree) / path).read_text(encoding="utf-8")
+        if before.count(new) == 1:
+            return
+        if before.count(old) != 1:
+            raise ValueError(f"{path}: source no longer matches the audited build overlay")
+        after = before.replace(old, new)
+        patch = "".join(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), fromfile="a/" + path, tofile="b/" + path,
+        )).encode()
+        patches.append((path, patch))
+
+    old = ('find_path(NCCL_INCLUDE_DIR\n'
+           '            NAMES nccl.h\n'
+           '          HINTS "${Python_SITEARCH}/nvidia/nccl"')
+    new = old.replace(
+        '          HINTS "${Python_SITEARCH}/nvidia/nccl"',
+        '          HINTS "$ENV{NCCL_HOME}"\n'
+        '                "$ENV{PCCL_HOME}/nccl_wrapper"\n'
+        '                "/usr/local/pccl/nccl_wrapper"\n'
+        '                "${Python_SITEARCH}/nvidia/nccl"',
+    )
+    add_replacement(BASELINE_BUILD_PATHS[0], old, new)
+    add_replacement(
+        BASELINE_BUILD_PATHS[1],
+        '  static_assert(abs(num_shft) >= num_bits, "abs(SShift) must be greater than or equal to num_bits");',
+        '  static_assert(num_shft >= num_bits || num_shft <= -num_bits,\n'
+        '                "abs(SShift) must be greater than or equal to num_bits");',
+    )
+    return patches
+
+
+def baseline_description(metadata):
+    if metadata is None:
+        return "Baseline compatibility metadata is unavailable (legacy run)."
+    if metadata.get("status") == "unmodified":
+        return "Baseline already contains the compatibility changes; no build overlay was applied."
+    if metadata.get("status") != "patched":
+        return f"Baseline overlay preparation status: `{metadata.get('status', 'invalid')}`."
+    paths = metadata.get("paths", [])
+    paths = ", ".join(f"`{path}`" for path in paths) if isinstance(paths, list) else "invalid"
+    return (f"Patched base: `{metadata.get('base_sha', 'invalid')}`; "
+            "build-only cuDNN 8.9.5/PCCL/PPU compilation overlay "
+            f"SHA-256 `{metadata.get('patch_digest', 'invalid')}`. "
+            "GEMM/RTC/MegaMoE measurement kernels are not replaced. "
+            f"cuDNN compatibility source: `{metadata.get('source_commit', 'invalid')}`. "
+            f"Changed files: {paths}.")
+
+
+def load_baseline_metadata(directory, base_sha, *, validate=True):
+    path = Path(directory) / "base-compatibility.json"
+    if not path.exists():
+        return None
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid baseline compatibility metadata")
+    if not validate:
+        return metadata
+    if metadata["base_sha"] != base_sha:
+        raise ValueError("Baseline compatibility SHA does not match the measured base")
+    if metadata["status"] not in ("patched", "unmodified"):
+        raise ValueError(f"Baseline compatibility preparation failed: {metadata['status']}")
+    if metadata["source_commit"] != BASELINE_COMPAT_COMMIT:
+        raise ValueError("Unexpected baseline compatibility source")
+    allowed = set(BASELINE_COMPAT_PATHS) | set(BASELINE_BUILD_PATHS)
+    if not set(metadata["paths"]).issubset(allowed):
+        raise ValueError("Baseline overlay modifies unaudited source paths")
+    if metadata["status"] == "patched":
+        patch = (Path(directory) / "base-compatibility.patch").read_bytes()
+        if not patch or hashlib.sha256(patch).hexdigest() != metadata["patch_digest"]:
+            raise ValueError("Invalid baseline compatibility digest")
+    elif metadata["paths"] or metadata["patch_digest"]:
+        raise ValueError("Unmodified baseline must not carry an overlay")
+    return metadata
+
+
+def prepare_baseline(args):
+    tree, out = Path(args.tree).resolve(), Path(args.output).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    metadata = {"base_sha": args.base_sha, "status": "preparing", "patch_digest": "",
+                "source_commit": BASELINE_COMPAT_COMMIT, "paths": []}
+    manifest = out / "base-compatibility.json"
+
+    def save():
+        manifest.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        if getattr(args, "mega_moe", False):
+            (out / "comparison.md").write_text(
+                "ERROR: paired replay has not completed. See campaign/build logs.\n\n"
+                + baseline_description(metadata) + "\n", encoding="utf-8",
+            )
+
+    save()
+    try:
+        actual = subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"], text=True).strip()
+        if actual != args.base_sha:
+            raise ValueError("Detached baseline does not match the requested SHA")
+        if subprocess.check_output(["git", "-C", str(tree), "status", "--porcelain"]):
+            raise ValueError("Compatibility overlay requires a clean baseline worktree")
+        pending = []
+        for path, patch in baseline_compat_patches(args.source, tree):
+            command = ["git", "-C", str(tree), "apply", "--check"]
+            if subprocess.run(command + ["--reverse"], input=patch, capture_output=True).returncode == 0:
+                continue
+            check = subprocess.run(command, input=patch, capture_output=True)
+            if check.returncode:
+                raise ValueError(f"{path}: {check.stderr.decode(errors='replace').strip()}")
+            pending.append(patch)
+            metadata["paths"].append(path)
+        patch = b"".join(pending)
+        (out / "base-compatibility.patch").write_bytes(patch)
+        if patch:
+            subprocess.run(["git", "-C", str(tree), "apply"], input=patch, check=True)
+            metadata.update(status="patched", patch_digest=hashlib.sha256(patch).hexdigest())
+        else:
+            metadata["status"] = "unmodified"
+        save()
+        print(metadata["patch_digest"])
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        metadata.update(status="incompatible", error=str(exc))
+        save()
+        print(f"Baseline compatibility preparation failed: {exc}", file=sys.stderr)
+        return 3
 
 
 def policy_for(subjects, labels, manual=False):
@@ -257,8 +410,10 @@ def report(args):
     source = Path(getattr(args, "input", None) or args.output)
     out.mkdir(parents=True, exist_ok=True)
     cases = load_cases(args.cases)
-    rows, error = [], None
+    rows, error, baseline = [], None, None
     try:
+        baseline = load_baseline_metadata(source, args.base_sha, validate=False)
+        load_baseline_metadata(source, args.base_sha)
         measurements = []
         for sweep in range(args.sweeps):
             pair = []
@@ -276,6 +431,7 @@ def report(args):
         "policy": args.policy,
         "tolerance": args.tolerance,
         "base_sha": args.base_sha,
+        "baseline_compatibility": baseline,
         "head_sha": args.head_sha,
         "sweeps": args.sweeps,
         "rows": rows,
@@ -287,6 +443,7 @@ def report(args):
         "",
         f"**{verdict}**. Policy: `{args.policy}`. Per-case latency tolerance: {args.tolerance:.0%}.",
         f"Compared base `{args.base_sha}` with PR `{args.head_sha}` over {args.sweeps} paired sweeps.",
+        baseline_description(baseline),
         "",
         "Device time includes RTC GEMM and any launched metadata kernels. End-to-end time also includes Python submission and synchronization at the end of each batch.",
         "All groups use the same inputs and tile. Speedups use paired latency ratios; above 1× means faster.",
@@ -341,6 +498,12 @@ def report(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("prepare-baseline")
+    prepare.add_argument("--source", required=True)
+    prepare.add_argument("--tree", required=True)
+    prepare.add_argument("--base-sha", required=True)
+    prepare.add_argument("--output", required=True)
+    prepare.add_argument("--mega-moe", action="store_true")
     run = commands.add_parser("measure")
     run.add_argument("--sweep", type=int, default=0, help="Reverse the API measurement order on odd sweeps")
     run.add_argument("--arm", choices=("base", "head"), default="head")
@@ -366,6 +529,8 @@ def main():
         "--policy", choices=("perf", "refactor", "advisory", "enforced"), default="enforced"
     )
     args = parser.parse_args()
+    if args.command == "prepare-baseline":
+        return prepare_baseline(args)
     if args.command == "measure":
         if min(args.warmup, args.iters, args.samples, args.timeout) <= 0:
             parser.error("Measurement parameters must be positive")

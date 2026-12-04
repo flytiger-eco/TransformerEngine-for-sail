@@ -329,6 +329,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rtc-grouped-gemm-report/gate.*
             ${{ env.NAS_OUT }}/*.log
+            ${{ env.NAS_OUT }}/base-compatibility.*
             ${{ env.NAS_OUT }}/base/**/*.json
             ${{ env.NAS_OUT }}/base/**/*.log
             ${{ env.NAS_OUT }}/head/**/*.json
