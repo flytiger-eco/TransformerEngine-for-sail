@@ -51,6 +51,8 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from fsdp2_utils import get_recipe_from_string, save_custom_attrs, restore_custom_attrs
 
+fp8_available, reason_for_no_fp8 = te.is_fp8_available(return_reason=True)
+
 
 def dist_print(msg):
     if int(os.getenv("LOCAL_RANK", "0")) == 0:
@@ -510,10 +512,7 @@ def test_distributed_hybrid(hybrid_recipe_name):
     _check_fp8_fsdp2_allgather(model, tols=dict(atol=5e-4, rtol=5e-3))
 
 
-@pytest.mark.skipif(
-    not te.is_fp8_available(),
-    reason=te.is_fp8_available(return_reason=True)[1],
-)
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_distributed_hybrid_identity_all():
     """FSDP2 training/all-gather with an all-Identity CustomRecipe.
 

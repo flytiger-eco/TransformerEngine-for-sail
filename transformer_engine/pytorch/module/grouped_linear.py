@@ -384,14 +384,25 @@ def _grouped_linear_forward_impl(
         )
 
     inp_view = inp.reshape(-1, in_features)
-    inputmats, _ = _split_quantization._split_quantize(
-        inp_view,
-        m_splits,
-        input_quantizers,
-        activation_dtype,
-        with_quantized_output=fp8 or debug,
-        disable_bulk_allocation=cpu_offloading,
-    )
+    flat_input = None
+    if (
+        not (fp8 or debug or args.fp8_calibration or cpu_offloading)
+        and activation_dtype in (torch.bfloat16, torch.float16)
+        and type(inp_view) is torch.Tensor
+    ):
+        candidate = cast_if_needed(inp_view, activation_dtype)
+        if candidate.is_contiguous():
+            flat_input = candidate
+    inputmats = []
+    if flat_input is None:
+        inputmats, _ = _split_quantization._split_quantize(
+            inp_view,
+            m_splits,
+            input_quantizers,
+            activation_dtype,
+            with_quantized_output=fp8 or debug,
+            disable_bulk_allocation=cpu_offloading,
+        )
 
     if cpu_offloading:
         start_offload(*inputmats)
@@ -414,13 +425,17 @@ def _grouped_linear_forward_impl(
             )
             weights_fp8.append(weight_fp8)
     else:
-        weights_fp8 = [cast_if_needed(weight, activation_dtype) for weight in weights]
+        weights_fp8 = [
+            w if w.dtype is activation_dtype else cast_if_needed(w, activation_dtype)
+            for w in weights
+        ]
 
     # Initialize biases
     bias_dtype = activation_dtype
     if fp8 and activation_dtype == torch.float32:
         bias_dtype = torch.bfloat16  # FP8 GEMM only supports BF16/FP16 bias
-    biases = [cast_if_needed(bias, bias_dtype) for bias in biases] if use_bias else biases
+    if use_bias:
+        biases = [b if b.dtype is bias_dtype else cast_if_needed(b, bias_dtype) for b in biases]
     # Initialize output tensor
     out = _GroupedLinear._validate_or_alloc_output(
         args.out,
@@ -436,7 +451,7 @@ def _grouped_linear_forward_impl(
         fprop_use_split_accumulator = args.fp8_recipe.fp8_gemm_fprop.use_split_accumulator
     general_grouped_gemm(
         weights_fp8,
-        inputmats,
+        inputmats if flat_input is None else flat_input,
         [out],
         output_quantizers,
         activation_dtype,
@@ -462,6 +477,8 @@ def _grouped_linear_forward_impl(
             if save_original_input:
                 inputmats = [None] * num_gemms
                 inputmats[0] = inp
+            elif flat_input is not None:
+                inputmats = list(flat_input.split(m_splits))
             else:
                 for inputmat in inputmats:
                     if isinstance(inputmat, QuantizedTensorStorage):
@@ -2410,6 +2427,18 @@ class GroupedLinear(TransformerEngineBaseModule):
                     self.activation_dtype,
                     device=inp.device,
                 )
+                if (
+                    not use_grouped_tensor_path
+                    and self.single_grouped_weight
+                    and isinstance(weight_tensors[0], GroupedTensorStorage)
+                    and weight_tensors[0].quantizer is None
+                    and not self.fp8
+                    and not self.save_original_input
+                    and self.activation_dtype == torch.bfloat16
+                    and get_device_compute_capability(inp.device) == (8, 9)
+                ):
+                    with torch.cuda.device(inp.device):
+                        use_grouped_tensor_path = not torch.cuda.is_current_stream_capturing()
             if (
                 self.use_grouped_tensor
                 and not use_grouped_tensor_path
@@ -2660,13 +2689,29 @@ class GroupedLinear(TransformerEngineBaseModule):
                     self._offsets["input"] + i * self._num_fp8_tensors_per_gemm["bwd"]
                 ].amax_epsilon = recipe.fp8_quant_bwd_grad.amax_epsilon
 
+    def _grouped_param_or_none(self, name: str):
+        obj = self._parameters.get(name)
+        return obj if obj is not None else self.__dict__.get(name)
+
+    def _get_expert_attrs(self, prefix: str) -> List[torch.Tensor]:
+        params, attributes = self._parameters, self.__dict__
+        try:
+            tensors = []
+            append = tensors.append
+            for i in range(self.num_gemms):
+                name = f"{prefix}{i}"
+                append(params[name] if name in params else attributes[name])
+            return tensors
+        except KeyError:
+            return [getattr(self, f"{prefix}{i}") for i in range(self.num_gemms)]
+
     def _get_weight_tensors(self) -> List[Union[torch.Tensor, QuantizedTensorStorage]]:
         """Get the weight tensors of the module."""
-        grouped_weight = getattr(self, "weight", None)
+        grouped_weight = self._grouped_param_or_none("weight")
         if grouped_weight is not None:
             weight_tensors = [grouped_weight]
         else:
-            weight_tensors = [getattr(self, f"weight{i}") for i in range(self.num_gemms)]
+            weight_tensors = self._get_expert_attrs("weight")
         if not self.fp8 and any(isinstance(w, QuantizedTensorStorage) for w in weight_tensors):
             warnings.warn(
                 "You are using quantized weights without quantized compute. "
@@ -2693,10 +2738,10 @@ class GroupedLinear(TransformerEngineBaseModule):
             discrete biases:
               bias0 [128] + bias1 [128] -> [bias0, bias1]
         """
-        grouped_bias = getattr(self, "bias", None)
+        grouped_bias = self._grouped_param_or_none("bias")
         if grouped_bias is not None:
             return [grouped_bias]
-        return [getattr(self, f"bias{i}") for i in range(self.num_gemms)]
+        return self._get_expert_attrs("bias")
 
     def _get_weight_quantizers(self) -> List[Quantizer]:
         """Get the weight quantizers of the module."""

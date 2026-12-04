@@ -87,6 +87,174 @@ __device__ inline void accumulate_qb_histogram_epilogue(const CompType *raw_scor
   }
 }
 
+template <typename DataType, typename Launch>
+inline void dispatch_forward_router_tiles(int experts, Launch launch) {
+  if constexpr (std::is_same_v<DataType, CompType>) {
+    dispatch_router_tiles(experts, launch);
+  } else if (experts <= 4 * kThreadsPerWarp) {
+    launch(std::integral_constant<int, 4>{}, std::false_type{});
+  } else {
+    launch(std::integral_constant<int, 8>{}, std::false_type{});
+  }
+}
+
+template <int Tiles, bool Full>
+__device__ __forceinline__ void cached_small_topk(const CompType *scores, int size, int topk,
+                                                  int *topk_indices, CompType *topk_scores,
+                                                  int lane_id) {
+  constexpr CompType kEmpty = -std::numeric_limits<CompType>::infinity();
+  CompType candidates[Tiles];
+#pragma unroll
+  for (int tile = 0; tile < Tiles; ++tile) {
+    int offset = lane_id + tile * kThreadsPerWarp;
+    candidates[tile] = Full || offset < size ? scores[offset] : kEmpty;
+  }
+#pragma unroll 1
+  for (int rank = 0; rank < topk; ++rank) {
+    CompType value = kEmpty;
+    int index = lane_id;
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+      if (candidates[tile] > value) {
+        value = candidates[tile];
+        index = lane_id + tile * kThreadsPerWarp;
+      }
+    }
+    for (int stride = kThreadsPerWarp / 2; stride > 0; stride /= 2) {
+      CompType other_value = __shfl_xor_sync(0xffffffff, value, stride);
+      int other_index = __shfl_xor_sync(0xffffffff, index, stride);
+      if (other_value > value) {
+        value = other_value;
+        index = other_index;
+      }
+    }
+    if (lane_id == 0) {
+      topk_scores[rank] = value;
+      topk_indices[rank] = index;
+    }
+    int winner = __shfl_sync(0xffffffff, index, 0);
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+      if (winner == lane_id + tile * kThreadsPerWarp) candidates[tile] = kEmpty;
+    }
+  }
+}
+
+template <int Tiles, bool Full>
+__device__ __forceinline__ void cached_naive_topk(CompType *scores, int size, int topk,
+                                                  int *indices, CompType *values, int lane_id) {
+  constexpr unsigned int warp = 0xffffffffu;
+  constexpr CompType empty = -std::numeric_limits<CompType>::infinity();
+  int logical_lane = __brev(static_cast<unsigned int>(lane_id)) >> 27;
+  CompType candidates[Tiles];
+#pragma unroll
+  for (int tile = 0; tile < Tiles; ++tile) {
+    int offset = logical_lane + tile * kThreadsPerWarp;
+    candidates[tile] = Full || offset < size ? scores[offset] : empty;
+  }
+  if (topk > 8 && __ballot_sync(warp, isnan(candidates[0]))) {
+    return naive_topk_and_mask_generic(scores, size, topk, indices, values, lane_id);
+  }
+#pragma unroll 1
+  for (int rank = 0; rank < topk; ++rank) {
+    CompType value = empty;
+    int index = logical_lane;
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+      if (candidates[tile] > value) {
+        value = candidates[tile];
+        index = logical_lane + tile * kThreadsPerWarp;
+      }
+    }
+    CompType maximum = value;
+    for (int stride = kThreadsPerWarp / 2; stride > 0; stride /= 2) {
+      CompType peer = __shfl_xor_sync(warp, maximum, stride);
+      if (peer > maximum) maximum = peer;
+    }
+    int winner = __ffs(__ballot_sync(warp, value == maximum)) - 1;
+    if (lane_id == winner) {
+      indices[rank] = index;
+      values[rank] = value;
+#pragma unroll
+      for (int tile = 0; tile < Tiles; ++tile) {
+        if (index == logical_lane + tile * kThreadsPerWarp) candidates[tile] = empty;
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void small_post_softmax(CompType *scores, int size, int lane_id) {
+  constexpr CompType empty = -std::numeric_limits<CompType>::infinity();
+  const bool valid = lane_id < size;
+  const CompType value = valid ? scores[lane_id] : empty;
+  if (__any_sync(0xffffffff, valid && !isfinite(value))) {
+    return apply_softmax_on_float(scores, size, lane_id);
+  }
+  if (size == 1) {
+    if (lane_id == 0) scores[0] = 1.0f;
+    __syncwarp();
+    return;
+  }
+  CompType maximum = value;
+  CompType sum = valid ? 1.0f : 0.0f;
+#pragma unroll
+  for (int offset = 4; offset > 0; offset >>= 1) {
+    CompType peer_max = warp_shuffle_xor(maximum, offset);
+    CompType peer_sum = warp_shuffle_xor(sum, offset);
+    if (peer_max != empty) {
+      if (maximum == empty) {
+        maximum = peer_max;
+        sum = peer_sum;
+      } else {
+        CompType next_max = fmaxf(maximum, peer_max);
+        sum = sum * expf(maximum - next_max) + peer_sum * expf(peer_max - next_max);
+        maximum = next_max;
+      }
+    }
+  }
+  if (valid) scores[lane_id] = expf(value - maximum) * (1.0f / sum);
+  __syncwarp();
+}
+
+__device__ __forceinline__ void small_group_scores(const CompType *scores, CompType *group_scores,
+                                                   int num_groups, int group_size, int keep,
+                                                   int lane_id) {
+  constexpr CompType empty = -std::numeric_limits<CompType>::infinity();
+  for (int group = lane_id; group < num_groups; group += kThreadsPerWarp) {
+    const CompType *values = scores + group * group_size;
+    CompType sum = 0.0f;
+    if (keep == 1) {
+      CompType best = empty;
+      for (int column = 0; column < group_size; ++column) {
+        CompType value = values[column];
+        if (value > best) best = value;
+      }
+      sum += best;
+    } else {
+      CompType best[8];
+#pragma unroll
+      for (int rank = 0; rank < 8; ++rank) best[rank] = empty;
+      for (int column = 0; column < group_size; ++column) {
+        CompType value = values[column];
+#pragma unroll
+        for (int rank = 0; rank < 8; ++rank) {
+          if (value > best[rank]) {
+            CompType previous = best[rank];
+            best[rank] = value;
+            value = previous;
+          }
+        }
+      }
+#pragma unroll
+      for (int rank = 0; rank < 8; ++rank) {
+        if (rank < keep) sum += best[rank];
+      }
+    }
+    group_scores[group] = sum;
+  }
+  __syncwarp();
+}
+
 // =============================================================================
 // Simple forward kernel — exact upstream structure (no async loader, no
 // persistent grid, runtime score_function dispatch).  Faster for small topk
@@ -95,7 +263,8 @@ __device__ inline void accumulate_qb_histogram_epilogue(const CompType *raw_scor
 
 template <typename DataType, typename BiasType, NVTERoutingMapFormat RoutingMapFormat,
           TopkFuncType TopkFunc = TopkFuncType::Naive, typename IndexType = int32_t,
-          QBMode QbMode = QBMode::Disabled>
+          QBMode QbMode = QBMode::Disabled, int CachedTiles = 0, bool Full = false,
+          bool UseSmallTopk = false, bool ParallelGroupScores = false>
 __global__ void fused_topk_forward_simple_kernel(
     const DataType *logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
@@ -161,8 +330,25 @@ __global__ void fused_topk_forward_simple_kernel(
       }
     }
     // Load the logits to shmem
-    for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
-      scores[i] = logits[pos_offset + i];
+    if (num_experts <= 256) {
+      // Batch independent loads before FP32 conversion and shared stores to avoid per-element waits.
+      // Keep the original dtype so conversion does not consume loads before they complete.
+      constexpr int kLoadSlots = 256 / kThreadsPerWarp;
+      DataType raw_logits[kLoadSlots];
+#pragma unroll
+      for (int slot = 0; slot < kLoadSlots; ++slot) {
+        int i = lane_id + slot * kThreadsPerWarp;
+        if (i < num_experts) raw_logits[slot] = logits[pos_offset + i];
+      }
+#pragma unroll
+      for (int slot = 0; slot < kLoadSlots; ++slot) {
+        int i = lane_id + slot * kThreadsPerWarp;
+        if (i < num_experts) scores[i] = static_cast<CompType>(raw_logits[slot]);
+      }
+    } else {
+      for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
+        scores[i] = logits[pos_offset + i];
+      }
     }
     // If group_topk > 0, init the masked_scores to -inf
     if (group_topk > 0) {
@@ -205,23 +391,30 @@ __global__ void fused_topk_forward_simple_kernel(
     }
 
     // Topk selection. QB is only supported without grouped Top-k.
-    if constexpr (kUseQB) {
-      topk_and_mask<TopkFunc>(scores, num_experts, selection_topk, topk_indices, topk_scores,
-                              lane_id);
-    } else if (group_topk > 0) {
+    CompType *final_scores = scores;
+    if (!kUseQB && group_topk > 0) {
       int group_size = num_experts / num_groups;
-      for (int i = 0; i < num_groups; i++) {
-        topk_and_mask<TopkFunc>(scores + i * group_size, group_size, topk / group_topk,
-                                topk_indices, topk_scores, lane_id);
-        __syncwarp();
-        if (lane_id == 0) {
-          CompType tmp = 0.0;
-          for (int j = 0; j < topk / group_topk; j++) {
-            tmp = tmp + topk_scores[j];
+      if constexpr (ParallelGroupScores) {
+        small_group_scores(scores, group_scores, num_groups, group_size, topk / group_topk, lane_id);
+      } else {
+        for (int i = 0; i < num_groups; i++) {
+          if (!UseSmallTopk && CachedTiles != 0 && group_size <= kThreadsPerWarp && topk / group_topk > 8) {
+            cached_naive_topk<1, false>(scores + i * group_size, group_size, topk / group_topk,
+                                       topk_indices, topk_scores, lane_id);
+          } else {
+            topk_and_mask<TopkFunc>(scores + i * group_size, group_size, topk / group_topk,
+                                    topk_indices, topk_scores, lane_id);
           }
-          group_scores[i] = tmp;
+          __syncwarp();
+          if (lane_id == 0) {
+            CompType tmp = 0.0;
+            for (int j = 0; j < topk / group_topk; j++) {
+              tmp = tmp + topk_scores[j];
+            }
+            group_scores[i] = tmp;
+          }
+          __syncwarp();
         }
-        __syncwarp();
       }
       topk_and_mask<TopkFunc>(group_scores, num_groups, group_topk, topk_indices, topk_scores,
                               lane_id);
@@ -234,9 +427,19 @@ __global__ void fused_topk_forward_simple_kernel(
         }
       }
       __syncwarp();
-      topk_and_mask<TopkFunc>(masked_scores, num_experts, topk, topk_indices, topk_scores, lane_id);
+      final_scores = masked_scores;
+    }
+    if constexpr (kUseQB) {
+      topk_and_mask<TopkFunc>(scores, num_experts, selection_topk, topk_indices, topk_scores,
+                              lane_id);
+    } else if constexpr (UseSmallTopk) {
+      cached_small_topk<CachedTiles, Full>(final_scores, num_experts, topk, topk_indices,
+                                           topk_scores, lane_id);
+    } else if constexpr (CachedTiles != 0) {
+      cached_naive_topk<CachedTiles, Full>(final_scores, num_experts, topk, topk_indices,
+                                           topk_scores, lane_id);
     } else {
-      topk_and_mask<TopkFunc>(scores, num_experts, topk, topk_indices, topk_scores, lane_id);
+      topk_and_mask<TopkFunc>(final_scores, num_experts, topk, topk_indices, topk_scores, lane_id);
     }
     __syncwarp();
 
@@ -266,7 +469,11 @@ __global__ void fused_topk_forward_simple_kernel(
     }
 
     if (!use_pre_softmax && score_function == 1) {
-      apply_softmax_on_float(topk_scores, topk, lane_id);
+      if constexpr (UseSmallTopk) {
+        small_post_softmax(topk_scores, topk, lane_id);
+      } else {
+        apply_softmax_on_float(topk_scores, topk, lane_id);
+      }
       __syncwarp();
       for (int i = lane_id; i < topk; i += kThreadsPerWarp) {
         intermediate_output[pos_offset + topk_indices[i]] = topk_scores[i];
@@ -326,7 +533,8 @@ __global__ void fused_topk_forward_simple_kernel(
 
 template <typename DataType, typename BiasType, NVTERoutingMapFormat RoutingMapFormat,
           TopkFuncType TopkFunc = TopkFuncType::Naive, int ScoreFunc = 0,
-          typename IndexType = int32_t, QBMode QbMode = QBMode::Disabled>
+          typename IndexType = int32_t, QBMode QbMode = QBMode::Disabled,
+          int CachedTiles = 0, bool Full = false>
 __global__ void fused_topk_with_score_function_forward_kernel(
     const DataType *logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, const BiasType *expert_bias,
@@ -518,7 +726,7 @@ __global__ void fused_topk_with_score_function_forward_kernel(
       int group_size = num_experts / num_groups;
       // Top2
       for (int i = 0; i < num_groups; i++) {
-        topk_and_mask<TopkFunc>(
+        topk_and_mask<TopkFunc, CachedTiles, Full>(
             /*scores ptr = */ scores + i * group_size,
             /*data size = */ group_size,
             /*topk = */ topk / group_topk,
@@ -538,7 +746,7 @@ __global__ void fused_topk_with_score_function_forward_kernel(
       }
 
       // select the topk groups
-      topk_and_mask<TopkFunc>(
+      topk_and_mask<TopkFunc, CachedTiles, Full>(
           /*scores ptr = */ group_scores,
           /*data size = */ num_groups,
           /*topk = */ group_topk,
@@ -555,10 +763,10 @@ __global__ void fused_topk_with_score_function_forward_kernel(
         }
       }
       __syncwarp();
-      topk_and_mask<TopkFunc>(masked_scores, num_experts, topk, topk_indices, topk_scores, lane_id);
+      topk_and_mask<TopkFunc, CachedTiles, Full>(masked_scores, num_experts, topk, topk_indices, topk_scores, lane_id);
 
     } else {
-      topk_and_mask<TopkFunc>(scores, num_experts, topk, topk_indices, topk_scores, lane_id);
+      topk_and_mask<TopkFunc, CachedTiles, Full>(scores, num_experts, topk, topk_indices, topk_scores, lane_id);
     }
     __syncwarp();
 
@@ -657,6 +865,14 @@ __global__ void fused_topk_with_score_function_forward_kernel(
   }
 }
 
+inline void simplify_singleton_top1_groups(int num_experts, int topk, bool use_radix,
+                                           int &num_groups, int &group_topk) {
+  if (!use_radix && topk == 1 && group_topk == 1 && num_groups == num_experts) {
+    num_groups = 0;
+    group_topk = 0;
+  }
+}
+
 template <typename DataType, typename BiasType, NVTERoutingMapFormat RoutingMapFormat,
           QBMode QbMode = QBMode::Disabled>
 void fused_topk_with_score_function_forward_kernel_launcher(
@@ -688,6 +904,13 @@ void fused_topk_with_score_function_forward_kernel_launcher(
                "per-group topk must be <= group size, got per_group_topk=", topk / group_topk,
                " group_size=", num_experts / num_groups);
   }
+  // Dispatch: use radix only when it is profitable and supported. Otherwise use the
+  // naive path, which handles very large expert counts without the radix histogram limit.
+  const bool use_radix = topk >= get_radix_topk_threshold() && num_experts <= kMaxExpertsRadixTopk;
+  if constexpr (!kUseQB) {
+    simplify_singleton_top1_groups(num_experts, topk, use_radix, num_groups, group_topk);
+  }
+
   size_t num_token_per_block = kThreadsPerBlock / kThreadsPerWarp;
   size_t total_blocks = (num_tokens + num_token_per_block - 1) / num_token_per_block;
   size_t selection_topk = topk + (kUseQB ? 1 : 0);
@@ -723,9 +946,8 @@ void fused_topk_with_score_function_forward_kernel_launcher(
     NVTE_CHECK_CUDA(cudaGetLastError());
   };
 
-  // Dispatch: use radix only when it is profitable and supported. Otherwise use the
-  // naive path, which handles very large expert counts without the radix histogram limit.
-  const bool use_radix = topk >= get_radix_topk_threshold() && num_experts <= kMaxExpertsRadixTopk;
+  constexpr bool cache_scores = !kUseQB && RoutingMapFormat == NVTE_ROUTING_MAP_FORMAT_BYTEMAP &&
+                                (!std::is_same_v<DataType, CompType> || std::is_same_v<BiasType, CompType>);
   if (!use_radix) {
     // Simple path: no async loader, no persistent grid.
     // Uses the exact upstream kernel structure with runtime score_function dispatch.
@@ -741,10 +963,63 @@ void fused_topk_with_score_function_forward_kernel_launcher(
       NVTE_CHECK_CUDA(cudaGetLastError());
     };
 
+    if constexpr (cache_scores) {
+      if (topk <= 8 && group_topk > 0 && num_groups >= 2 &&
+          num_experts / num_groups <= kThreadsPerWarp && num_experts <= 8 * kThreadsPerWarp) {
+        auto launch_grouped = [&](auto tiles, auto full) {
+          launch_simple(fused_topk_forward_simple_kernel<DataType, BiasType, RoutingMapFormat,
+                        TopkFuncType::Naive, int32_t, QbMode, decltype(tiles)::value,
+                        decltype(full)::value, true, true>);
+        };
+        if (num_experts <= kThreadsPerWarp) {
+          return launch_grouped(std::integral_constant<int, 1>{}, std::false_type{});
+        }
+        return dispatch_forward_router_tiles<DataType>(num_experts, launch_grouped);
+      }
+      const bool small_post = topk <= 8 && group_topk == 0 && !use_pre_softmax && score_function == 1;
+      if (small_post && num_experts <= kThreadsPerWarp) {
+        return launch_simple(fused_topk_forward_simple_kernel<DataType, BiasType, RoutingMapFormat,
+                             TopkFuncType::Naive, int32_t, QbMode, 1, false, true>);
+      }
+      if ((topk > 1 || small_post) && num_experts > kThreadsPerWarp &&
+          num_experts <= 8 * kThreadsPerWarp) {
+        dispatch_forward_router_tiles<DataType>(num_experts, [&](auto tiles, auto full) {
+          if (topk <= 8) {
+            return launch_simple(fused_topk_forward_simple_kernel<
+                                 DataType, BiasType, RoutingMapFormat, TopkFuncType::Naive, int32_t,
+                                 QbMode, decltype(tiles)::value, decltype(full)::value, true>);
+          }
+          launch_simple(fused_topk_forward_simple_kernel<DataType, BiasType, RoutingMapFormat,
+                        TopkFuncType::Naive, int32_t, QbMode, decltype(tiles)::value,
+                        decltype(full)::value>);
+        });
+        return;
+      }
+    }
     launch_simple(fused_topk_forward_simple_kernel<DataType, BiasType, RoutingMapFormat,
                                                    TopkFuncType::Naive, int32_t, QbMode>);
   } else {
     // Optimized path: async loader + persistent grid + radix topk.
+#if defined(__HGGC__)
+    if constexpr (cache_scores) {
+      if (num_experts <= 8 * kThreadsPerWarp) {
+        dispatch_forward_router_tiles<DataType>(num_experts, [&](auto tiles, auto full) {
+          auto cached = [&](auto function) {
+            launch(fused_topk_with_score_function_forward_kernel<DataType, BiasType, RoutingMapFormat,
+                   TopkFuncType::Radix, decltype(function)::value, int32_t, QbMode, decltype(tiles)::value,
+                   decltype(full)::value>);
+          };
+          switch (score_function) {
+            case 0: return cached(std::integral_constant<int, 0>{});
+            case 1: return cached(std::integral_constant<int, 1>{});
+            case 2: return cached(std::integral_constant<int, 2>{});
+            default: NVTE_ERROR("Unsupported score_function: ", score_function);
+          }
+        });
+        return;
+      }
+    }
+#endif
     switch (score_function) {
       case 0:
         launch(
@@ -803,6 +1078,11 @@ void fused_topk_with_score_function_forward_with_indices_kernel_launcher(
                ", got ", num_experts);
   }
 
+  const bool use_radix = topk >= get_radix_topk_threshold() && num_experts <= kMaxExpertsRadixTopk;
+  if constexpr (!kUseQB) {
+    simplify_singleton_top1_groups(num_experts, topk, use_radix, num_groups, group_topk);
+  }
+
   size_t num_token_per_block = kThreadsPerBlock / kThreadsPerWarp;
   size_t total_blocks = (num_tokens + num_token_per_block - 1) / num_token_per_block;
   size_t selection_topk = topk + (kUseQB ? 1 : 0);
@@ -834,7 +1114,6 @@ void fused_topk_with_score_function_forward_with_indices_kernel_launcher(
     NVTE_CHECK_CUDA(cudaGetLastError());
   };
 
-  const bool use_radix = topk >= get_radix_topk_threshold() && num_experts <= kMaxExpertsRadixTopk;
   if (!use_radix) {
     // Simple path: no async loader, no persistent grid.
     check_shared_memory_capacity_num_experts(other_shmem, num_experts);
@@ -955,19 +1234,6 @@ void qb_histogram_accumulate(const Tensor raw_scores, const Tensor cutoff, const
       reinterpret_cast<const CompType *>(bin_bounds.data.dptr), num_bins,
       reinterpret_cast<int32_t *>(histogram.data.dptr));
   NVTE_CHECK_CUDA(cudaGetLastError());
-}
-
-// Build the expected routing_map shape for a given NVTERoutingMapFormat.
-//   BYTEMAP   -> [num_tokens, num_experts]
-//   BITMAP_U8 -> [num_tokens, ceil(num_experts/8)]
-static std::vector<size_t> expected_routing_map_shape(int num_tokens, int num_experts,
-                                                      NVTERoutingMapFormat format) {
-  const size_t t = static_cast<size_t>(num_tokens);
-  const size_t e = static_cast<size_t>(num_experts);
-  if (format == NVTE_ROUTING_MAP_FORMAT_BITMAP_U8) {
-    return {t, (e + 7) / 8};
-  }
-  return {t, e};
 }
 
 void fused_topk_with_score_function_forward(const Tensor logits, int num_tokens, int num_experts,
@@ -1219,490 +1485,6 @@ void fused_topk_with_score_function_forward_qb_with_indices(
 #undef QB_ROUTER_FORWARD_WITH_INDICES_LAUNCH
 }
 
-// Backward: grad_probs + intermediate_output + routing_map → grad_logits.
-//
-// Double-buffered cp.async loads all 3 inputs in original types.  Two-pass
-// fused approach (eliminates the comp_buf shmem buffer):
-//   Pass 1 (reduction): accumulate warp-level sums needed by normalization/softmax bwd.
-//   Pass 2 (element-wise): compute per-element gradient and write to global memory.
-//
-// Shmem layout (B = num_buffers, W = warps/block):
-//   grad_raw:  B × E × W × sizeof(DataType) — async-loaded grad
-//   act_buf:   B × E × W × sizeof(CompType) — async-loaded activations
-//   mask_buf:  B × E × W × sizeof(bool)     — async-loaded routing mask
-
-template <typename DataType, NVTERoutingMapFormat RoutingMapFormat, int ScoreFunc>
-__global__ void fused_topk_with_score_function_backward_kernel(
-    const uint8_t *routing_map, const CompType *intermediate_output, const DataType *grad_probs,
-    int num_tokens, int num_experts, int topk, bool use_pre_softmax, float scaling_factor,
-    DataType *grad_logits, int num_buffers) {
-  constexpr bool kIsBitmap = (RoutingMapFormat == NVTE_ROUTING_MAP_FORMAT_BITMAP_U8);
-  /***
-     * Section: Global Variables/Addresses init
-     * - Each warp is responsible for one token, and has own shared memory buffer.
-     *   Then __syncwarp() is used instead of __syncthreads()
-     */
-  int num_token_per_block = blockDim.x / kThreadsPerWarp;
-  int warp_id = threadIdx.x / kThreadsPerWarp;
-  int lane_id = threadIdx.x % kThreadsPerWarp;
-
-  extern __shared__ char shmem_bwd[];
-  char *shmem_ptr = shmem_bwd;
-
-  DataType *grad_shmem_base = reinterpret_cast<DataType *>(shmem_ptr);
-  RawAsyncLoader<DataType> grad_loader(grad_shmem_base, warp_id, num_experts, num_token_per_block,
-                                       num_buffers);
-  shmem_ptr += RawAsyncLoader<DataType>::shmem_bytes(num_experts, num_token_per_block, num_buffers);
-
-  CompType *act_shmem_base = reinterpret_cast<CompType *>(shmem_ptr);
-  RawAsyncLoader<CompType> act_loader(act_shmem_base, warp_id, num_experts, num_token_per_block,
-                                      num_buffers);
-  shmem_ptr += RawAsyncLoader<CompType>::shmem_bytes(num_experts, num_token_per_block, num_buffers);
-
-  uint8_t *mask_shmem_base = reinterpret_cast<uint8_t *>(shmem_ptr);
-  RawAsyncLoader<uint8_t> mask_loader(mask_shmem_base, warp_id, num_experts, num_token_per_block,
-                                      num_buffers);
-
-  /***
-     * Section: Main Loop — persistent grid with double-buffered async load
-     * - Each warp is responsible for one token
-     */
-  int total_round = (num_tokens + num_token_per_block - 1) / num_token_per_block;
-  int first_round = blockIdx.x;
-  if (first_round >= total_round) return;
-
-  // Kick off first async load
-  {
-    int first_token = first_round * num_token_per_block + warp_id;
-    if (first_token < num_tokens) {
-      int pos = first_token * num_experts;
-      grad_loader.load_current(grad_probs + pos, num_experts, lane_id);
-      act_loader.load_current(intermediate_output + pos, num_experts, lane_id);
-      if constexpr (!kIsBitmap) {
-        mask_loader.load_current(routing_map + pos, num_experts, lane_id);
-      }
-    }
-  }
-
-  for (int round = first_round; round < total_round; round += gridDim.x) {
-    int token_idx = round * num_token_per_block + warp_id;
-    if (token_idx >= num_tokens) break;
-    int pos = token_idx * num_experts;
-
-    if (num_buffers == 1 && round != first_round) {
-      grad_loader.load_current(grad_probs + pos, num_experts, lane_id);
-      act_loader.load_current(intermediate_output + pos, num_experts, lane_id);
-      if constexpr (!kIsBitmap) {
-        mask_loader.load_current(routing_map + pos, num_experts, lane_id);
-      }
-    }
-
-    /***
-         * Section: Wait for async load + prefetch next round
-         */
-    grad_loader.wait();
-    act_loader.wait();
-    if constexpr (!kIsBitmap) {
-      mask_loader.wait();
-    }
-
-    DataType *raw_grad = grad_loader.current_buf();
-    CompType *local_act = act_loader.current_buf();
-    uint8_t *local_mask = mask_loader.current_buf();
-    if constexpr (kIsBitmap) {
-      const int bitmap_row_bytes = (num_experts + 7) / 8;
-      const uint8_t *bitmap_row = routing_map + static_cast<size_t>(token_idx) * bitmap_row_bytes;
-      for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
-        local_mask[i] = (bitmap_row[i / 8] >> (i % 8)) & 1u;
-      }
-      __syncwarp();
-    }
-
-    // Prefetch next round only when double-buffered; single-buffer loads above.
-    if (num_buffers > 1) {
-      int next_round = round + gridDim.x;
-      if (next_round < total_round) {
-        int next_token = next_round * num_token_per_block + warp_id;
-        if (next_token < num_tokens) {
-          int next_pos = next_token * num_experts;
-          grad_loader.start_load(grad_probs + next_pos, num_experts, lane_id);
-          act_loader.start_load(intermediate_output + next_pos, num_experts, lane_id);
-          if constexpr (!kIsBitmap) {
-            mask_loader.start_load(routing_map + next_pos, num_experts, lane_id);
-          }
-        }
-      }
-    }
-
-    /***
-         * Section: Pass 1 — Reduction
-         * Accumulate warp-level sums needed by the backward passes:
-         *   sigmoid/sqrtsoftplus (topk>1): sum_act, sum_grad_act for normalization bwd
-         *   softmax:                       sum_output_x_grad = Σ(grad * softmax_output)
-         *
-         * For sqrtsoftplus, intermediate_output stores original logits, so we
-         * recompute sqrtsoftplus(x) on the fly to get the activation value.
-         */
-    CompType sum_act = 0.0f;
-    CompType sum_grad_act = 0.0f;
-    CompType sum_output_x_grad = 0.0f;
-
-    bool need_reduce = ((ScoreFunc == 0 || ScoreFunc == 2) && topk > 1) || (ScoreFunc == 1);
-    if (need_reduce) {
-      for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
-        CompType g = static_cast<CompType>(raw_grad[i]) * scaling_factor;
-        CompType act = local_act[i];
-        bool routed = local_mask[i];
-
-        if constexpr (ScoreFunc == 0) {  // Sigmoid
-          // act = sigmoid output; accumulate over routed experts only
-          if (routed) {
-            sum_act += act;
-            sum_grad_act += g * act;
-          }
-        } else if constexpr (ScoreFunc == 2) {  // Sqrtsoftplus
-          // act = original logit; recompute sqrtsoftplus to get activation
-          if (routed) {
-            CompType v = sqrtsoftplus_scalar(act);
-            sum_act += v;
-            sum_grad_act += g * v;
-          }
-        } else if constexpr (ScoreFunc == 1) {  // Softmax
-          if (!use_pre_softmax) {
-            // Post-softmax: act = softmax output (routed positions only)
-            if (routed) sum_output_x_grad += g * act;
-          } else {
-            // Pre-softmax: act = softmax output (all experts)
-            sum_output_x_grad += (routed ? g : 0.0f) * act;
-          }
-        }
-      }
-      if constexpr (ScoreFunc == 0 || ScoreFunc == 2) {
-        sum_act = warp_allreduce_sum(sum_act);
-        sum_grad_act = warp_allreduce_sum(sum_grad_act);
-      }
-      if constexpr (ScoreFunc == 1) {
-        sum_output_x_grad = warp_allreduce_sum(sum_output_x_grad);
-      }
-    }
-
-    /***
-         * Section: Pass 2 — Element-wise gradient
-         * Compute per-element gradient using the warp-level sums from Pass 1.
-         * Applies backward ops in reverse of forward order:
-         *   1. Backward of scaling_factor (multiply grad by scaling_factor)
-         *   2. Backward of normalization (sigmoid/sqrtsoftplus with topk > 1)
-         *   3. Backward of post-softmax / topk mask
-         *   4. Backward of pre-softmax
-         *   5. Backward of activation (sigmoid / sqrtsoftplus)
-         * Write the grad_logits to the global mem
-         */
-    for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
-      CompType g = static_cast<CompType>(raw_grad[i]) * scaling_factor;
-      CompType act = local_act[i];
-      bool routed = local_mask[i];
-
-      // Sigmoid/Sqrtsoftplus Post-processing bwd when topk > 1 (normalization backward)
-      if constexpr (ScoreFunc == 0 || ScoreFunc == 2) {
-        if (topk > 1) {
-          g = normalize_bwd_scalar(g, routed, sum_act, sum_grad_act);
-        }
-      }
-
-      // Softmax bwd if use_pre_softmax is false (routed subset only)
-      if constexpr (ScoreFunc == 1) {
-        if (!use_pre_softmax) {
-          g = routed ? softmax_bwd_scalar(g, act, sum_output_x_grad) : 0.0f;
-        }
-      }
-
-      // Backward of topk: mask the unselected position in the grad
-      if (!routed) g = 0.0f;
-
-      // Pre-softmax bwd (all experts participate)
-      if constexpr (ScoreFunc == 1) {
-        if (use_pre_softmax) {
-          g = softmax_bwd_scalar(g, act, sum_output_x_grad);
-        }
-      }
-
-      // Sigmoid bwd: dy/dx = y * (1 - y), where y = sigmoid output
-      if constexpr (ScoreFunc == 0) {
-        g = sigmoid_bwd_scalar(g, act);
-        // Sqrtsoftplus bwd: dy/dx = sigmoid(x) / (2 * y), where x = original logit
-      } else if constexpr (ScoreFunc == 2) {
-        g = sqrtsoftplus_bwd_scalar(g, act, sqrtsoftplus_scalar(act));
-      }
-
-      grad_logits[pos + i] = static_cast<DataType>(g);
-    }
-
-    grad_loader.flip();
-    act_loader.flip();
-    mask_loader.flip();
-  }
-}
-
-template <typename DataType, NVTERoutingMapFormat RoutingMapFormat>
-void fused_topk_with_score_function_backward_kernel_launcher(
-    const uint8_t *routing_map, const CompType *intermediate_output, const DataType *grad_probs,
-    int num_tokens, int num_experts, int topk, bool use_pre_softmax, float scaling_factor,
-    int score_function, DataType *grad_logits, cudaStream_t stream) {
-  NVTE_CHECK(num_experts > 0, "num_experts must be positive, got ", num_experts);
-  NVTE_CHECK(topk > 0 && topk <= num_experts, "topk must be in [1, num_experts], got topk=", topk,
-             " num_experts=", num_experts);
-  NVTE_CHECK(static_cast<int64_t>(num_tokens) * num_experts <= INT_MAX,
-             "num_tokens * num_experts exceeds INT_MAX (kernel uses int offsets), got ",
-             static_cast<int64_t>(num_tokens) * num_experts);
-  size_t num_token_per_block = kThreadsPerBlock / kThreadsPerWarp;
-  size_t total_blocks = (num_tokens + num_token_per_block - 1) / num_token_per_block;
-
-  size_t single_buf_shmem =
-      RawAsyncLoader<DataType>::shmem_bytes(num_experts, num_token_per_block, 1) +
-      RawAsyncLoader<CompType>::shmem_bytes(num_experts, num_token_per_block, 1) +
-      RawAsyncLoader<uint8_t>::shmem_bytes(num_experts, num_token_per_block, 1);
-  int num_buffers = choose_num_buffers(single_buf_shmem, 0);
-  size_t shmem_bytes =
-      RawAsyncLoader<DataType>::shmem_bytes(num_experts, num_token_per_block, num_buffers) +
-      RawAsyncLoader<CompType>::shmem_bytes(num_experts, num_token_per_block, num_buffers) +
-      RawAsyncLoader<uint8_t>::shmem_bytes(num_experts, num_token_per_block, num_buffers);
-  check_shared_memory_capacity_num_experts(shmem_bytes, num_experts);
-
-  auto launch = [&](auto kernel) {
-    NVTE_CHECK_CUDA(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_bytes));
-    size_t grid_size = compute_persistent_grid(kernel, kThreadsPerBlock, shmem_bytes, total_blocks);
-    kernel<<<grid_size, kThreadsPerBlock, shmem_bytes, stream>>>(
-        routing_map, intermediate_output, grad_probs, num_tokens, num_experts, topk,
-        use_pre_softmax, scaling_factor, grad_logits, num_buffers);
-    NVTE_CHECK_CUDA(cudaGetLastError());
-  };
-
-  switch (score_function) {
-    case 0:
-      launch(fused_topk_with_score_function_backward_kernel<DataType, RoutingMapFormat, 0>);
-      break;
-    case 1:
-      launch(fused_topk_with_score_function_backward_kernel<DataType, RoutingMapFormat, 1>);
-      break;
-    case 2:
-      launch(fused_topk_with_score_function_backward_kernel<DataType, RoutingMapFormat, 2>);
-      break;
-    default:
-      NVTE_ERROR("Unsupported score_function: " + std::to_string(score_function));
-  }
-}
-
-void fused_topk_with_score_function_backward(const Tensor &routing_map,
-                                             NVTERoutingMapFormat routing_map_format,
-                                             const Tensor &intermediate_output,
-                                             const Tensor &grad_probs, int num_tokens,
-                                             int num_experts, int topk, bool use_pre_softmax,
-                                             float scaling_factor, int score_function,
-                                             Tensor &grad_logits, cudaStream_t stream) {
-  check_routing_map_format(routing_map_format);
-  NVTE_CHECK(num_tokens > 0 && num_experts > 0,
-             "num_tokens and num_experts must be positive; got num_tokens=", num_tokens,
-             ", num_experts=", num_experts);
-  const std::vector<size_t> dense_shape{static_cast<size_t>(num_tokens),
-                                        static_cast<size_t>(num_experts)};
-  NVTE_CHECK(intermediate_output.data.shape == dense_shape,
-             "intermediate_output shape must be [num_tokens, num_experts]=[", num_tokens, ", ",
-             num_experts, "], got ", intermediate_output.data.shape);
-  NVTE_CHECK(grad_probs.data.shape == dense_shape,
-             "grad_probs shape must be [num_tokens, num_experts]=[", num_tokens, ", ", num_experts,
-             "], got ", grad_probs.data.shape);
-  NVTE_CHECK(grad_logits.data.shape == dense_shape,
-             "grad_logits shape must be [num_tokens, num_experts]=[", num_tokens, ", ", num_experts,
-             "], got ", grad_logits.data.shape);
-  const auto routing_map_shape =
-      expected_routing_map_shape(num_tokens, num_experts, routing_map_format);
-  NVTE_CHECK(routing_map.data.shape == routing_map_shape, "routing_map shape mismatch for ",
-             (routing_map_format == NVTE_ROUTING_MAP_FORMAT_BITMAP_U8 ? "BITMAP_U8" : "BYTEMAP"),
-             "; expected ", routing_map_shape, ", got ", routing_map.data.shape);
-#define ROUTER_BACKWARD_DISPATCH(RoutingMapFormatVal)                                         \
-  TE_ROUTER_PROBS_TYPE_SWITCH_ALL(                                                            \
-      grad_logits.data.dtype, DataType,                                                       \
-      fused_topk_with_score_function_backward_kernel_launcher<DataType, RoutingMapFormatVal>( \
-          reinterpret_cast<uint8_t *>(routing_map.data.dptr),                                 \
-          reinterpret_cast<CompType *>(intermediate_output.data.dptr),                        \
-          reinterpret_cast<DataType *>(grad_probs.data.dptr), num_tokens, num_experts, topk,  \
-          use_pre_softmax, scaling_factor, score_function,                                    \
-          reinterpret_cast<DataType *>(grad_logits.data.dptr), stream););
-  if (routing_map_format == NVTE_ROUTING_MAP_FORMAT_BITMAP_U8) {
-    ROUTER_BACKWARD_DISPATCH(NVTE_ROUTING_MAP_FORMAT_BITMAP_U8)
-  } else {
-    ROUTER_BACKWARD_DISPATCH(NVTE_ROUTING_MAP_FORMAT_BYTEMAP)
-  }
-#undef ROUTER_BACKWARD_DISPATCH
-}
-
-template <typename DataType, typename IndexType, int ScoreFunc>
-__global__ void fused_topk_backward_selected_indices_kernel(
-    const IndexType *topk_indices, const CompType *intermediate_output, const DataType *grad_probs,
-    int num_tokens, int num_experts, int topk, bool use_pre_softmax, float scaling_factor,
-    DataType *grad_logits) {
-  int num_token_per_block = blockDim.x / kThreadsPerWarp;
-  int warp_id = threadIdx.x / kThreadsPerWarp;
-  int lane_id = threadIdx.x % kThreadsPerWarp;
-  int total_round = (num_tokens + num_token_per_block - 1) / num_token_per_block;
-
-  for (int round = blockIdx.x; round < total_round; round += gridDim.x) {
-    int token_idx = round * num_token_per_block + warp_id;
-    if (token_idx >= num_tokens) break;
-
-    int pos = token_idx * num_experts;
-    const IndexType *token_topk_indices = topk_indices + token_idx * topk;
-
-    CompType sum_act = 0.0f;
-    CompType sum_grad_act = 0.0f;
-    CompType sum_output_x_grad = 0.0f;
-
-    if (topk > 1 || ScoreFunc == 1) {
-      for (int k = lane_id; k < topk; k += kThreadsPerWarp) {
-        int expert_idx = static_cast<int>(token_topk_indices[k]);
-        CompType g = static_cast<CompType>(grad_probs[pos + expert_idx]) * scaling_factor;
-        CompType act = intermediate_output[pos + expert_idx];
-
-        if constexpr (ScoreFunc == 0) {
-          sum_act += act;
-          sum_grad_act += g * act;
-        } else if constexpr (ScoreFunc == 2) {
-          CompType v = sqrtsoftplus_scalar(act);
-          sum_act += v;
-          sum_grad_act += g * v;
-        } else if constexpr (ScoreFunc == 1) {
-          sum_output_x_grad += g * act;
-        }
-      }
-      if constexpr (ScoreFunc == 0 || ScoreFunc == 2) {
-        sum_act = warp_allreduce_sum(sum_act);
-        sum_grad_act = warp_allreduce_sum(sum_grad_act);
-      } else if constexpr (ScoreFunc == 1) {
-        sum_output_x_grad = warp_allreduce_sum(sum_output_x_grad);
-      }
-    }
-
-    if constexpr (ScoreFunc == 1) {
-      if (use_pre_softmax) {
-        for (int i = lane_id; i < num_experts; i += kThreadsPerWarp) {
-          CompType act = intermediate_output[pos + i];
-          grad_logits[pos + i] =
-              static_cast<DataType>(softmax_bwd_scalar(0.0f, act, sum_output_x_grad));
-        }
-      } else {
-        vec_fill_global(grad_logits + pos, static_cast<DataType>(0.0f), num_experts, lane_id);
-      }
-    } else {
-      vec_fill_global(grad_logits + pos, static_cast<DataType>(0.0f), num_experts, lane_id);
-    }
-    __syncwarp();
-
-    for (int k = lane_id; k < topk; k += kThreadsPerWarp) {
-      int expert_idx = static_cast<int>(token_topk_indices[k]);
-      CompType g = static_cast<CompType>(grad_probs[pos + expert_idx]) * scaling_factor;
-      CompType act = intermediate_output[pos + expert_idx];
-
-      if constexpr (ScoreFunc == 0) {
-        if (topk > 1) {
-          g = normalize_bwd_scalar(g, true, sum_act, sum_grad_act);
-        }
-        g = sigmoid_bwd_scalar(g, act);
-      } else if constexpr (ScoreFunc == 2) {
-        CompType v = sqrtsoftplus_scalar(act);
-        if (topk > 1) {
-          g = normalize_bwd_scalar(g, true, sum_act, sum_grad_act);
-        }
-        g = sqrtsoftplus_bwd_scalar(g, act, v);
-      } else if constexpr (ScoreFunc == 1) {
-        g = softmax_bwd_scalar(g, act, sum_output_x_grad);
-      }
-
-      grad_logits[pos + expert_idx] = static_cast<DataType>(g);
-    }
-  }
-}
-
-template <typename DataType, typename IndexType>
-void fused_topk_with_score_function_backward_with_indices_kernel_launcher(
-    const IndexType *topk_indices, const CompType *intermediate_output, const DataType *grad_probs,
-    int num_tokens, int num_experts, int topk, bool use_pre_softmax, float scaling_factor,
-    int score_function, DataType *grad_logits, cudaStream_t stream) {
-  NVTE_CHECK(num_experts > 0, "num_experts must be positive, got ", num_experts);
-  NVTE_CHECK(topk > 0 && topk <= num_experts, "topk must be in [1, num_experts], got topk=", topk,
-             " num_experts=", num_experts);
-  NVTE_CHECK(static_cast<int64_t>(num_tokens) * num_experts <= INT_MAX,
-             "num_tokens * num_experts exceeds INT_MAX (kernel uses int offsets), got ",
-             static_cast<int64_t>(num_tokens) * num_experts);
-  if constexpr (std::is_same_v<IndexType, int16_t>) {
-    NVTE_CHECK(num_experts <= INT16_MAX, "int16 topk indices require num_experts <= ", INT16_MAX,
-               ", got ", num_experts);
-  }
-  size_t num_token_per_block = kThreadsPerBlock / kThreadsPerWarp;
-  size_t total_blocks = (num_tokens + num_token_per_block - 1) / num_token_per_block;
-
-  auto launch_selected_indices = [&](auto kernel) {
-    size_t grid_size = compute_persistent_grid(kernel, kThreadsPerBlock, 0, total_blocks);
-    kernel<<<grid_size, kThreadsPerBlock, 0, stream>>>(
-        topk_indices, intermediate_output, grad_probs, num_tokens, num_experts, topk,
-        use_pre_softmax, scaling_factor, grad_logits);
-    NVTE_CHECK_CUDA(cudaGetLastError());
-  };
-
-  if (score_function == 0) {
-    launch_selected_indices(fused_topk_backward_selected_indices_kernel<DataType, IndexType, 0>);
-    return;
-  }
-  if (score_function == 2) {
-    launch_selected_indices(fused_topk_backward_selected_indices_kernel<DataType, IndexType, 2>);
-    return;
-  }
-  if (score_function == 1) {
-    launch_selected_indices(fused_topk_backward_selected_indices_kernel<DataType, IndexType, 1>);
-    return;
-  }
-
-  NVTE_ERROR("Unsupported score_function: " + std::to_string(score_function));
-}
-
-void fused_topk_with_score_function_backward_with_indices(
-    const Tensor &topk_indices, const Tensor &intermediate_output, const Tensor &grad_probs,
-    int num_tokens, int num_experts, int topk, bool use_pre_softmax, float scaling_factor,
-    int score_function, Tensor &grad_logits, cudaStream_t stream) {
-  NVTE_CHECK(num_tokens > 0 && num_experts > 0,
-             "num_tokens and num_experts must be positive; got num_tokens=", num_tokens,
-             ", num_experts=", num_experts);
-  NVTE_CHECK(topk > 0 && topk <= num_experts, "topk must be in [1, num_experts], got topk=", topk,
-             " num_experts=", num_experts);
-  const std::vector<size_t> dense_shape{static_cast<size_t>(num_tokens),
-                                        static_cast<size_t>(num_experts)};
-  const std::vector<size_t> indices_shape{static_cast<size_t>(num_tokens),
-                                          static_cast<size_t>(topk)};
-  NVTE_CHECK(topk_indices.data.shape == indices_shape,
-             "topk_indices shape must be [num_tokens, "
-             "topk]=[",
-             num_tokens, ", ", topk, "], got ", topk_indices.data.shape);
-  NVTE_CHECK(intermediate_output.data.shape == dense_shape,
-             "intermediate_output shape must be [num_tokens, num_experts]=[", num_tokens, ", ",
-             num_experts, "], got ", intermediate_output.data.shape);
-  NVTE_CHECK(grad_probs.data.shape == dense_shape,
-             "grad_probs shape must be [num_tokens, num_experts]=[", num_tokens, ", ", num_experts,
-             "], got ", grad_probs.data.shape);
-  NVTE_CHECK(grad_logits.data.shape == dense_shape,
-             "grad_logits shape must be [num_tokens, num_experts]=[", num_tokens, ", ", num_experts,
-             "], got ", grad_logits.data.shape);
-  TE_ROUTER_PROBS_TYPE_SWITCH_ALL(
-      grad_logits.data.dtype, DataType,
-      TE_ROUTER_DENSE_INDEX_TYPE_SWITCH_ALL(
-          topk_indices.data.dtype, IndexType,
-          fused_topk_with_score_function_backward_with_indices_kernel_launcher<DataType, IndexType>(
-              reinterpret_cast<IndexType *>(topk_indices.data.dptr),
-              reinterpret_cast<CompType *>(intermediate_output.data.dptr),
-              reinterpret_cast<DataType *>(grad_probs.data.dptr), num_tokens, num_experts, topk,
-              use_pre_softmax, scaling_factor, score_function,
-              reinterpret_cast<DataType *>(grad_logits.data.dptr), stream);););
-}
-
 }  // namespace fused_router
 }  // namespace transformer_engine
 
@@ -1818,45 +1600,4 @@ void nvte_qb_histogram_accumulate_unchecked(const NVTETensor raw_scores, const N
                                             cudaStream_t stream) {
   NVTE_API_CALL(nvte_qb_histogram_accumulate_unchecked);
   nvte_qb_histogram_accumulate(raw_scores, cutoff, bin_bounds, histogram, stream);
-}
-
-void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_map,
-                                                     NVTERoutingMapFormat routing_map_format,
-                                                     const NVTETensor intermediate_output,
-                                                     const NVTETensor grad_probs, int num_tokens,
-                                                     int num_experts, int topk, int use_pre_softmax,
-                                                     float scaling_factor, int score_function,
-                                                     NVTETensor grad_logits, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward_v2);
-  using namespace transformer_engine;
-  fused_router::fused_topk_with_score_function_backward(
-      *convertNVTETensorCheck(routing_map), routing_map_format,
-      *convertNVTETensorCheck(intermediate_output), *convertNVTETensorCheck(grad_probs), num_tokens,
-      num_experts, topk, static_cast<bool>(use_pre_softmax), scaling_factor, score_function,
-      *convertNVTETensorCheck(grad_logits), stream);
-}
-
-void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
-                                                  const NVTETensor intermediate_output,
-                                                  const NVTETensor grad_probs, int num_tokens,
-                                                  int num_experts, int topk, int use_pre_softmax,
-                                                  float scaling_factor, int score_function,
-                                                  NVTETensor grad_logits, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward);
-  nvte_fused_topk_with_score_function_backward_v2(
-      routing_map, NVTE_ROUTING_MAP_FORMAT_BYTEMAP, intermediate_output, grad_probs, num_tokens,
-      num_experts, topk, use_pre_softmax, scaling_factor, score_function, grad_logits, stream);
-}
-
-void nvte_fused_topk_with_score_function_backward_with_indices(
-    const NVTETensor topk_indices, const NVTETensor intermediate_output,
-    const NVTETensor grad_probs, int num_tokens, int num_experts, int topk, int use_pre_softmax,
-    float scaling_factor, int score_function, NVTETensor grad_logits, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward_with_indices);
-  using namespace transformer_engine;
-  fused_router::fused_topk_with_score_function_backward_with_indices(
-      *convertNVTETensorCheck(topk_indices), *convertNVTETensorCheck(intermediate_output),
-      *convertNVTETensorCheck(grad_probs), num_tokens, num_experts, topk,
-      static_cast<bool>(use_pre_softmax), scaling_factor, score_function,
-      *convertNVTETensorCheck(grad_logits), stream);
 }

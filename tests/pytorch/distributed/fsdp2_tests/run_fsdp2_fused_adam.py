@@ -54,6 +54,8 @@ import transformer_engine.common.recipe
 
 from fsdp2_utils import get_recipe_from_string, save_custom_attrs, restore_custom_attrs
 
+fp8_available, reason_for_no_fp8 = te.is_fp8_available(return_reason=True)
+
 HIDDEN_SIZE = 256
 FFN_HIDDEN_SIZE = 1024
 NUM_ATTENTION_HEADS = 8
@@ -1733,10 +1735,7 @@ def test_fused_adam_hybrid_scale_uniform_across_shards(hybrid_recipe_name):
     ), f"missing hybrid current-scaling directions: {checked}"
 
 
-@pytest.mark.skipif(
-    not te.is_fp8_available(),
-    reason=te.is_fp8_available(return_reason=True)[1],
-)
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_fused_adam_hybrid_identity_fp8_master_weights():
     """FSDP2 + FusedAdam with Hybrid(FP8 current rowwise, Identity columnwise).
 

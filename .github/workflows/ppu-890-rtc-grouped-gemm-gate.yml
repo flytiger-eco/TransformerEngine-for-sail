@@ -1,0 +1,438 @@
+name: ppu-890-rtc-grouped-gemm-gate
+
+# Run both APIs on relevant PRs; regressions over 5% block perf, refactor, and manual runs.
+# Numerical errors, RTC fallback, tile mismatches, and infrastructure failures always block.
+# The paths filter skips unrelated PRs. Do not require this workflow for every PR.
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+    # Keep in sync with SCOPE_PATHS in gate.py, including common build entry points only.
+    paths:
+      - 'transformer_engine/common/gemm/cutlass_grouped_gemm*'
+      - 'transformer_engine/common/gemm/rtc/**'
+      - 'transformer_engine/common/gemm/actlize_overlay/**'
+      - 'transformer_engine/common/gemm/ppu_adaptive_tile.hpp'
+      - 'transformer_engine/common/gemm/cublaslt_grouped_gemm.cu'
+      - 'transformer_engine/common/gemm/config.cpp'
+      - 'transformer_engine/common/gemm/config.h'
+      - 'transformer_engine/common/gemm/te_profiling_interface.h'
+      - 'transformer_engine/common/util/rtc.cpp'
+      - 'transformer_engine/common/util/rtc.h'
+      - 'transformer_engine/common/include/transformer_engine/gemm.h'
+      - 'transformer_engine/common/CMakeLists.txt'
+      - 'transformer_engine/common/common.h'
+      - 'transformer_engine/pytorch/cpp_extensions/gemm.py'
+      - 'transformer_engine/pytorch/csrc/extensions/gemm.cpp'
+      - 'transformer_engine/pytorch/csrc/type_converters.cpp'
+      - 'transformer_engine/pytorch/module/grouped_linear.py'
+      - 'transformer_engine/pytorch/ops/basic/grouped_linear.py'
+      - '3rdparty/actlize'
+      - '3rdparty/actlize/**'
+      - '3rdparty/cudafy-for-sail'
+      - '3rdparty/cudafy-for-sail/**'
+      - 'include/cutlass3/**'
+      - 'include/cutlass3_overlay/**'
+      - 'build_tools/build_ext.py'
+      - 'build_tools/pytorch.py'
+      - 'build_tools/utils.py'
+      - 'setup.py'
+      - 'pyproject.toml'
+      - 'MANIFEST.in'
+      - '.gitmodules'
+      - 'benchmarks/gemm/replay_tag.py'
+      - 'benchmarks/gemm/grouped_gemm_rtc_ci_cases.txt'
+      - 'tests/pytorch/test_grouped*'
+      - 'tests/pytorch/test_rtc_grouped_gemm_ci.py'
+      - 'qa/L0_pytorch_grouped_gemm_rtc/**'
+      - '.github/scripts/rtc_grouped_gemm_gate.py'
+      - '.github/workflows/ppu-890-rtc-grouped-gemm-gate.yml'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Baseline branch for performance comparison (use its merge base with head)'
+        type: string
+        default: 'main'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rtc-grouped-gemm-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: 'pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.0-2.11.0-ubuntu24.04-cuda13.0-py312-20261001'
+  PCCL_URL: 'https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.0/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.0.tar.gz'
+  NAS_OUT: /wl_nas/te-ci/rtc-grouped-gemm/${{ github.run_id }}-${{ github.run_attempt }}
+  POD_OUT: /mnt/wl_nas/te-ci/rtc-grouped-gemm/${{ github.run_id }}-${{ github.run_attempt }}
+  # Wheel reuse: use the ppu-890-build wheel for head and cache base wheels by merge-base SHA.
+  POD_WHEEL_REUSE: /mnt/wl_nas/te-ci/rtc-grouped-gemm/wheels
+  TE_REPO: ${{ github.server_url }}/${{ github.repository }}.git
+
+jobs:
+  gate:
+    name: RTC GroupGemm gate (890P)
+    # Do not run forks on private PPUs with NAS write access; use an in-repository branch.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: k8s-runner-group-cpu-flytiger
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+      report_id: ${{ steps.report_artifact.outputs.artifact-id }}
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The minimal runner lacks pip. Store the tool cache in a writable job temp directory.
+      - name: Set up CPU Python and pip
+        uses: actions/setup-python@v5
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/rtc-python
+        with:
+          python-version: '3.12'
+          update-environment: true
+
+      - name: Validate case mapping and gate logic (CPU)
+        shell: bash
+        env:
+          GATE_DEPS: ${{ runner.temp }}/rtc-gate-deps
+          MPLCONFIGDIR: ${{ runner.temp }}/rtc-matplotlib
+        run: |
+          python3 -m pip --version
+          python3 -m pip install --only-binary=:all: --target "$GATE_DEPS" \
+            pytest==8.2.1 pyyaml==6.0.2 matplotlib==3.10.0 quickjs==1.19.4
+          PYTHONPATH="$GATE_DEPS" python3 -m pytest -q tests/pytorch/test_rtc_grouped_gemm_ci.py
+
+      - name: Determine change scope and gate policy
+        id: scope
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || inputs.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$BASE_REF"
+          git fetch --no-tags origin "$BASE_REF"
+          BASE_SHA=$(git merge-base HEAD FETCH_HEAD)
+          export BASE_SHA
+          python3 - <<'PY'
+          import importlib.util, json, os, subprocess
+          spec = importlib.util.spec_from_file_location('gate', '.github/scripts/rtc_grouped_gemm_gate.py')
+          gate = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gate)
+          base = os.environ['BASE_SHA']
+          head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          changed = subprocess.check_output(['git', 'diff', '--name-only', '--no-renames', base, head], text=True).splitlines()
+          subjects = subprocess.check_output(['git', 'log', '--format=%s', base + '..' + head], text=True)
+          subjects += '\n' + os.environ.get('PR_TITLE', '')
+          manual = os.environ['EVENT_NAME'] == 'workflow_dispatch'
+          labels = json.loads(os.environ.get('PR_LABELS') or '[]') or []
+          policy = gate.policy_for(subjects, labels, manual)
+          run = manual or any(gate.SCOPE.search(path) for path in changed)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'base_sha={base}\nhead_sha={head}\npolicy={policy}\nrun={str(run).lower()}\n')
+          print(f'::notice::RTC GroupGemm: run={run}, policy={policy}, base={base}, head={head}')
+          PY
+
+      - name: Locate ppu-890-build artifacts for optional reuse
+        id: buildwheel
+        if: steps.scope.outputs.run == 'true'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.scope.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The same push triggers both workflows. Build artifacts arrive on NAS in about 15 to 55 minutes.
+          # Pass only the candidate directory here. In the pod, test.sh polls it while building base.
+          # The build writes the commit file last to signal that the head wheel is ready.
+          # On timeout, build head locally. Polling during the base build uses no additional PPU time.
+          # The actions-runner image lacks gh, so use Python and the REST API to look up the build.
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['GITHUB_REPOSITORY']
+          head_sha = os.environ['HEAD_SHA']
+          api = f"https://api.github.com/repos/{repo}/actions/workflows/ppu-build-890.yml/runs?head_sha={head_sha}&per_page=10"
+
+          req = urllib.request.Request(api, headers={
+              'Authorization': f'Bearer {token}',
+              'Accept': 'application/vnd.github+json',
+          })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              runs = json.load(resp)['workflow_runs']
+          pr_runs = [r for r in runs if r['event'] == 'pull_request']
+          run = pr_runs[0] if pr_runs else None
+          if run is None:
+              print('::notice::No ppu-890-build run found yet; the head arm will build locally')
+          elif run['status'] == 'completed':
+              if run['conclusion'] == 'success':
+                  subdir = f"te-ci/{run['id']}-{run['run_attempt']}"
+                  print(f"::notice::ppu-890-build succeeded ({run['id']}-{run['run_attempt']}); reusing wheel: {subdir}")
+                  with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                      output.write(f'subdir={subdir}\n')
+              else:
+                  print(f"::notice::ppu-890-build finished ({run['status']}/{run['conclusion']}); the head arm will build locally")
+          else:
+              # Poll in the pod for up to 60 minutes while the base wheel builds.
+              subdir = f"te-ci/{run['id']}-{run['run_attempt']}"
+              print(f"::notice::ppu-890-build is in progress ({run['status']}); the pod will wait for the wheel: {subdir}")
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  output.write(f'subdir={subdir}\n')
+                  output.write('wait_in_pod=true\n')
+          PY
+
+      - name: Build and benchmark base and head on the same 890P
+        if: steps.scope.outputs.run == 'true'
+        # The publish step enforces the verdict from measurements; dispatch and build failures still need a report.
+        continue-on-error: true
+        uses: flytiger-eco/shared-workflows/cluster-task@main
+        with:
+          image: ${{ env.IMAGE }}
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          host_volumes: /nas_aisw:/nas_aisw,/wl_nas:/mnt/wl_nas
+          nnodes: 0
+          nproc_per_node: 1
+          timeout_minutes: 240
+          command: |
+            set -euo pipefail
+            SDK_INSTALL_DIR="${SDK_INSTALL_DIR:-/usr/local}"
+            if [[ -f "${SDK_INSTALL_DIR}/PPU_SDK/envsetup.sh" ]]; then
+              set +u; source "${SDK_INSTALL_DIR}/PPU_SDK/envsetup.sh"; set -u
+            fi
+            export PCCL_URL='${{ env.PCCL_URL }}'
+            python3 -c 'import os, urllib.request; urllib.request.urlretrieve(os.environ["PCCL_URL"], "/tmp/pccl.tar.gz")'
+            tar zxf /tmp/pccl.tar.gz -C /usr/local
+            set +u; source /usr/local/pccl/envsetup.sh; set -u
+            export CPATH="${NCCL_HOME}/include${CPATH:+:${CPATH}}"
+            OUT='${{ env.POD_OUT }}'
+            mkdir -p "$OUT"
+            SRC=$(mktemp -d /tmp/te-rtc-source.XXXXXX)
+            git -C "$SRC" init -q
+            git -C "$SRC" remote add origin '${{ env.TE_REPO }}'
+            git -C "$SRC" fetch --no-tags origin '${{ steps.scope.outputs.head_sha }}' '${{ steps.scope.outputs.base_sha }}'
+            git -C "$SRC" checkout --detach '${{ steps.scope.outputs.head_sha }}'
+            # Wait for a ppu-890-build wheel for the same head SHA and copy it to the reuse directory.
+            # A successful copy skips the head build. Wait in a background subshell while base builds.
+            # Concurrent NAS cleanup can interrupt the copy; the gate does not own the build artifacts.
+            # Discard a partial copy and build locally so this optional optimization cannot break the gate.
+            REUSE='${{ env.POD_WHEEL_REUSE }}'
+            BUILD_SUBDIR='${{ steps.buildwheel.outputs.subdir }}'
+            HEAD_WAIT_LOG="$OUT/head-wait.log"
+            if [[ -n "${BUILD_SUBDIR}" ]]; then
+              (
+                SRC_DIR="/mnt/wl_nas/${BUILD_SUBDIR}"
+                HEAD_SHA='${{ steps.scope.outputs.head_sha }}'
+                DEST="$REUSE/build-$HEAD_SHA"
+                # Do not replace a valid published cache; other jobs may be reading it. An existing directory is a hit.
+                if [[ -d "$DEST" ]]; then
+                  echo "[RTC CI] Wheel reuse directory already exists; leaving it unchanged: $DEST"
+                  exit 0
+                fi
+                # A matching commit file means the build is complete; the build writes this file last.
+                if [[ -f "$SRC_DIR/commit" ]] && grep -qx "$HEAD_SHA" "$SRC_DIR/commit" \
+                   && ls "$SRC_DIR"/transformer_engine*.whl >/dev/null 2>&1; then
+                  : # Build is complete; copy the wheel now.
+                else
+                  # Poll for the commit file while the base build runs, without allocating extra resources.
+                  WAIT_SECONDS=$((60 * 60))
+                  POLL_INTERVAL=30
+                  FOUND=""
+                  while (( SECONDS < WAIT_SECONDS )); do
+                    if [[ -f "$SRC_DIR/commit" ]] && grep -qx "$HEAD_SHA" "$SRC_DIR/commit" \
+                       && ls "$SRC_DIR"/transformer_engine*.whl >/dev/null 2>&1; then
+                      FOUND=1
+                      break
+                    fi
+                    if [[ ! -d "$SRC_DIR" ]]; then
+                      echo "[RTC CI] Build artifact directory disappeared (failure or cleanup); the head arm will build locally"
+                      exit 0
+                    fi
+                    sleep "$POLL_INTERVAL"
+                  done
+                  if [[ -z "${FOUND}" ]]; then
+                    echo "[RTC CI] Timed out after 60 minutes waiting for the ppu-890-build wheel; the head arm will build locally"
+                    exit 0
+                  fi
+                fi
+                # Copy, verify, and publish atomically. Any failure falls back to a local build.
+                STAGE=""
+                if mkdir -p "$REUSE"; then
+                  STAGE=$(mktemp -d "$REUSE/.staging-XXXXXX" 2>/dev/null) || STAGE=""
+                fi
+                if [[ -n "$STAGE" ]] && cp -a "$SRC_DIR/." "$STAGE/" \
+                   && [[ -f "$STAGE/commit" ]] && grep -qx "$HEAD_SHA" "$STAGE/commit" \
+                   && ls "$STAGE"/transformer_engine*.whl >/dev/null 2>&1; then
+                  if [[ -d "$DEST" ]]; then
+                    echo "[RTC CI] Wheel reuse directory already exists; leaving it unchanged: $DEST"
+                  else
+                    mv "$STAGE" "$DEST" \
+                      && echo "[RTC CI] ppu-890-build wheel ready for reuse: $DEST" \
+                      || echo "[RTC CI] warning: Failed to publish the wheel reuse directory; the head arm will build locally"
+                  fi
+                else
+                  echo "[RTC CI] Failed to create, stage, copy, or verify the reuse directory; the head arm will build locally"
+                fi
+                [[ -n "$STAGE" ]] && rm -rf "$STAGE" 2>/dev/null || true
+              ) >> "$HEAD_WAIT_LOG" 2>&1 &
+              echo $! > "$OUT/.head-wait.pid"
+            fi
+            bash "$SRC/qa/L0_pytorch_grouped_gemm_rtc/test.sh" "$SRC" \
+              '${{ steps.scope.outputs.base_sha }}' "$OUT" "$REUSE" 2>&1 | tee "$OUT/campaign.log"
+
+      - name: Evaluate results and generate report
+        if: always() && steps.scope.outputs.run == 'true'
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.scope.outputs.head_sha }}
+          POLICY: ${{ steps.scope.outputs.policy }}
+          REPORT_OUT: ${{ runner.temp }}/rtc-grouped-gemm-report
+          PYTHONPATH: ${{ runner.temp }}/rtc-gate-deps
+          MPLCONFIGDIR: ${{ runner.temp }}/rtc-matplotlib
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 .github/scripts/rtc_grouped_gemm_gate.py report --input "$NAS_OUT" --output "$REPORT_OUT" \
+            --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --policy "$POLICY" \
+            --sweeps 4 --tolerance 0.05 --plot || rc=$?
+          cat "$REPORT_OUT/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload standalone report for the publish job
+        id: report_artifact
+        if: always() && steps.scope.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: te-rtc-grouped-gemm-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rtc-grouped-gemm-report/gate.*
+          if-no-files-found: error
+
+      - name: Upload per-case results and build logs
+        if: always() && steps.scope.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: te-rtc-grouped-gemm-890P-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rtc-grouped-gemm-report/gate.*
+            ${{ env.NAS_OUT }}/*.log
+            ${{ env.NAS_OUT }}/base-compatibility.*
+            ${{ env.NAS_OUT }}/base/**/*.json
+            ${{ env.NAS_OUT }}/base/**/*.log
+            ${{ env.NAS_OUT }}/head/**/*.json
+            ${{ env.NAS_OUT }}/head/**/*.log
+          if-no-files-found: error
+
+  # Only the publish job gets write access. It reads this run's report without checking out or running PR code.
+  publish:
+    name: Publish RTC chart and PR comment
+    needs: gate
+    if: always() && !cancelled() && needs.gate.outputs.run == 'true' && needs.gate.outputs.report_id != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: k8s-runner-group-cpu-flytiger
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.gate.outputs.report_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/rtc-grouped-gemm-report
+
+      - name: Publish chart to ci-reports and update PR comment
+        uses: actions/github-script@v7
+        env:
+          REPORT_OUT: ${{ runner.temp }}/rtc-grouped-gemm-report
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const fs = require('fs');
+            const dir = process.env.REPORT_OUT;
+            // The Kubernetes container hook may not mount the event file, so pass the PR number explicitly.
+            const rawPrNumber = process.env.PR_NUMBER || '';
+            const prNumber = Number(rawPrNumber);
+            if (!/^[1-9]\d*$/.test(rawPrNumber) || !Number.isSafeInteger(prNumber)) {
+              throw new Error('PR_NUMBER is missing or invalid; refusing to publish to the wrong PR path');
+            }
+            const marker = '<!-- te-rtc-grouped-gemm-gate:ZW-M890P -->';
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const report = fs.readFileSync(dir + '/gate.md', 'utf8');
+            let image = '';
+            try {
+              const png = fs.readFileSync(dir + '/gate.png');
+              if (png.length > 5 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+                throw new Error('Chart is not a valid PNG or exceeds 5 MiB');
+              }
+              const branch = 'ci-reports';
+              const imagePath = `rtc-grouped-gemm/pr-${prNumber}/run-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}/gate.png`;
+              const blob = await github.rest.git.createBlob({
+                ...context.repo, content: png.toString('base64'), encoding: 'base64'
+              });
+              let published = false;
+              // Concurrent PRs may update this branch. Use fast-forward updates and retry with the latest parent.
+              for (let attempt = 0; attempt < 5 && !published; attempt++) {
+                let parent = null;
+                let baseTree;
+                try {
+                  const ref = await github.rest.git.getRef({...context.repo, ref: `heads/${branch}`});
+                  parent = ref.data.object.sha;
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+                if (parent) {
+                  // Read the full tree of an existing branch; a failed lookup does not mean the branch is empty.
+                  const previous = await github.rest.git.getCommit({...context.repo, commit_sha: parent});
+                  baseTree = previous.data.tree.sha;
+                }
+                const tree = await github.rest.git.createTree({
+                  ...context.repo, ...(baseTree ? {base_tree: baseTree} : {}),
+                  tree: [{path: imagePath, mode: '100644', type: 'blob', sha: blob.data.sha}]
+                });
+                const commit = await github.rest.git.createCommit({
+                  ...context.repo, message: `RTC GroupGemm report: PR #${prNumber}, run ${context.runId}`,
+                  tree: tree.data.sha, parents: parent ? [parent] : []
+                });
+                try {
+                  if (parent) {
+                    await github.rest.git.updateRef({...context.repo, ref: `heads/${branch}`, sha: commit.data.sha, force: false});
+                  } else {
+                    await github.rest.git.createRef({...context.repo, ref: `refs/heads/${branch}`, sha: commit.data.sha});
+                  }
+                  const imageUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/raw/${commit.data.sha}/${imagePath}`;
+                  image = `\n![RTC GroupGemm device and end-to-end latency chart](${imageUrl})\n`;
+                  published = true;
+                } catch (error) {
+                  if (![409, 422].includes(error.status) || attempt === 4) throw error;
+                }
+              }
+            } catch (error) {
+              // Image publication errors do not change the verdict; the text report and artifacts remain available.
+              core.warning(`Chart publication failed: ${error.message}`);
+              image = '\nCould not embed the chart. See the results below, or download the chart (if generated) and logs from the run artifacts.\n';
+            }
+            const body = marker + '\n' + image + report.slice(0, 60000) + '\nWorkflow run: ' + url;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: prNumber, per_page: 100
+            });
+            const existing = comments.find(c => c.user.login === 'github-actions[bot]' && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
+            } else {
+              await github.rest.issues.createComment({...context.repo, issue_number: prNumber, body});
+            }
