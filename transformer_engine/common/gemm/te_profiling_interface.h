@@ -264,7 +264,7 @@ class TeProfilingInterface {
       }
 #ifdef NVTE_ENABLE_HGTX
       if (use_hgtx_) {
-        hgtxEventAttributes_t eventAttrib = {0};
+        hgtxEventAttributes_t eventAttrib{};
         eventAttrib.version = HGTX_VERSION;
         eventAttrib.size = HGTX_EVENT_ATTRIB_STRUCT_SIZE;
         eventAttrib.messageType = HGTX_MESSAGE_TYPE_ASCII;
@@ -346,7 +346,7 @@ class TeProfilingInterface {
     }
 #ifdef NVTE_ENABLE_HGTX
     if (use_hgtx_) {
-      hgtxEventAttributes_t eventAttrib = {0};
+      hgtxEventAttributes_t eventAttrib{};
       eventAttrib.version = HGTX_VERSION;
       eventAttrib.size = HGTX_EVENT_ATTRIB_STRUCT_SIZE;
       eventAttrib.messageType = HGTX_MESSAGE_TYPE_ASCII;
