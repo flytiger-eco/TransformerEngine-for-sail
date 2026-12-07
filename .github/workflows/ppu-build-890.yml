@@ -32,10 +32,12 @@ env:
 
   TEST_SETUP: |
     # Check out the build commit for the test scripts and install the wheel from this run.
+    : "${ARTIFACT_DIR:?Missing artifact directory from the build job}"
+    BUILD_COMMIT="$(cat "${ARTIFACT_DIR}/commit")"
     git init -q TransformerEngine-for-sail
     cd TransformerEngine-for-sail
     git remote add origin "${TE_REPO}"
-    git fetch -q --depth=1 origin "$(cat "${ARTIFACT_DIR}/commit")"
+    git fetch -q --depth=1 origin "${BUILD_COMMIT}"
     git checkout -q FETCH_HEAD
 
     # The image ships packaging==21.3, which is too old when wheel dependencies build from source.
@@ -52,6 +54,14 @@ env:
   SMOKE_TEST: |
     set -x
     : ${NVTE_TEST_NVINSPECT_FEATURE_DIRS:=$TE_PATH/transformer_engine/debug/features}
+
+    # PPU SM89/cuDNN 8.9.5 不支持 MXFP8 attention 和 fused attention。
+    # 排除直接调用或强制启用 fused 的测试，保留 FlashAttention/unfused 正确性测试。
+    export NVTE_FUSED_ATTN=0
+    TEST_FILTER="not mxfp8 and not fused_attn and not cudnn_attention"
+    TEST_FILTER="$TEST_FILTER and not mha_fp8_vs_f16 and not dpa_fp8_vs_f16"
+    TEST_FILTER="$TEST_FILTER and not dpa_softcap_zero_backend_selection"
+    export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-k '$TEST_FILTER'"
 
     RET=0
     FAILED_CASES=""
@@ -121,6 +131,8 @@ env:
 jobs:
   build:
     runs-on: k8s-runner-group-cpu-flytiger
+    outputs:
+      artifact_dir: ${{ steps.artifacts.outputs.artifact_dir }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     steps:
@@ -145,11 +157,16 @@ jobs:
           path: /wl_nas/te-ci/${{ github.run_id }}-${{ github.run_attempt }}/*.whl
           if-no-files-found: error
           compression-level: 0
+      - name: "Record build artifact directory"
+        id: artifacts
+        run: echo "artifact_dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
 
   # Run smoke tests as a regular pull_request job so the result appears in PR Checks.
   # Also run them on schedule and workflow_dispatch, as the old workflow_run consumer did.
   smoke:
     needs: build
+    env:
+      ARTIFACT_DIR: ${{ needs.build.outputs.artifact_dir }}
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
