@@ -420,7 +420,51 @@ and requested gradients against TE's all-to-all transport. Timing JSON reports
 rank-max forward, backward and total CUDA-event samples and medians. The
 reader also accepts previously captured v1 manifests and their original shards.
 
-For multi-node EP16 replay, use one torchrun agent on each of two eight-PPU
-hosts in the same ICN fabric. Use the same PyTorch build on both hosts and
-set `NVTE_MOE_EP16_FUSED=1`. Supply the route capture collected from all hosts
-with `--profile-ep16-path` to record the fused path used by each rank.
+For the Qwen EP16 training capture, start one torchrun agent on each of two
+eight-PPU hosts in the same ICN fabric. Use the same PyTorch build on both
+hosts. Set `NODE_RANK` to 0 and 1 respectively and `MASTER_ADDR` to the
+first host's reachable address. The opt-in uses cross-host CUDA symmetric
+memory for expert inputs and output slots.
+
+```bash
+export NVTE_MOE_EP16_FUSED=1
+torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  benchmarks/gemm/replay_mega_moe.py \
+  qa/L0_pytorch_mega_moe_rtc/tags/qwen35-ep16-r5-call0.tags \
+  --profile-ep16-path --output qwen-ep16.json
+# Run on rank zero's host after torchrun exits.
+python qa/L0_pytorch_mega_moe_rtc/verify_ep16.py qwen-ep16.json
+```
+
+The two-node Qwen CI job measures merge-base MegaMoE, PR MegaMoE and DeepEP with TE RTC
+GroupGEMM on the same 16 PPUs and route capture. The second sweep reverses their order.
+The baseline uses the path selected by its own wheel. The report records how many
+baseline ranks executed all-to-all in each direction.
+Each backend runs five warmups and twenty timed replays per sweep. The PR report
+includes single-layer forward, backward and total latency, plus a chart for the
+six kernel stages using the same profiling convention as the single-node gate.
+The `qwen-ep16-rank-paths` artifact contains the timing samples, rank-path
+verification and plotted data.
+
+The single-node 890P gate replays Megatron EP8, DeepSeek-V4.1 calls 0 and 1,
+and Qwen35B-A3B call 3. It runs each BF16 distributed tag through merge-base MegaMoE, PR MegaMoE, and DeepEP intranode dispatch/combine with
+the PR wheel's RTC grouped GEMMs. The second sweep reverses the three-way order.
+The four middle arms of each single-node case share one PR-wheel process group.
+Each arm restores the capture and seed, checks the reference, and performs its own warmup and timing.
+Use `--backend deepep` on the same replay command to measure DeepEP separately.
+For a source with zero tokens, its DeepEP adapter pads one all-dropped row and
+trims the result. This padding is timed and sends no expert rows.
+The Actions job summary and the artifact's `comparison.md` list forward,
+backward and total latency in milliseconds. Each `stages-<case>.png` plots all three implementations across six kernel stages.
+The report records the merge-base SHA and shows both baseline / PR and DeepEP / PR latency ratios.
+Each profiling step repeats the same captured invocation four times. Stage values sum
+rank-local kernel durations, take the maximum across ranks, then average three steps.
+The raw reports include matched device kernel names for each stage. DeepEP / PR above 1 means PR
+MegaMoE is faster. The 5% regression check compares MegaMoE head with base. The checked-in Megatron example has 64 experts, H=3584,
+I=3072 and eight source tags. To add a model case, place its `.tags` under
+`qa/L0_pytorch_mega_moe_rtc/tags/` or `MEGA_MOE_CI_CAPTURES` (default
+`/mnt/wl_nas/te-ci/mega-moe/captures`) and add a line with EP size, filename,
+call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
+block the job. Manual and perf/refactor runs also enforce a 5% total latency
+regression threshold.
