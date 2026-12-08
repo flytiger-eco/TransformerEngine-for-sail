@@ -26,6 +26,7 @@ from .misc import (
     jax_dtype_to_te_dtype,
     te_dtype_to_jax_dtype,
     NamedSharding,
+    get_cudnn_version,
 )
 from .quantization import quantize, AmaxScope
 from ..sharding import (
@@ -82,6 +83,16 @@ def is_norm_zero_centered_gamma_in_weight_dtype(scaling_mode: ScalingMode) -> bo
         # Remove this when TE supports gamma += 1.0 in weight dtype
         return False
     return int(os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", "0")) == 1
+
+
+FUSED_MXFP8_NORM_CUDNN_MIN_VERSION = (9, 10, 0)
+
+
+def _needs_unfused_mxfp8_norm(scaling_mode: ScalingMode) -> bool:
+    return (
+        scaling_mode == ScalingMode.MXFP8_1D_SCALING
+        and get_cudnn_version() < FUSED_MXFP8_NORM_CUDNN_MIN_VERSION
+    )
 
 
 class NormFwdPrimitive(BasePrimitive):
@@ -1129,11 +1140,13 @@ def layernorm_fwd(
         )
         return NoScaleTensor(data=output, amax=updated_amax), mu, rsigma
 
+    unfused_mxfp8 = _needs_unfused_mxfp8_norm(quantizer.scaling_mode)
     if (
         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
         or quantizer.scaling_mode.is_nvfp4_scaling
+        or unfused_mxfp8
     ):
-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
+        # Normalize in higher precision before quantizing when fusion is unavailable.
         out, mu, rsigma = layernorm_fwd(
             x=x,
             gamma=gamma,
@@ -1143,7 +1156,7 @@ def layernorm_fwd(
             quantizer=None,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
-            output_amax_when_no_scaling=True,
+            output_amax_when_no_scaling=not unfused_mxfp8,
             mesh_resource=mesh_resource,
         )
         out = quantize(
@@ -1370,11 +1383,13 @@ def rmsnorm_fwd(
         )
         return NoScaleTensor(data=output, amax=updated_amax), rsigma
 
+    unfused_mxfp8 = _needs_unfused_mxfp8_norm(quantizer.scaling_mode)
     if (
         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
         or quantizer.scaling_mode.is_nvfp4_scaling
+        or unfused_mxfp8
     ):
-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
+        # Normalize in higher precision before quantizing when fusion is unavailable.
         out, rsigma = rmsnorm_fwd(
             x=x,
             gamma=gamma,
@@ -1383,7 +1398,7 @@ def rmsnorm_fwd(
             quantizer=None,
             amax_scope=amax_scope,
             transpose_batch_sequence=transpose_batch_sequence,
-            output_amax_when_no_scaling=True,
+            output_amax_when_no_scaling=not unfused_mxfp8,
             mesh_resource=mesh_resource,
         )
         out = quantize(

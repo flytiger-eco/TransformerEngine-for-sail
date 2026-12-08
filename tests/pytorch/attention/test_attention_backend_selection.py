@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from packaging.version import Version as PkgVersion
-from transformer_engine.common import recipe
+from transformer_engine.common import check_cudnn_version, recipe
+from transformer_engine.common.cudnn.attention import (
+    AttentionGraphSpec,
+    AttentionOptions,
+    build_attention_graph,
+)
+from transformer_engine.common.cudnn.graph import TensorSpec, UnsupportedGraph
 
 from transformer_engine.pytorch import DotProductAttention
 from transformer_engine.pytorch.attention.dot_product_attention import (
@@ -18,6 +24,42 @@ from transformer_engine.pytorch.attention.dot_product_attention import (
     dot_product_attention as dpa_module,
     utils as dpa_utils,
 )
+
+
+@pytest.mark.parametrize("version", (8905, 90000, 91200))
+def test_cudnn_minimum_accepts_supported_versions(version):
+    check_cudnn_version(version)
+
+
+def test_cudnn_minimum_rejects_8_9_4():
+    with pytest.raises(RuntimeError, match=r"requires cuDNN 8\.9\.5 .*runtime is 8\.9\.4"):
+        check_cudnn_version(8904)
+
+
+@pytest.mark.parametrize(
+    "options,ragged,reason",
+    [
+        (AttentionOptions(), True, r"requires cuDNN 9\.6\.0"),
+        (AttentionOptions(left_bound=128), False, "sliding window"),
+        (AttentionOptions(right_bound=128), False, "sliding window"),
+        (AttentionOptions(backward=True, deterministic=True), False, "Deterministic"),
+    ],
+)
+def test_cudnn_8_9_5_rejects_unsupported_attention_graphs(options, ragged, reason):
+    """Reject unsupported configurations before constructing a graph."""
+    tensors = {
+        "q": TensorSpec(
+            (1, 1, 128, 64),
+            (8192, 8192, 64, 1),
+            "HALF",
+            ragged_offset="r" if ragged else "",
+        )
+    }
+    frontend = SimpleNamespace(backend_version=lambda: 8905)
+    graph = Mock()
+    with pytest.raises(UnsupportedGraph, match=reason):
+        build_attention_graph(frontend, graph, AttentionGraphSpec.from_dict(options, tensors))
+    assert not graph.mock_calls
 
 
 @pytest.fixture(autouse=True)

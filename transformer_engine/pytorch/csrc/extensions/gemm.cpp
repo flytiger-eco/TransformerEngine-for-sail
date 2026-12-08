@@ -6,10 +6,12 @@
 
 #include <pybind11/pybind11.h>
 
+#include <climits>
+#include <cstdint>
 #include <optional>
-#include <string>
 
 #include "../extensions.h"
+#include "common/common.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/system.h"
 #include "pybind.h"
@@ -46,6 +48,54 @@ bool needs_fp8_block_scaling_emulation(const std::vector<NVTEScalingMode>& modes
   return any;
 }
 
+// Dense operands only need their rowwise descriptor. After a quantized operand,
+// replace the wrapper as well so its scale and columnwise state cannot leak.
+struct GroupedGemmHostScratch {
+  struct QuantizedInputs {
+    bool a = false, b = false;
+  };
+  std::vector<transformer_engine::TensorWrapper> a, b, d;
+  std::vector<NVTETensor> a_v, b_v, d_v;
+  std::vector<QuantizedInputs> quantized;
+
+  void resize(size_t count) {
+    a.resize(count);
+    b.resize(count);
+    d.resize(count);
+    a_v.resize(count);
+    b_v.resize(count);
+    d_v.resize(count);
+    quantized.resize(count);
+  }
+};
+
+// True for ordinary torch tensors, including nn.Parameter. Quantized tensor
+// subclasses are excluded: their descriptors carry per-call scale pointers.
+inline bool is_plain_torch_tensor(py::handle tensor) {
+  PyObject* obj = tensor.ptr();
+  if (!THPVariable_Check(obj)) {
+    return false;
+  }
+  using namespace transformer_engine::pytorch::detail;
+  return !(IsFloat8Tensor(obj) || IsMXFP8Tensor(obj) || IsFloat8BlockwiseQTensor(obj) ||
+           IsNVFP4Tensor(obj) || IsMXFP4Tensor(obj));
+}
+
+void check_discrete_grouped_tensor(py::handle value, const char* name) {
+  if (!is_plain_torch_tensor(value)) return;
+  const auto tensor = py::cast<at::Tensor>(value);
+  NVTE_CHECK(!tensor.is_quantized() && tensor.is_cuda() && tensor.is_contiguous() && tensor.dim() == 2 &&
+                 tensor.get_device() == at::cuda::current_device(),
+             "Grouped GEMM ", name, " must be a contiguous CUDA matrix on the current device.");
+}
+
+void check_grouped_bias_scale(const at::Tensor& scale) {
+  NVTE_CHECK(scale.is_cuda() && scale.is_contiguous() && scale.dim() == 1 &&
+                 scale.scalar_type() == at::kFloat &&
+                 scale.get_device() == at::cuda::current_device(),
+             "Grouped bias scale must be a contiguous CUDA float32 vector on the current device.");
+}
+
 }  // namespace
 
 namespace transformer_engine::pytorch {
@@ -56,10 +106,11 @@ bool is_low_precision(const DType type) {
   return type == DType::kFloat8E4M3 || type == DType::kFloat8E5M2;
 }
 
-std::vector<size_t> getGemmOutputShape(const NVTEShape& A_shape, const bool transa,
-                                       const NVTEShape& B_shape, const bool transb,
-                                       size_t tp_size = 1, size_t tp_dim = 0) {
+Shape getGemmOutputShape(const NVTEShape& A_shape, const bool transa, const NVTEShape& B_shape,
+                         const bool transb, size_t tp_size = 1, size_t tp_dim = 0) {
   // Flatten outer dims to get 2D matrices
+  NVTE_CHECK(A_shape.ndim >= 1, "Tensor A needs to have at least 1 dimension");
+  NVTE_CHECK(B_shape.ndim >= 1, "Tensor B needs to have at least 1 dimension");
   const auto [A0, A1] = get_2d_dims(A_shape);
   const auto [B0, B1] = get_2d_dims(B_shape);
 
@@ -67,44 +118,22 @@ std::vector<size_t> getGemmOutputShape(const NVTEShape& A_shape, const bool tran
   NVTE_CHECK((transa ? A1 : A0) == (transb ? B0 : B1), "Invalid matrix dimensions for GEMM (A=(",
              A0, ",", A1, "), transa=", transa, ", B=(", B0, ",", B1, "), transb=", transb, ")");
 
-  // Construct output dims
-  std::vector<size_t> ret;
-  if (transb) {
-    ret.emplace_back(B1);
-  } else {
-    // Unflatten B0
-    for (size_t i = 0; i < B_shape.ndim - 1; ++i) {
-      ret.emplace_back(B_shape.data[i]);
-    }
-  }
-  if (transa) {
-    ret.emplace_back(A0);
-  } else {
-    ret.emplace_back(A1);
-  }
+  Shape ret = transb ? Shape{B1, 0} : Shape(B_shape);
+  ret.back() = transa ? A0 : A1;
 
   // Correct output dims for comm+GEMM overlap if needed
   if (tp_size > 1) {
     if (tp_dim == 0) {
       // Outer dim is sharded, comm+GEMM overlap would need to do all-gather
-      ret[0] *= tp_size;
+      ret.front() *= tp_size;
     } else {
       // Inner dim is sharded, comm+GEMM overlap would need to do reduce-scatter
-      NVTE_CHECK(ret[0] % tp_size == 0,
+      NVTE_CHECK(ret.front() % tp_size == 0,
                  "First output dimension must be divisible by tensor parallel size");
-      ret[0] /= tp_size;
+      ret.front() /= tp_size;
     }
   }
   return ret;
-}
-
-bool checkGemmShape(const std::vector<size_t>& expected, const NVTEShape& actual,
-                    size_t tp_size = 1, size_t tp_dim = 0) {
-  if (expected.size() != actual.ndim) return false;
-  for (size_t i = 0; i < expected.size(); ++i) {
-    if (expected[i] != actual.data[i]) return false;
-  }
-  return true;
 }
 
 struct GroupedGemmConfig {
@@ -119,6 +148,16 @@ GroupedGemmConfig prepare_grouped_gemm_config(at::Tensor alpha, at::Tensor beta,
                                               at::Tensor workspace_setup,
                                               at::Tensor workspace_cublas, size_t num_tensors,
                                               int math_sm_count, bool use_split_accumulator) {
+  auto check_buffer = [](const at::Tensor& tensor, at::ScalarType dtype, const char* name) {
+    NVTE_CHECK(tensor.is_cuda() && tensor.is_contiguous() && tensor.scalar_type() == dtype &&
+                   tensor.get_device() == at::cuda::current_device(),
+               "Grouped GEMM ", name,
+               " must be contiguous CUDA storage of the required dtype on the current device.");
+  };
+  check_buffer(alpha, at::kFloat, "alpha");
+  check_buffer(beta, at::kFloat, "beta");
+  check_buffer(workspace_setup, at::kByte, "workspace_setup");
+  check_buffer(workspace_cublas, at::kByte, "workspace_cublas");
   const bool per_group = (alpha.numel() == static_cast<int64_t>(num_tensors));
   const bool scalar = (alpha.numel() == 1);
   NVTE_CHECK(per_group || scalar, "Grouped GEMM expects alpha to have 1 or num_tensors (",
@@ -210,8 +249,9 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                  overlap_tp_size, ") for reduce-scatter overlap");
     }
   }
-  const auto D_shape =
+  const auto expected_shape =
       detail::getGemmOutputShape(A_shape, transa, B_shape, transb, tp_size, tp_dim);
+  const auto D_shape = static_cast<std::vector<size_t>>(expected_shape);
 
   // Check scaling factors
   if (accumulate) {
@@ -251,7 +291,7 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
     std::tie(D_tensor, D) = createOutputTensor(D_shape, output_dtype, quantizer);
   } else {
     std::tie(D_tensor, D) = convert_quantizer(quantizer)->convert_and_update_tensor(D);
-    NVTE_CHECK(detail::checkGemmShape(D_shape, D_tensor.shape()),
+    NVTE_CHECK(Shape(D_tensor.shape()) == expected_shape,
                "GEMM output has invalid dims (expected ", std::to_string(D_shape), ", got ",
                std::to_string(D_tensor.shape()), ")");
     if (out_dtype) {
@@ -709,7 +749,7 @@ void te_atomic_gemm(at::Tensor A, at::Tensor A_scale_inverse, DType A_type,
 }
 
 std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
-    std::vector<py::handle> A, bool transa, std::vector<py::handle> B, bool transb,
+    std::vector<py::handle> A, bool transa, py::handle B, bool transb,
     std::optional<std::vector<at::Tensor>> D, DType D_type, std::vector<int64_t> m_splits,
     std::vector<at::Tensor> bias, DType bias_type, bool single_output,
     std::vector<at::Tensor> pre_gelu_out, bool grad, std::vector<at::Tensor> workspace,
@@ -718,93 +758,193 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     NVTE_ERROR("not implemented, D should be allocated for single output case.");
   }
 
-  // Ensure that cublasLt handle is created on the correct device,
-  // overriding torch.cuda.set_device calls from user side.
-  // Assumes all tensors passed are on the same device.
-  at::cuda::CUDAGuard device_guard(workspace[0].device());
-
-  void* output_data_ptr = nullptr;
-  if (single_output) {
-    output_data_ptr = (*D)[0].data_ptr();
+  NVTE_CHECK(!workspace.empty() &&
+                 workspace.size() >= static_cast<size_t>(nvte_get_num_compute_streams()),
+             "Grouped GEMM requires a workspace for every compute stream.");
+  const auto device = workspace[0].device();
+  for (const auto& ws : workspace) {
+    NVTE_CHECK(ws.is_cuda() && ws.device() == device && ws.dim() == 1 &&
+                   ws.is_contiguous() && ws.scalar_type() == at::kByte,
+               "Grouped GEMM workspace must be contiguous CUDA uint8 vectors on one device.");
+    NVTE_CHECK(workspaceSize <= static_cast<size_t>(ws.numel()),
+               "Grouped GEMM workspaceSize exceeds workspace capacity.");
   }
+  NVTE_CHECK(bias.size() == A.size() && pre_gelu_out.size() == A.size(),
+             "Grouped GEMM requires one bias and pre_gelu_out entry per group.");
+  NVTE_CHECK(!D.has_value() || D->size() == (single_output ? 1 : A.size()),
+             "Grouped GEMM has an invalid number of D tensors.");
 
+  // Pin cuBLAS to the workspace device, after validating the entire workspace list.
+  at::cuda::CUDAGuard device_guard(device);
   const auto none = py::none();
-  std::vector<TensorWrapper> te_A_wrappers, te_B_wrappers, te_D_wrappers, te_bias_wrappers,
-      te_pre_gelu_out_wrappers;
-  std::vector<at::Tensor> D_vectors;
-  for (size_t i = 0; i < A.size(); i++) {
-    auto te_A = makeTransformerEngineTensor(A[i], none);
-    auto te_B = makeTransformerEngineTensor(B[i], none);
-
-    // if there is single output
-    at::Tensor out_tensor;
-    auto size_t_shape =
-        pytorch::detail::getGemmOutputShape(te_A.shape(), transa, te_B.shape(), transb);
-    bool D_numel_is_zero = false;
-    std::vector<int64_t> D_shape;
-    for (size_t t : size_t_shape) {
-      D_shape.push_back(t);
-      if (t == 0) {
-        D_numel_is_zero = true;
-      }
+  const auto dtype = GetATenDType(D_type);
+  const DType te_D_dtype = GetTransformerEngineDType(dtype);
+  auto check_tensor = [&](const at::Tensor& tensor, const char* name) {
+    NVTE_CHECK(tensor.is_cuda() && tensor.device() == device && tensor.is_contiguous(),
+               "Grouped GEMM ", name, " must be contiguous CUDA storage on the workspace device.");
+  };
+  if (D.has_value()) {
+    for (const auto& out : *D) {
+      check_tensor(out, "D");
+      NVTE_CHECK(out.scalar_type() == dtype, "Grouped GEMM D has an invalid output dtype.");
     }
-    auto dtype = GetATenDType(D_type);
-    auto opts = torch::TensorOptions().dtype(dtype).device(torch::kCUDA);
-    if (single_output) {
-      if (output_data_ptr == nullptr) {
-        out_tensor = at::empty(D_shape, opts);
-      } else {
-        // We need to check !D_numel_is_zero because if the final input portion has zero elements,
-        // output_data_ptr would point beyond the allocated memory of D. This would cause
-        // at::from_blob to fail as it would reference memory not allocated by CUDA.
-        if (!D_numel_is_zero) {
-          out_tensor = at::from_blob(output_data_ptr, D_shape, opts);
-        }
-      }
-      char* char_ptr = reinterpret_cast<char*>(output_data_ptr);
-      char_ptr += D_shape[0] * D_shape[1] * (*D)[0].element_size();
-      output_data_ptr = reinterpret_cast<void*>(char_ptr);
-      D_vectors.emplace_back(out_tensor);
+  }
+  size_t output_offset = 0;
+  static thread_local GroupedGemmHostScratch scratch;
+  scratch.resize(A.size());
+  auto set_dense = [](TensorWrapper& desc, void* ptr, DType type, const NVTEShape& shape,
+                       bool was_quantized = false) {
+    if (!was_quantized) {
+      desc.set_rowwise_data(ptr, type, shape);
     } else {
-      if (D == std::nullopt) {
-        auto opts = torch::TensorOptions().dtype(dtype).device(torch::kCUDA);
-        out_tensor = at::empty(D_shape, opts);
-        D_vectors.emplace_back(out_tensor);
-      } else {
-        out_tensor = (*D)[i];
+      desc = TensorWrapper(ptr, shape, type);
+    }
+  };
+  auto set_input = [&](TensorWrapper& desc, bool& was_quantized, py::handle obj, const char* name) {
+    if (is_plain_torch_tensor(obj)) {
+      auto tensor = obj.cast<at::Tensor>();
+      check_tensor(tensor, name);
+      set_dense(desc, tensor.data_ptr(), GetTransformerEngineDType(tensor.scalar_type()),
+                Shape(tensor.sizes()), was_quantized);
+      was_quantized = false;
+    } else {
+      desc = makeTransformerEngineTensor(obj, none);
+      was_quantized = true;
+    }
+  };
+  std::vector<TensorWrapper> te_bias_wrappers, te_pre_gelu_out_wrappers;
+  std::vector<NVTETensor> te_bias_vector, te_pre_gelu_out_vector;
+  te_bias_vector.reserve(A.size());
+  te_pre_gelu_out_vector.reserve(A.size());
+  // Python passes one shared empty tensor for every unused bias / pre-GELU slot. A slot that
+  // holds the same tensor as the previous GEMM's reuses its NVTETensor instead of a new one.
+  const at::Tensor* prev_bias = nullptr;
+  const at::Tensor* prev_pre_gelu_out = nullptr;
+  const bool single_input = THPVariable_Check(B.ptr());
+  at::Tensor input;
+  std::vector<py::handle> input_parts;
+  int64_t input_offset = 0;
+  DType input_dtype = DType::kBFloat16;
+  if (single_input) {
+    input = B.cast<at::Tensor>();
+    check_tensor(input, "B");
+    NVTE_CHECK(single_output && !transb && input.dim() == 2 &&
+                   (input.scalar_type() == at::kBFloat16 || input.scalar_type() == at::kHalf),
+               "Single input requires a contiguous BF16/FP16 CUDA matrix and single output.");
+    NVTE_CHECK(m_splits.size() == A.size(), "Invalid number of input splits.");
+    int64_t rows = 0;
+    for (int64_t n : m_splits) {
+      NVTE_CHECK(n >= 0 && n <= input.size(0) - rows, "Invalid input split size.");
+      rows += n;
+    }
+    NVTE_CHECK(rows == input.size(0), "Input splits must cover all rows.");
+    input_dtype = GetTransformerEngineDType(input.scalar_type());
+  } else {
+    input_parts = B.cast<std::vector<py::handle>>();
+    NVTE_CHECK(input_parts.size() == A.size(), "Grouped GEMM requires matching A and B lengths.");
+  }
+  std::vector<at::Tensor> D_vectors;
+  // Defer empty-group writes until every group has passed validation.
+  std::vector<at::Tensor> tensors_to_zero;
+  size_t used = 0;
+  for (size_t i = 0; i < A.size(); i++) {
+    auto& te_A = scratch.a[used];
+    auto& te_B = scratch.b[used];
+    auto& quantized = scratch.quantized[used];
+    set_input(te_A, quantized.a, A[i], "A");
+    if (single_input) {
+      void* ptr = input.numel() == 0 ? nullptr
+                                     : static_cast<char*>(input.data_ptr()) +
+                                           input_offset * input.size(1) * input.element_size();
+      set_dense(te_B, ptr, input_dtype,
+                Shape{static_cast<size_t>(m_splits[i]), static_cast<size_t>(input.size(1))},
+                quantized.b);
+      quantized.b = false;
+      input_offset += m_splits[i];
+    } else {
+      set_input(te_B, quantized.b, input_parts[i], "B");
+    }
+
+    at::Tensor out_tensor;
+    // Describe the output slice directly: no per-expert torch tensor, hence no
+    // cudaPointerGetAttributes to recover the device from the raw pointer.
+    void* out_slice_ptr = nullptr;
+    const auto out_shape = detail::getGemmOutputShape(te_A.shape(), transa, te_B.shape(), transb);
+    size_t D_numel = 1;
+    for (const size_t t : out_shape) {
+      NVTE_CHECK(t == 0 || D_numel <= static_cast<size_t>(INT64_MAX) / t,
+                 "Grouped GEMM output shape is too large.");
+      D_numel *= t;
+    }
+    if (single_output) {
+      NVTE_CHECK(D_numel <= static_cast<size_t>((*D)[0].numel()) - output_offset,
+                 "Grouped GEMM D has insufficient single-output capacity.");
+      // Count all dimensions, including the outer dimensions flattened by GEMM.
+      if (D_numel != 0) {
+        out_slice_ptr = static_cast<char*>((*D)[0].data_ptr()) +
+                        output_offset * (*D)[0].element_size();
       }
+      output_offset += D_numel;
+    } else if (D.has_value()) {
+      out_tensor = (*D)[i];
+      NVTE_CHECK(out_shape == out_tensor.sizes(), "Grouped GEMM D has an invalid output shape.");
+    } else {
+      const std::vector<int64_t> sizes(out_shape.begin(), out_shape.end());
+      out_tensor = at::empty(sizes, torch::TensorOptions().dtype(dtype).device(device));
+      D_vectors.emplace_back(out_tensor);
     }
 
     if (te_A.numel() == 0 || te_B.numel() == 0) {
-      if (out_tensor.numel() != 0 && !accumulate) out_tensor.zero_();
-      if (bias[i].numel() != 0 && grad) {
-        bias[i].zero_();
+      if (!accumulate) {
+        if (out_slice_ptr != nullptr) {
+          tensors_to_zero.emplace_back(
+              (*D)[0].view({-1}).narrow(0, output_offset - D_numel, D_numel));
+        } else if (out_tensor.defined() && out_tensor.numel() != 0) {
+          tensors_to_zero.emplace_back(out_tensor);
+        }
       }
-      if (pre_gelu_out[i].numel() != 0) pre_gelu_out[i].zero_();
+      if (bias[i].numel() != 0 && grad) {
+        tensors_to_zero.emplace_back(bias[i]);
+      }
+      if (pre_gelu_out[i].numel() != 0) tensors_to_zero.emplace_back(pre_gelu_out[i]);
       continue;
     }
 
-    auto te_D = makeTransformerEngineTensor(out_tensor);
-    auto te_bias = makeTransformerEngineTensor(bias[i]);
-    auto te_pre_gelu_out = makeTransformerEngineTensor(pre_gelu_out[i]);
+    set_dense(scratch.d[used], single_output ? out_slice_ptr : out_tensor.data_ptr(), te_D_dtype,
+              out_shape);
 
-    const auto gelu_shape = pre_gelu_out[i].data_ptr() == nullptr
-                                ? std::vector<size_t>{static_cast<size_t>(te_pre_gelu_out.size(0))}
-                                : std::vector<size_t>{static_cast<size_t>(te_pre_gelu_out.size(0)),
-                                                      static_cast<size_t>(te_pre_gelu_out.size(1))};
+    if (prev_bias != nullptr && bias[i].is_same(*prev_bias)) {
+      te_bias_vector.emplace_back(te_bias_vector.back());
+    } else {
+      te_bias_wrappers.emplace_back(makeTransformerEngineTensor(bias[i]));
+      te_bias_vector.emplace_back(te_bias_wrappers.back().data());
+      prev_bias = &bias[i];
+    }
 
-    DType gelu_type = bias_type;
-    te_pre_gelu_out =
-        makeTransformerEngineTensor(get_data_ptr(pre_gelu_out[i]), gelu_shape, gelu_type);
+    if (prev_pre_gelu_out != nullptr && pre_gelu_out[i].is_same(*prev_pre_gelu_out)) {
+      te_pre_gelu_out_vector.emplace_back(te_pre_gelu_out_vector.back());
+    } else {
+      const auto gelu_shape =
+          pre_gelu_out[i].data_ptr() == nullptr
+              ? std::vector<size_t>{static_cast<size_t>(pre_gelu_out[i].size(0))}
+              : std::vector<size_t>{static_cast<size_t>(pre_gelu_out[i].size(0)),
+                                    static_cast<size_t>(pre_gelu_out[i].size(1))};
 
-    te_A_wrappers.emplace_back(std::move(te_A));
-    te_B_wrappers.emplace_back(std::move(te_B));
-    te_D_wrappers.emplace_back(std::move(te_D));
-    te_bias_wrappers.emplace_back(std::move(te_bias));
-    te_pre_gelu_out_wrappers.emplace_back(std::move(te_pre_gelu_out));
+      te_pre_gelu_out_wrappers.emplace_back(
+          makeTransformerEngineTensor(get_data_ptr(pre_gelu_out[i]), gelu_shape, bias_type));
+      te_pre_gelu_out_vector.emplace_back(te_pre_gelu_out_wrappers.back().data());
+      prev_pre_gelu_out = &pre_gelu_out[i];
+    }
+
+    scratch.a_v[used] = te_A.data();
+    scratch.b_v[used] = te_B.data();
+    scratch.d_v[used] = scratch.d[used].data();
+    used++;
   }
+  scratch.resize(used);
+  for (auto& tensor : tensors_to_zero) tensor.zero_();
 
-  if (te_A_wrappers.empty()) {
+  if (scratch.a_v.empty()) {
     return bias;
   }
 
@@ -813,9 +953,9 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
 
   // Optionally swizzle the scaling factors
   swizzled_scale_inverses_list.emplace_back(
-      multi_tensor_swizzle_scales_for_gemm(te_A_wrappers, transa, !transa));
+      multi_tensor_swizzle_scales_for_gemm(scratch.a, transa, !transa));
   swizzled_scale_inverses_list.emplace_back(
-      multi_tensor_swizzle_scales_for_gemm(te_B_wrappers, !transb, transb));
+      multi_tensor_swizzle_scales_for_gemm(scratch.b, !transb, transb));
 
   // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer
   // as it is not natively supported by cublasLt
@@ -823,7 +963,7 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     // Check if is using FP8 block scaling
     bool exists_tensor_using_fp8_block_scaling = false;
     bool exists_tensor_not_using_fp8_block_scaling = false;
-    for (const auto& tensor_wrappers : {&te_A_wrappers, &te_B_wrappers}) {
+    for (const auto& tensor_wrappers : {&scratch.a, &scratch.b}) {
       for (const TensorWrapper& tensor : *tensor_wrappers) {
         const NVTEScalingMode scaling_mode = tensor.scaling_mode();
         if (scaling_mode == NVTE_BLOCK_SCALING_1D || scaling_mode == NVTE_BLOCK_SCALING_2D)
@@ -837,23 +977,17 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
                  "Either all tensors or no tensor must be FP8 block scaling tensors");
       // Convert tensors to mxfp8 and swizzle their scaling factors
       swizzled_scale_inverses_list.emplace_back(
-          convert_block_scaling_to_mxfp8_tensors(te_A_wrappers, transa));
+          convert_block_scaling_to_mxfp8_tensors(scratch.a, transa));
       swizzled_scale_inverses_list.emplace_back(
-          convert_block_scaling_to_mxfp8_tensors(te_B_wrappers, !transb));
+          convert_block_scaling_to_mxfp8_tensors(scratch.b, !transb));
+      for (size_t i = 0; i < used; ++i) {
+        scratch.a_v[i] = scratch.a[i].data();
+        scratch.b_v[i] = scratch.b[i].data();
+      }
       // Use TN GEMM to avoid having to transpose data.
       transa = true;
       transb = false;
     }
-  }
-
-  std::vector<NVTETensor> te_A_vector, te_B_vector, te_D_vector, te_bias_vector,
-      te_pre_gelu_out_vector;
-  for (size_t i = 0; i < te_A_wrappers.size(); i++) {
-    te_A_vector.emplace_back(te_A_wrappers[i].data());
-    te_B_vector.emplace_back(te_B_wrappers[i].data());
-    te_D_vector.emplace_back(te_D_wrappers[i].data());
-    te_bias_vector.emplace_back(te_bias_wrappers[i].data());
-    te_pre_gelu_out_vector.emplace_back(te_pre_gelu_out_wrappers[i].data());
   }
 
   std::vector<NVTETensor> te_workspace_vector;
@@ -867,10 +1001,11 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
 
   // For now, we only have multi-stream cublas backend.
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_multi_tensor_gemm(te_A_vector.data(), te_B_vector.data(), te_D_vector.data(),
-                           te_bias_vector.data(), te_pre_gelu_out_vector.data(), te_A_vector.size(),
-                           transa, transb, grad, te_workspace_vector.data(), accumulate,
-                           use_split_accumulator, math_sm_count, at::cuda::getCurrentCUDAStream());
+    nvte_multi_tensor_gemm(scratch.a_v.data(), scratch.b_v.data(), scratch.d_v.data(),
+                           te_bias_vector.data(), te_pre_gelu_out_vector.data(),
+                           static_cast<int>(scratch.a_v.size()), transa, transb, grad,
+                           te_workspace_vector.data(), accumulate, use_split_accumulator,
+                           math_sm_count, at::cuda::getCurrentCUDAStream());
   });
   return bias;
 }
@@ -883,10 +1018,6 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   using namespace transformer_engine::pytorch::detail;
 
   init_extension();
-
-  // Ensure that cublasLt handle is created on the correct device,
-  // overriding torch.cuda.set_device calls from user side.
-  // Assumes all tensors passed are on the same device.
   at::cuda::CUDAGuard device_guard(workspace_cublas.device());
 
   auto grouped_A = GroupedTensorFromPyTorchGroupedTensor(A);
@@ -935,6 +1066,7 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   if (!bias.is_none()) {
     auto grouped_bias = GroupedTensorFromPyTorchGroupedTensor(bias);
     if (bias_scale.has_value()) {
+      check_grouped_bias_scale(*bias_scale);
       auto te_bias_scale = makeTransformerEngineTensor(*bias_scale);
       NVTE_SCOPED_GIL_RELEASE({
         nvte_grouped_scaled_bias_add(grouped_D.data(), grouped_bias.data(), te_bias_scale.data(),
@@ -987,6 +1119,7 @@ py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py
   te_A_vector.reserve(num_tensors);
   const auto none = py::none();
   for (const auto& tensor : A_list) {
+    check_discrete_grouped_tensor(tensor, "A");
     te_A_wrappers.emplace_back(makeTransformerEngineTensor(tensor, none));
     te_A_vector.emplace_back(te_A_wrappers.back().data());
   }
@@ -1034,6 +1167,7 @@ py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py
   if (!bias.is_none()) {
     auto grouped_bias = GroupedTensorFromPyTorchGroupedTensor(bias);
     if (bias_scale.has_value()) {
+      check_grouped_bias_scale(*bias_scale);
       auto te_bias_scale = makeTransformerEngineTensor(*bias_scale);
       NVTE_SCOPED_GIL_RELEASE({
         nvte_grouped_scaled_bias_add(grouped_D.data(), grouped_bias.data(), te_bias_scale.data(),
@@ -1088,6 +1222,7 @@ py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, p
   te_D_vector.reserve(num_tensors);
   const auto none = py::none();
   for (const auto& tensor : D_list) {
+    check_discrete_grouped_tensor(tensor, "D");
     te_D_wrappers.emplace_back(makeTransformerEngineTensor(tensor, none));
     te_D_vector.emplace_back(te_D_wrappers.back().data());
   }

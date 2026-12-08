@@ -52,7 +52,8 @@ struct Swizzle {
 
   static_assert(num_base >= 0, "MBase must be non-negative");
   static_assert(num_bits >= 0, "BBits must be non-negative");
-  static_assert(abs(num_shft) >= num_bits, "abs(SShift) must be greater than or equal to num_bits");
+  static_assert(num_shft >= num_bits || num_shft <= -num_bits,
+                "abs(SShift) must be greater than or equal to num_bits");
 
   using bit_mask = constant<int32_t, (1 << num_bits) - 1>;
   using yyy_mask =

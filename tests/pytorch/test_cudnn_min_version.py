@@ -35,13 +35,15 @@ def _encode(version: Tuple[int, int, int]) -> int:
     return major * (1000 if major < 9 else 10000) + minor * 100 + patch
 
 
-@pytest.mark.parametrize("version", ((8, 9, 7), (9, 12, 0), (9, 18, 0)))
+@pytest.mark.parametrize("version", ((7, 6, 5), (8, 8, 1), (8, 9, 4)))
 def test_check_cudnn_version_rejects_older_runtimes(version):
     with pytest.raises(RuntimeError, match="requires cuDNN"):
         check_cudnn_version(_encode(version))
 
 
-@pytest.mark.parametrize("version", (MIN_CUDNN_VERSION, (9, 19, 0), (10, 0, 0)))
+@pytest.mark.parametrize(
+    "version", (MIN_CUDNN_VERSION, (8, 9, 7), (9, 12, 0), (9, 18, 0), (10, 0, 0))
+)
 def test_check_cudnn_version_accepts_supported_runtimes(version):
     check_cudnn_version(_encode(version))
 

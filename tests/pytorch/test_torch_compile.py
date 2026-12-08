@@ -1933,6 +1933,10 @@ def test_tensor_spec_create_tensor(factory, shape, fake):
 
 
 @pytest.mark.parametrize("factory, shape", _SPEC_QUANTIZERS)
+@pytest.mark.skipif(
+    tuple(int(part) for part in torch.__version__.split(".")[:2]) < (2, 12),
+    reason="fullgraph tracing of opaque quantizer copies requires PyTorch >= 2.12",
+)
 def test_tensor_spec_create_tensor_compiles(factory, shape):
     """``TensorSpec.create_tensor`` traces under ``fullgraph=True`` (CPU)."""
     q = factory()

@@ -6,7 +6,7 @@
 
 from dataclasses import dataclass
 
-from .graph import TensorSpec, apply_tensor_spec, create_tensor
+from .graph import TensorSpec, UnsupportedGraph, apply_tensor_spec, create_tensor
 
 
 @dataclass(frozen=True)
@@ -56,6 +56,23 @@ class BuiltAttentionGraph:
 def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop=None):
     """Build ordinary, FP8, MXFP8, or score-modified SDPA using logical bindings."""
     specs = dict(spec.tensors)
+    options = spec.options
+    version = cudnn.backend_version()
+    if version < 90600 and any(desc.ragged_offset for desc in specs.values()):
+        raise UnsupportedGraph(
+            "This THD fused attention implementation requires cuDNN 9.6.0 or later."
+        )
+    if (version < 90200 and options.left_bound is not None) or (
+        version < 90600 and options.right_bound is not None and options.right_bound > 0
+    ):
+        raise UnsupportedGraph(
+            "The requested sliding window is not supported by this cuDNN version."
+        )
+    if version < 90000 and options.backward and options.deterministic:
+        raise UnsupportedGraph(
+            "Deterministic fused attention backward requires cuDNN 9.0.0 or later."
+        )
+
     tensors = {}
     uids = {name: index + 1 for index, (name, _) in enumerate(spec.tensors)}
 
@@ -71,7 +88,6 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
         if not desc.output:
             tensor(name)
 
-    options = spec.options
     kwargs = {
         "attn_scale": (
             tensor(options.attn_scale)
@@ -119,7 +135,8 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
     if score_mod_bprop is not None:
         kwargs["score_mod_bprop"] = score_mod_bprop
     if options.backward:
-        kwargs["use_deterministic_algorithm"] = options.deterministic
+        if version >= 90000:
+            kwargs["use_deterministic_algorithm"] = options.deterministic
         if options.max_total_seqlen_q:
             kwargs["max_total_seq_len_q"] = options.max_total_seqlen_q
         if options.max_total_seqlen_kv:
