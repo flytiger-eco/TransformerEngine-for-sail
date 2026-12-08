@@ -1098,7 +1098,8 @@ enum ShapeRepresentation {
   SAME_BOTH_DIMS = 0,
   VARYING_FIRST_DIM = 1,
   VARYING_LAST_DIM = 2,
-  VARYING_BOTH_DIMS = 3
+  VARYING_BOTH_DIMS = 3,
+  kNumShapeRepresentations
 };
 
 template <typename T>
