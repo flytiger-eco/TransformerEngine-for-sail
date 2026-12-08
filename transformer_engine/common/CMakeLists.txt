@@ -139,16 +139,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/gemm/rtc/cutlass_grouped_gemm.cu")
 file(COPY "${ACTLIZE_INCLUDE_DIR}/"
      DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/")
-file(COPY "${ACTLIZE_OVERLAY_INCLUDE_DIR}/cutlass/"
-     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/cutlass/")
 # cudafy.py locates tools headers as <include_dir>/../tools/util/include, so
 # the effective tree must mirror the actlize repo layout.
 file(COPY "${ACTLIZE_TOOLS_INCLUDE_DIR}/"
      DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}/")
 
-# Run cudafy on the effective tree (hggc -> cuda mechanical conversion).
-# Idempotent; the overlay files are already in CUDA form and pass through
-# unchanged, and the submodule working tree is left pristine.
+# Convert the base headers in the build tree, leaving the submodule untouched.
 execute_process(
   COMMAND python3 ${NVTE_ROOT_DIR}/3rdparty/cudafy-for-sail/cudafy.py
           actlize --version=1.0.0 ${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}
@@ -162,8 +158,15 @@ if(NOT CUDAFY_RESULT EQUAL 0)
 endif()
 message(STATUS "cudafy.py actlize (effective tree) done")
 
-# The RTC grouped-GEMM path compiles against the effective tree: pristine
-# actlize + TE overlay files, cudafy-converted. Runtime NVRTC resolves this
+# Overlay headers are already in CUDA form. Copy them by content so a base
+# header with the same timestamp cannot shadow the maintained version.
+foreach(overlay IN LISTS NVTE_GG_OVERLAY_HEADERS)
+  file(RELATIVE_PATH rel "${ACTLIZE_OVERLAY_INCLUDE_DIR}" "${overlay}")
+  configure_file("${overlay}" "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/${rel}" COPYONLY)
+endforeach()
+
+# The RTC grouped-GEMM path compiles against the effective tree:
+# cudafy-converted actlize + the CUDA-ready TE overlay. Runtime NVRTC resolves this
 # same directory via the build-time baked path (string_path_cutlass3_include).
 set(CUTLASS3_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}")
 set(CUTLASS3_TOOLS_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}")
