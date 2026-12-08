@@ -62,20 +62,22 @@ struct SGDFunctor {
       model_weights_out += chunk_idx * chunk_size;
     }
 
-    n -= chunk_idx * chunk_size;
+    const auto remaining = n - chunk_idx * chunk_size;
+    const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
 
-    // Non-divergent exit condition for the __syncthreads
+    const auto threads = multi_tensor_thread_range();
     float incoming_grads[ILP];
     float incoming_weights[ILP];
     float incoming_moms[ILP];
-    for (int i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+    for (unsigned int i_start = threads.begin * ILP; i_start < count;
+         i_start += threads.stride * ILP) {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         incoming_grads[ii] = 0;
         incoming_weights[ii] = 0;
         incoming_moms[ii] = 0;
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < count) {
           incoming_grads[ii] = static_cast<float>(grad_in[i]) * scale;
           incoming_weights[ii] = static_cast<float>(weight_in[i]);
           incoming_moms[ii] = static_cast<float>(mom_in[i]);
@@ -89,8 +91,8 @@ struct SGDFunctor {
 // There is still compute ILP benefit from unrolling the loop though.
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) {
+        unsigned int i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < count) {
           // apply weight decay before momentum if necessary
           if (wd != 0.f && !wd_after_momentum) incoming_grads[ii] += wd * incoming_weights[ii];
 
@@ -152,28 +154,28 @@ void multi_tensor_sgd_cuda(int chunk_size, Tensor noop_flag,
 
   // Case 1. fp16, fp16, fp16, No
   if (grad_type == DType::kFloat16 && weight_type == DType::kFloat16 && num_tensor_lists == 3) {
-    multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+    multi_tensor_apply<3, false, ILP>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                           SGDFunctor<3, fp16, fp16>(), stream, wd, momentum, dampening, lr,
                           nesterov, first_run, wd_after_momentum, scale);
   }
   // Case 2. fp32, fp32, fp32, No
   else if (grad_type == DType::kFloat32 &&  // NOLINT(*)
            weight_type == DType::kFloat32 && num_tensor_lists == 3) {
-    multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+    multi_tensor_apply<3, false, ILP>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                           SGDFunctor<3, float, float>(), stream, wd, momentum, dampening, lr,
                           nesterov, first_run, wd_after_momentum, scale);
   }
   // Case 3. fp16, fp32, fp32, Yes
   else if (grad_type == DType::kFloat16 &&  // NOLINT(*)
            weight_type == DType::kFloat32 && num_tensor_lists == 4) {
-    multi_tensor_apply<4>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+    multi_tensor_apply<4, false, ILP>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                           SGDFunctor<4, fp16, float>(), stream, wd, momentum, dampening, lr,
                           nesterov, first_run, wd_after_momentum, scale);
   }
   // Case 4. fp32, fp32, fp32, Yes
   else if (grad_type == DType::kFloat32 &&  // NOLINT(*)
            weight_type == DType::kFloat32 && num_tensor_lists == 4) {
-    multi_tensor_apply<4>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+    multi_tensor_apply<4, false, ILP>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                           SGDFunctor<4, float, float>(), stream, wd, momentum, dampening, lr,
                           nesterov, first_run, wd_after_momentum, scale);
   } else {

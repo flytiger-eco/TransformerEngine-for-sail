@@ -45,9 +45,11 @@ struct ComputeScaleAndScaleInvFunctor {
     float *scale_inv = reinterpret_cast<float *>(tl.addresses[2][tensor_loc]);
     scale_inv += chunk_idx * chunk_size;
 
-    n -= chunk_idx * chunk_size;
-
-    for (int i_start = threadIdx.x; i_start < n && i_start < chunk_size; i_start += blockDim.x) {
+    const int64_t remaining = n - chunk_idx * chunk_size;
+    const unsigned int count = remaining < chunk_size ? remaining : chunk_size;
+    const auto threads = multi_tensor_thread_range();
+    for (unsigned int i_start = threads.begin + threadIdx.x; i_start < count;
+         i_start += threads.stride) {
       float scale_val = transformer_engine::compute_scale_from_amax(
           amax[i_start], max_fp8, force_pow_2_scales, epsilon, std::numeric_limits<float>::max());
       scale[i_start] = scale_val;
@@ -82,9 +84,10 @@ void multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, Tensor noop_f
                                                    std::vector<std::vector<Tensor *>> tensor_lists,
                                                    float max_fp8, bool force_pow_2_scales,
                                                    float epsilon, cudaStream_t stream) {
-  multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                        ComputeScaleAndScaleInvFunctor(), stream, max_fp8, force_pow_2_scales,
-                        epsilon);
+  constexpr int elements_per_thread = 8;
+  multi_tensor_apply<3, false, elements_per_thread>(
+      BLOCK_SIZE, chunk_size, noop_flag, tensor_lists, ComputeScaleAndScaleInvFunctor(), stream,
+      max_fp8, force_pow_2_scales, epsilon);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

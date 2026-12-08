@@ -5,6 +5,7 @@
  ************************************************************************/
 #pragma once
 
+#include <algorithm>
 #include <assert.h>
 #include <cuda_runtime.h>
 #include <transformer_engine/multi_tensor.h>
@@ -43,7 +44,29 @@ __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop
   callable(chunk_size, noop_flag, tl, args...);
 }
 
-template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
+#ifdef __HGGCCC__
+constexpr bool kMultiTensorStriping = true;
+#else
+constexpr bool kMultiTensorStriping = false;
+#endif
+
+struct MultiTensorThreadRange {
+  unsigned int begin;
+  unsigned int stride;
+};
+
+// Thread offsets within a logical chunk, before adding the lane's threadIdx.x.
+template <bool striped = true>
+__device__ __forceinline__ MultiTensorThreadRange multi_tensor_thread_range() {
+  if constexpr (kMultiTensorStriping && striped) {
+    return {blockIdx.y * blockDim.x, gridDim.y * blockDim.x};
+  }
+  return {0, blockDim.x};
+}
+
+// Opt-in pointwise functors may distribute one logical chunk across grid.y blocks.
+template <int depth, bool USE_FP8 = false, int elements_per_thread = 0, typename T,
+          typename... ArgTypes>
 void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
                         const transformer_engine::Tensor &noop_flag,
                         std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
@@ -64,6 +87,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
   tl.start_tensor_this_launch = 0;
   int loc_block_info = 0;
   int loc_tensor_info = 0;
+  int64_t launch_elements = 0;
   for (int t = 0; t < num_tensors_per_list; t++) {
     tl.sizes[loc_tensor_info] = tensor_lists[0][t]->numel();
     for (int d = 0; d < depth; d++)
@@ -83,13 +107,26 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
       tl.block_to_tensor[loc_block_info] = loc_tensor_info - 1;
       tl.block_to_chunk[loc_block_info] = chunk;
       loc_block_info++;
+      if constexpr (kMultiTensorStriping && elements_per_thread > 0) {
+        const int64_t remaining = tl.sizes[loc_tensor_info - 1] - chunk * chunk_size;
+        launch_elements += std::min(remaining, chunk_size);
+      }
 
       bool tensors_full =
           (loc_tensor_info == depth_to_max_tensors[depth - 1] && chunk == chunks_this_tensor - 1);
       bool blocks_full = (loc_block_info == depth_to_max_blocks[depth - 1]);
       bool last_chunk = (t == num_tensors_per_list - 1 && chunk == chunks_this_tensor - 1);
       if (tensors_full || blocks_full || last_chunk) {
-        multi_tensor_apply_kernel<<<loc_block_info, block_size, 0, stream>>>(
+        dim3 grid(loc_block_info);
+        if constexpr (kMultiTensorStriping && elements_per_thread > 0) {
+          const int64_t tile = block_size * elements_per_thread * loc_block_info;
+          // Bound the work per block without issuing thousands of tiny CTAs for a
+          // launch that already has many logical chunks.
+          const int max_strips = std::clamp(512 / loc_block_info, 1, 32);
+          grid.y = std::min<int64_t>(max_strips, (launch_elements + tile - 1) / tile);
+          launch_elements = 0;
+        }
+        multi_tensor_apply_kernel<<<grid, block_size, 0, stream>>>(
             chunk_size, reinterpret_cast<int *>(noop_flag.data.dptr), tl, callable, args...);
 
         NVTE_CHECK_CUDA(cudaGetLastError());

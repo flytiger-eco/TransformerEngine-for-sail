@@ -404,3 +404,63 @@ def test_multi_tensor_compute_scale_inv_e8m0(input_size_pair, applier, repeat):
             ((mantissa > 0) & (exponent != 0xFE)) & ~((exponent == 0) & (mantissa <= 0x400000))
         ).to(torch.int)
         torch.testing.assert_close(exponent.to(torch.uint8), scale_inv)
+
+
+@pytest.mark.parametrize("in_type", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("out_type", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("offsets", [(0, 0), (1, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("device_scale", [False, True])
+@pytest.mark.parametrize("chunk", [333, 65536])
+def test_multi_tensor_scale_tail_guards(in_type, out_type, offsets, device_scale, chunk):
+    # Each chunk residue, a partial vector, and an output guard on either side.
+    device = "cuda"
+    lengths = [1, 2, 3, 4, 5, chunk - 1, chunk, chunk + 1, 4 * chunk + 3]
+    xs, ys, guarded_outputs = [], [], []
+    for n in lengths:
+        x = torch.arange(n + 4, device=device).remainder(997).to(in_type)[offsets[0] : offsets[0] + n]
+        storage = torch.full((n + 9,), -17, dtype=out_type, device=device)
+        start = 4 + offsets[1]
+        xs.append(x)
+        ys.append(storage[start : start + n])
+        guarded_outputs.append((storage, start))
+    flag = torch.zeros(1, dtype=torch.int32, device=device)
+    op = tex.multi_tensor_scale_tensor if device_scale else tex.multi_tensor_scale
+    scale = torch.tensor(-0.75, device=device) if device_scale else -0.75
+    for inject_inf in (False, True):
+        if inject_inf:
+            xs[-1][-1] = float("inf")
+        MultiTensorApply(chunk)(op, flag, [xs, ys], scale)
+        assert flag.item() == int(inject_inf)
+        for x, y, (storage, start) in zip(xs, ys, guarded_outputs):
+            torch.testing.assert_close(y, (x.float() * -0.75).to(out_type), rtol=0, atol=0)
+            assert (storage[:start] == -17).all() and (storage[start + y.numel() :] == -17).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("size, offset", [(4096, 0), (65535, 1), (65536, 0), (65537, 1)])
+@pytest.mark.parametrize("unscale", [False, True])
+def test_multi_tensor_norm_single_tensor(dtype, size, offset, unscale):
+    x = torch.arange(size + offset, dtype=torch.int32, device="cuda").remainder(101).to(dtype)
+    x = x[offset:]
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    apply = MultiTensorApply(65536)
+    if unscale:
+        op = tex.multi_tensor_unscale_l2norm
+        args = (torch.tensor([-0.25], device="cuda"), True)
+    else:
+        op = tex.multi_tensor_l2norm
+        args = (True,)
+
+    norm, norms = apply(op, flag, [[x]], *args)
+    reference = x.double().cpu()
+    if unscale:
+        reference *= -0.25
+    reference = reference.square().sum().sqrt().float().reshape(1)
+    torch.testing.assert_close(norm.cpu(), reference, rtol=1e-6, atol=0)
+    torch.testing.assert_close(norms.cpu(), reference, rtol=1e-6, atol=0)
+    assert flag.item() == 0
+
+    x[-1] = -float("inf")
+    norm, norms = apply(op, flag, [[x]], *args)
+    assert norm.isinf().item() and norms.isinf().item()
+    assert flag.item() == 1
