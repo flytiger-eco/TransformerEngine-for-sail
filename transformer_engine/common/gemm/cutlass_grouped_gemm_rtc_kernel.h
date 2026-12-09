@@ -20,6 +20,7 @@ struct KernelConfig {
   DType input_dtype, output_dtype;
   bool grouped_tensor;
   int common_n = 0, common_k = 0;  // Nonzero when every expert shares these weight dimensions.
+  bool uniform_wgrad = false;
 };
 
 // The process-wide cache owns each module for the lifetime of its CUDA function.
