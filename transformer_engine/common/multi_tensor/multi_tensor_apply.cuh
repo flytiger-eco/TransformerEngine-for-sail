@@ -10,6 +10,9 @@
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
 
+#include <algorithm>
+#include <type_traits>
+
 #include "../common.h"
 
 // This header is the one-stop shop for all your multi-tensor apply needs.
@@ -17,6 +20,31 @@
 // TODO:  Kernel arg size limit may be <4KB for some other cards (ie Jetson)
 constexpr int depth_to_max_tensors[6] = {110, 64, 48, 36, 30, 24};
 constexpr int depth_to_max_blocks[6] = {320, 320, 320, 320, 320, 320};
+
+// Opt in only when each element can be assigned to a different block without
+// changing results or the layout of any per-chunk output.
+struct RechunkableFunctor {};
+
+template <int depth>
+int64_t elementwise_chunk_size(int64_t requested,
+                               const std::vector<transformer_engine::Tensor *> &inputs) {
+  constexpr size_t tile = 2048;
+  constexpr size_t target_blocks = depth_to_max_blocks[depth - 1] / 2;
+  if (requested <= static_cast<int64_t>(tile) || inputs.empty() ||
+      inputs.size() >= depth_to_max_tensors[depth - 1]) {
+    return requested;
+  }
+  const size_t blocks_per_tensor = target_blocks / inputs.size();
+  size_t largest = 0;
+  for (const auto *input : inputs) {
+    largest = std::max(largest, input->numel());
+    if (largest >= blocks_per_tensor * requested) return requested;
+  }
+  // Even a list containing only the longest tensor must fit in one launch.
+  const size_t elements_per_tile_group = blocks_per_tensor * tile;
+  const size_t tiles = (largest + elements_per_tile_group - 1) / elements_per_tile_group;
+  return std::min<size_t>(requested, std::max<size_t>(1, tiles) * tile);
+}
 
 template <int n, bool USE_FP8 = false>
 struct TensorListMetadataBase {
@@ -46,7 +74,7 @@ __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop
 template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
 void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
                         const transformer_engine::Tensor &noop_flag,
-                        std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
+                        const std::vector<std::vector<transformer_engine::Tensor *>> &tensor_lists,
                         T callable, cudaStream_t stream, ArgTypes... args) {
   const size_t num_tensor_lists = tensor_lists.size();
   const size_t num_tensors_per_list = tensor_lists[0].size();
@@ -59,13 +87,18 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
     NVTE_CHECK(num_tensor_lists == depth, "tensor_lists.size() != depth");
   }
 
+  if constexpr (std::is_base_of_v<RechunkableFunctor, T>) {
+    chunk_size = elementwise_chunk_size<depth>(chunk_size, tensor_lists[0]);
+  }
+
   TensorListMetadata<depth, USE_FP8> tl;
 
   tl.start_tensor_this_launch = 0;
   int loc_block_info = 0;
   int loc_tensor_info = 0;
   for (int t = 0; t < num_tensors_per_list; t++) {
-    tl.sizes[loc_tensor_info] = tensor_lists[0][t]->numel();
+    const auto numel = tensor_lists[0][t]->numel();
+    tl.sizes[loc_tensor_info] = numel;
     for (int d = 0; d < depth; d++)
       tl.addresses[d][loc_tensor_info] = tensor_lists[d][t]->data.dptr;
     if constexpr (USE_FP8) {
@@ -74,7 +107,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
     }
     loc_tensor_info++;
 
-    auto chunks_this_tensor = (tensor_lists[0][t]->numel() + chunk_size - 1) / chunk_size;
+    auto chunks_this_tensor = (numel + chunk_size - 1) / chunk_size;
     NVTE_CHECK(chunks_this_tensor > 0,
                "multi_tensor_apply expects tensors with at least one chunk; zero-sized tensors "
                "must be filtered before launch because they skip the chunk loop");

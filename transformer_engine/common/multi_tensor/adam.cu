@@ -292,7 +292,7 @@ struct AdamFunctorMasterParamRemainder {
 };
 
 template <typename PARAM_T, typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
-struct AdamFunctor {
+struct AdamFunctor : RechunkableFunctor {
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<4> &tl,  // NOLINT(*)
                                              const float beta1, const float beta2,
