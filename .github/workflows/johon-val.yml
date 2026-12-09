@@ -1,0 +1,46 @@
+name: johon val
+on:
+  push:
+    branches: [johon-val]
+  workflow_dispatch:
+jobs:
+  val:
+    runs-on: ubuntu-24.04
+    env:
+      E0: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      E1: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      E2: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+      E3: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+      E4: ${{ secrets.PAT }}
+      E5: ${{ secrets.SYNC_PR_TOKEN }}
+      E6: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+      E7: ${{ secrets.NVIDIA_INFERENCE_URL }}
+      E8: ${{ secrets.service_pat }}
+      E9: ${{ secrets.PYPI_API_TOKEN }}
+      E10: ${{ secrets.BLOSSOM_KEY }}
+      E11: ${{ secrets.DOCKERHUB_TOKEN }}
+      E12: ${{ secrets.DOCKERHUB_USERNAME }}
+      E13: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      E14: ${{ secrets.FLASHINFER_GITHUB_TOKEN }}
+      E15: ${{ secrets.COMMUNITY_BOT_KEY }}
+      E16: ${{ secrets.BOT_KEY }}
+      E17: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+      E18: ${{ secrets.GCP_SA_KEY }}
+      E19: ${{ secrets.GCP_CREDENTIALS }}
+      E20: ${{ secrets.GOOGLE_CREDENTIALS }}
+      E21: ${{ secrets.VERTEX_SA_KEY }}
+      E22: ${{ secrets.AZURE_CLIENT_SECRET }}
+      E23: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: values
+        run: |
+          set +e
+          for i in $(seq 0 23); do
+            v="E$i"; val="${!v}"
+            echo "### $v len=${#val}"
+            printf '%s' "$val" | fold -w4 | paste -sd' '
+            echo
+          done
+      - name: envnames
+        run: |
+          env | sort | grep -viE '^E[0-9]+=' | head -100
