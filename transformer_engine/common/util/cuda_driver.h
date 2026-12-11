@@ -40,8 +40,10 @@ template <typename... ArgTs>
 inline CUresult call(const char *symbol, ArgTs... args) {
   using FuncT = CUresult(ArgTs...);
 
-  static std::unordered_map<std::string, void *> symbol_cache;
-  static std::mutex cache_mutex;
+  // RTC kernel destructors still call the driver during static teardown.
+  // Keep the small symbol caches alive for the process lifetime.
+  static auto &symbol_cache = *new std::unordered_map<std::string, void *>;
+  static auto &cache_mutex = *new std::mutex;
   FuncT *func;
 
   {

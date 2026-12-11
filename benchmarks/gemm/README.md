@@ -349,6 +349,19 @@ The fused public path admits EP2/EP8, BF16, top-k one through eight, H and I div
 
 ## 11. EP8 training with saved SwiGLU activations
 
+The saved-activation training path also accepts top-k10. Set
+`NVTE_MOE_FUSED_TRAINING=1` on every rank to enable it on EP16, EP32 or EP64
+within one direct-peer ICN domain. `NVTE_MOE_EP16_FUSED=1` remains an EP16 alias.
+These groups require CUDA symmetric memory with cross-host mappings. Inference
+keeps its existing supported groups. For comparisons on the two Qwen shapes,
+use BF16 on both sides, keep saved forward activations enabled, and pass
+`--reference saved` to the training benchmark to reject a silent fallback.
+
+For repeated PPU training runs, set `NVTE_MOE_HGRTC_CACHE=1` and reuse a
+node-local `HGRTC_CACHE_PATH` across processes. MegaMoE includes the effective
+Actlize and SDK header fingerprints in the compiler options before enabling
+cache lookups. Use an empty cache directory to measure cold compilation.
+
 The balanced BF16 case in section 10 has 2,048 source tokens per rank and 2,048 rows per expert. The training replay uses 64 experts, top-k eight, FC1 [6144,3584] and FC2 [3584,3072]. It checks the output, input gradient, routing-weight gradient and both lists of expert weight gradients before timing. The DeepEP training baseline uses non-expanded dispatch, local grouping and the cached handle for backward dispatch and gradient return. Both saved-activation implementations use the same activation derivative. For each expert projection the DeepEP baseline uses TE RTC GroupGEMM with the GroupedLinear layouts TN for forward, NN for dgrad and NT for wgrad.
 
 The following historical comparison used MegaMoE gradient GEMMs in the DeepEP backward pass. On eight ICN64-connected SM89 PPUs, three warmups and eight timed iterations gave these median latencies in ms. Each sample takes the maximum across ranks for its interval. The total measures forward plus backward in one iteration.
@@ -448,9 +461,11 @@ The `qwen-ep16-rank-paths` artifact contains the timing samples, rank-path
 verification and plotted data.
 
 The single-node 890P gate replays Megatron EP8, DeepSeek-V4.1 calls 0 and 1,
-and Qwen35B-A3B call 3. It runs each BF16 distributed tag through merge-base MegaMoE, PR MegaMoE, and DeepEP intranode dispatch/combine with
-the PR wheel's RTC grouped GEMMs. The second sweep reverses the three-way order.
-The four middle arms of each single-node case share one PR-wheel process group.
+and Qwen35B-A3B call 3, plus a generated Qwen3.5-122B-A10B EP8 case.
+It runs each BF16 distributed tag through merge-base MegaMoE, PR BF16 MegaMoE,
+and DeepEP intranode dispatch/combine
+with the PR wheel's RTC grouped GEMMs. The PR arms run in forward and reverse order,
+between the two merge-base measurements, and share one PR-wheel process group.
 Each arm restores the capture and seed, checks the reference, and performs its own warmup and timing.
 Use `--backend deepep` on the same replay command to measure DeepEP separately.
 For a source with zero tokens, its DeepEP adapter pads one all-dropped row and
@@ -468,3 +483,66 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+The optional last two fields in `cases.txt` name a model preset and source token
+count. For these entries, the existing `capture_case.py` generates deterministic
+synthetic routes using the benchmark's balanced, duplicate-free route generator
+through `te.bf16_mega_moe`, and saves the complete per-rank tags in
+the report's `captures/` directory. They cover the listed model geometry, rather
+than reproducing a captured full-model training distribution. No new checked-in
+route payloads or benchmark scripts are needed. These captures exercise routed
+experts; shared/latent branches retain their separate operator tests. The presets are:
+
+| Model | EP | H | I | Experts | Top-k | Source tokens/rank |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-122B-A10B | 8 | 3072 | 1024 | 256 | 8 | 4096 |
+| Qwen3.5-397B-A17B | 32 | 4096 | 1024 | 512 | 10 | 4096 |
+| Qwen3.8-2.4T-A95B | 32 | 8192 | 2048 | 512 | 10 | 16384 |
+
+The default single-node job selects EP8 entries. To run the registered EP32 cases,
+prepare the same `base-venv`, `head-venv` and `base` checkout under a shared scratch
+directory. Install the gate's DeepEP and matplotlib dependencies into `head-venv`
+once before the multi-host launch; workers check them without concurrent pip writes.
+Run the existing gate on each of four eight-PPU hosts in one peer
+domain. Set `NODE_RANK=0..3` per host and share `MASTER_ADDR`, `MASTER_PORT`, source,
+scratch and output paths:
+
+```bash
+MEGA_MOE_CI_WORLD_SIZE=32 NNODES=4 NPROC_PER_NODE=8 \
+  bash qa/L0_pytorch_mega_moe_rtc/test.sh "$SOURCE_DIR" "$SCRATCH" "$OUT"
+```
+
+This does not schedule a four-host Actions runner automatically. The base wheel
+uses its own selected path, including any EP32 fallback; it is not an adapted
+fast-path baseline. The new model shapes use the same BF16 correctness and regression gates.
+
+To check EP64 BF16 correctness, launch the distributed test on all eight
+eight-PPU hosts in one direct-peer domain. Set `NODE_RANK=0..7` per host and
+share `MASTER_ADDR` and `MASTER_PORT`.
+
+```bash
+PCCL_MNNVL_ENABLE=1 NVTE_MOE_FUSED_TRAINING=1 \
+  torchrun --nnodes=8 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/pytorch/test_bf16_mega_moe.py --fused-training --ep-size 64
+```
+
+The test checks that the fused path runs and compares forward and backward
+with the all-to-all reference. It routes to owner 63 while masking some
+source tokens and leaving the other owners without expert work.
+
+### Shared experts and latent MoE training
+
+`te.mega_moe_training(..., compute="bf16")` supports SiLU and SiTU, caller-owned
+BF16 or FP32 routed weight gradients, and source-local BF16 shared experts.
+Non-latent shared experts may use `fuse_shared_gemm=True` to pair their projections
+with the routed projections. Shared and latent parameter gradients remain local
+contributions for the caller to reduce across replicated ranks.
+
+Example using the existing EP8 training benchmark:
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_mega_moe_ep8_training.py \
+  --compute bf16 --hidden 3072 --intermediate 1024 --local-experts 32 \
+  --topk 8 --tokens 4096 --shared-intermediate 1024 --shared-gate --fuse-shared-gemm
+```
