@@ -135,6 +135,81 @@ def workflow_config():
     )
 
 
+@pytest.mark.parametrize("permission, command_sha, kind, allowed", [
+    ("write", "head", "fork", True),
+    ("maintain", "head", "fork", True),
+    ("admin", "head", "fork", True),
+    ("triage", "head", "fork", False),
+    ("read", "head", "fork", False),
+    ("none", "head", "fork", False),
+    ("write", "stale", "fork", False),
+    ("write", "abbreviated", "fork", False),
+    ("write", "head", "same-repo", False),
+    ("write", "head", "closed", False),
+    ("write", "head", "other-base", False),
+    ("write", "head", "deleted-fork", False),
+])
+def test_fork_ppu_approval(permission, command_sha, kind, allowed):
+    import quickjs
+    import yaml
+
+    workflow = yaml.load(
+        (ROOT / ".github/workflows/approve-fork-ppu-ci.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    assert workflow["on"] == {"issue_comment": {"types": ["created"]}}
+    approve = workflow["jobs"]["approve"]
+    assert "github.event.comment.user.type == 'User'" in approve["if"]
+    assert all(workflow["jobs"][job]["needs"] == "approve" for job in ("build", "replay", "rtc"))
+    head = "a" * 40
+    sha = {"head": head, "stale": "b" * 40, "abbreviated": head[:7]}[command_sha]
+    head_repo = {"id": 1 if kind == "same-repo" else 2}
+    pr = {
+        "state": "closed" if kind == "closed" else "open",
+        "head": {"sha": head, "repo": None if kind == "deleted-fork" else head_repo},
+        "base": {
+            "sha": "c" * 40,
+            "repo": {"id": 1},
+            "ref": "other" if kind == "other-base" else "v2.18-SAIL",
+        },
+        "title": "perf: replay",
+        "labels": [{"name": "perf"}],
+    }
+    vm = quickjs.Context()
+    vm.eval("const pr = " + json.dumps(pr))
+    vm.eval("const permission = " + json.dumps(permission))
+    vm.eval("const body = " + json.dumps("/approve-ppu-ci " + sha))
+    vm.eval("""
+        const outputs = {}, checks = [];
+        let failure = null;
+        const core = {setOutput: (key, value) => { outputs[key] = value; }};
+        const context = {repo: {owner: 'upstream', repo: 'te'}, runId: 4, serverUrl: 'https://github.com',
+                         payload: {comment: {body, user: {login: 'reviewer'}}, issue: {number: 102}}};
+        const github = {rest: {
+            repos: {getCollaboratorPermissionLevel: async ({username}) => {
+                if (username !== 'reviewer') throw new Error('wrong approver');
+                return {data: {permission}};
+            }},
+            pulls: {get: async ({pull_number}) => {
+                if (pull_number !== 102) throw new Error('wrong PR');
+                return {data: pr};
+            }},
+            checks: {create: async check => { checks.push(check.head_sha); return {data: {id: 5}}; }}
+        }};
+    """)
+    script = next(s for s in approve["steps"] if s.get("id") == "pr")["with"]["script"]
+    vm.eval("(async () => {\n" + script + "\n})().catch(error => { failure = String(error); });")
+    while vm.execute_pending_job():
+        pass
+    outputs = json.loads(vm.eval("JSON.stringify(outputs)"))
+    assert (vm.eval("failure") is None) is allowed
+    assert json.loads(vm.eval("JSON.stringify(checks)")) == ([head] if allowed else [])
+    if allowed:
+        assert outputs == {"head_sha": head, "base_sha": pr["base"]["sha"], "check_id": 5,
+                           "pr_title": pr["title"], "pr_labels": '["perf"]'}
+    else:
+        assert not outputs
+
+
 def test_workflow_paths_match_scope():
     workflow = workflow_config()
     trigger = workflow["on"]["pull_request"]
@@ -599,7 +674,7 @@ def test_report_paths_after_failed_step(tmp_path, missing):
 def test_workflow_publisher_isolated():
     workflow = workflow_config()
     gate, publisher = workflow["jobs"]["gate"], workflow["jobs"]["publish"]
-    assert gate["permissions"] == {"contents": "read"}
+    assert gate["permissions"] == {"contents": "read", "actions": "read"}
     assert publisher["permissions"] == {"contents": "write", "pull-requests": "write"}
     assert publisher["needs"] == "gate"
     assert "always()" in publisher["if"] and "!cancelled()" in publisher["if"]
@@ -607,7 +682,7 @@ def test_workflow_publisher_isolated():
     assert "github.event_name == 'pull_request'" in publisher["if"]
     assert publisher["steps"][0]["uses"] == "actions/download-artifact@v4"
     publish = publisher["steps"][-1]
-    assert publish["env"]["PR_NUMBER"] == "${{ github.event.pull_request.number }}"
+    assert publish["env"]["PR_NUMBER"] == "${{ github.event.pull_request.number || github.event.issue.number }}"
     assert "context.issue" not in publish["with"]["script"]
     assert publisher["steps"][0]["with"]["artifact-ids"] == "${{ needs.gate.outputs.report_id }}"
     assert gate["outputs"]["report_id"] == "${{ steps.report_artifact.outputs.artifact-id }}"

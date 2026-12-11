@@ -56,6 +56,15 @@ Coding Guidelines
   introduced by your code). You need to `Sign Your Work`_.
 * Thanks in advance for your patience as we review your contributions; we do appreciate them!
 
+PPU CI for fork pull requests
+-----------------------------
+
+For a fork PR targeting ``v2.18-SAIL``, a maintainer with repository write access
+can review the head commit and comment ``/approve-ppu-ci <full 40-character head SHA>``
+on the PR. This runs the 890P build, smoke tests and applicable performance checks.
+Open **Approved PPU 890 CI** on that commit for logs and artifacts. Each new head
+commit needs its own approval.
+
 Sign Your Work
 --------------
 
