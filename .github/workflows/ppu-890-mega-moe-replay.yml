@@ -17,14 +17,22 @@ on:
       - '.github/workflows/ppu-890-mega-moe-replay.yml'
       - '.github/workflows/publish-mega-moe-report.yml'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      head_sha: {type: string, required: true}
+      base_sha: {type: string, required: true}
+      pr_title: {type: string, required: true}
+      pr_labels: {type: string, required: true}
 permissions:
   contents: read
 concurrency:
-  group: mega-moe-replay-${{ github.event.pull_request.number || github.ref }}
+  group: mega-moe-replay-${{ inputs.head_sha && format('fork-{0}', github.event.issue.number) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   replay:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository ||
+      (github.event_name == 'issue_comment' && inputs.head_sha != '')
     runs-on: k8s-runner-group-cpu-flytiger
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
@@ -32,8 +40,8 @@ jobs:
     container:
       image: ghcr.io/actions/actions-runner:latest
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      BASE: ${{ github.event.pull_request.base.sha || 'v2.18-SAIL' }}
+      HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha || github.sha }}
+      BASE: ${{ inputs.base_sha || github.event.pull_request.base.sha || 'v2.18-SAIL' }}
       RUN_DIR: te-ci/mega-moe/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -44,8 +52,8 @@ jobs:
       - name: Select regression policy
         id: policy
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_TITLE: ${{ inputs.pr_title || github.event.pull_request.title }}
+          PR_LABELS: ${{ inputs.pr_labels || toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           python3 - <<'PYTHON'
           import json, os, runpy, subprocess
@@ -105,12 +113,16 @@ jobs:
   publish:
     name: Publish MegaMoE replay comparison
     needs: replay
-    if: always() && !cancelled() && needs.replay.outputs.artifact_id != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      always() && !cancelled() && needs.replay.outputs.artifact_id != '' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' && inputs.head_sha != ''))
     permissions:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/publish-mega-moe-report.yml
     with:
       report: single-node
+      head_sha: ${{ inputs.head_sha }}
       artifact_id: ${{ needs.replay.outputs.artifact_id }}
       replay_result: ${{ needs.replay.result }}
