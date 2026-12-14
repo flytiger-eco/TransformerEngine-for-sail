@@ -285,3 +285,47 @@ def test_routed_activation_skips_padded_rows():
         torch.testing.assert_close(value[~live], torch.zeros_like(value[~live]), atol=0, rtol=0)
     # A valid zero-probability route still has a derivative with respect to its weight.
     assert dp[0] > 0
+
+
+def test_qwen_swiglu_backward_reduction_order():
+    from transformer_engine.pytorch._mega_moe_train import _activation_grad
+
+    torch.manual_seed(113)
+    rows, width = 4096, 512
+    z = torch.randn((rows, 2 * width), dtype=torch.bfloat16, device="cuda")
+    dy = torch.randn((rows, width), dtype=z.dtype, device=z.device)
+    prob = torch.randn(rows, device=z.device)
+    prob[::11] = 0
+    reference_dz, reference_dp = torch.empty_like(z), torch.empty_like(prob)
+    dz, dp = torch.empty_like(z), torch.empty_like(prob)
+    _activation_grad[(rows,)](dy, z, prob, None, reference_dz, reference_dp, width, width)
+    _activation_grad[(rows,)](dy, z, prob, None, dz, dp, width, width, TWO_WARPS=True, num_warps=2)
+    assert torch.equal(dz.view(torch.int16), reference_dz.view(torch.int16))
+    assert torch.equal(dp.view(torch.int32), reference_dp.view(torch.int32))
+
+
+@pytest.mark.parametrize("width", [2304, 3072])
+@pytest.mark.parametrize("save_raw", [False, True])
+def test_wide_swiglu_backward_reduction_order(width, save_raw):
+    from transformer_engine.pytorch._mega_moe_train import _activation_grad
+
+    torch.manual_seed(149)
+    rows = 512
+    z = torch.randn((rows, 2 * width), dtype=torch.bfloat16, device="cuda")
+    dy = torch.randn((rows, width), dtype=z.dtype, device=z.device)
+    prob = torch.randn(rows, device=z.device)
+    prob[::11] = 0
+    raw = torch.randn((rows, width), device=z.device) if save_raw else None
+    route = None
+    if width == 2304:
+        route = torch.arange(rows, device=z.device)
+        route[::3] = -1
+        z[::3] = dy[::3] = prob[::3] = float("nan")
+        if raw is not None:
+            raw[::3] = float("nan")
+    reference_dz, reference_dp = torch.empty_like(z), torch.empty_like(prob)
+    dz, dp = torch.empty_like(z), torch.empty_like(prob)
+    _activation_grad[(rows,)](dy, z, prob, raw, reference_dz, reference_dp, width, 4096, route)
+    _activation_grad[(rows,)](dy, z, prob, raw, dz, dp, width, 1024, route)
+    assert torch.equal(dz.view(torch.int16), reference_dz.view(torch.int16))
+    assert torch.equal(dp.view(torch.int32), reference_dp.view(torch.int32))

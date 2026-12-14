@@ -70,25 +70,88 @@ def _save_activation(z, prob, raw, y, route=None):
 
 
 @triton.jit
-def _activation_grad(dy, z, prob, raw, dz, dp, I: tl.constexpr, B: tl.constexpr, route=None):
+def _sum_grad_lanes(partial):
+    # Sum the 32 lanes in each original warp, then combine its four warp totals.
+    for bit in tl.static_range(5):
+        partial = tl.sum(tl.reshape(partial, (4, 2, 16 >> bit)), axis=1)
+    return tl.sum(tl.sum(tl.reshape(partial, (2, 2)), axis=0), axis=0)
+
+
+@triton.jit
+def _sum_grad_512(terms):
+    # Preserve the four-warp reduction tree while using two warps per row.
+    # Each original lane first summed four adjacent elements left to right.
+    even, odd = tl.split(tl.reshape(terms, (128, 2, 2)))
+    x0, x2 = tl.split(even)
+    x1, x3 = tl.split(odd)
+    return _sum_grad_lanes(((x0 + x1) + x2) + x3)
+
+
+@triton.jit
+def _accumulate_grad_1024(terms, partial, FIRST: tl.constexpr):
+    # The width-4096 reduction assigns eight adjacent columns to each of
+    # 128 lanes, then continues that lane's sum at column + 1024.
+    even, odd = tl.split(tl.reshape(terms, (128, 2, 2, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    x0, x4 = tl.split(a)
+    x1, x5 = tl.split(b)
+    x2, x6 = tl.split(c)
+    x3, x7 = tl.split(d)
+    if FIRST:
+        partial = x0 + x1
+    else:
+        partial = (partial + x0) + x1
+    return (((((partial + x2) + x3) + x4) + x5) + x6) + x7
+
+
+@triton.jit
+def _activation_grad(
+    dy,
+    z,
+    prob,
+    raw,
+    dz,
+    dp,
+    I: tl.constexpr,
+    B: tl.constexpr,
+    route=None,
+    TWO_WARPS: tl.constexpr = False,
+):
     r = tl.program_id(0)
-    j = tl.arange(0, B)
+    lanes = tl.arange(0, B)
     base = r.to(tl.int64) * I
     if route is not None:
         if tl.load(route + r) < 0:
-            tl.store(dz + 2 * base + j, 0.0, j < I)
-            tl.store(dz + 2 * base + I + j, 0.0, j < I)
+            for block in tl.static_range(triton.cdiv(I, B)):
+                j = block * B + lanes
+                tl.store(dz + 2 * base + j, 0.0, j < I)
+                tl.store(dz + 2 * base + I + j, 0.0, j < I)
             tl.store(dp + r, 0.0)
             return
-    g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
-    u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
-    grad = tl.load(dy + base + j, j < I, 0).to(tl.float32)
-    s = tl.sigmoid(g)
-    scaled = grad * tl.load(prob + r)
-    tl.store(dz + 2 * base + j, scaled * u * s * (1.0 + g * (1.0 - s)), j < I)
-    tl.store(dz + 2 * base + I + j, scaled * (g * s), j < I)
-    h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
-    tl.store(dp + r, tl.sum(grad * h, 0))
+    weight = tl.load(prob + r)
+    if B < I:
+        tl.static_assert(B == 1024 and (I == 2304 or I == 3072))
+        partial = tl.full((128,), 0.0, tl.float32)
+    for block in tl.static_range(triton.cdiv(I, B)):
+        j = block * B + lanes
+        g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
+        u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
+        grad = tl.load(dy + base + j, j < I, 0).to(tl.float32)
+        s = tl.sigmoid(g)
+        scaled = grad * weight
+        tl.store(dz + 2 * base + j, scaled * u * s * (1.0 + g * (1.0 - s)), j < I)
+        tl.store(dz + 2 * base + I + j, scaled * (g * s), j < I)
+        h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
+        if B < I:
+            partial = _accumulate_grad_1024(grad * h, partial, block == 0)
+        elif TWO_WARPS:
+            tl.static_assert(I == 512 and B == 512)
+            tl.store(dp + r, _sum_grad_512(grad * h))
+        else:
+            tl.store(dp + r, tl.sum(grad * h, 0))
+    if B < I:
+        tl.store(dp + r, _sum_grad_lanes(partial))
 
 
 def _stage(state, group, source, cap, topk, dropped):
@@ -159,6 +222,8 @@ class _Train(torch.autograd.Function):
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
             if x.size(0):
                 width = y.size(1)
+                two_warps = width == 512 and x.size(0) >= 4096
+                block = 1024 if width in (2304, 3072) else triton.next_power_of_2(width)
                 _activation_grad[(x.size(0),)](
                     dh,
                     z,
@@ -167,8 +232,10 @@ class _Train(torch.autograd.Function):
                     dz,
                     dp,
                     width,
-                    triton.next_power_of_2(width),
+                    block,
                     route if ctx.mask_padding else None,
+                    TWO_WARPS=two_warps,
+                    num_warps=2 if two_warps else 4,
                 )
             tex._mega_moe_train_linear(dz, w1, *args, False, False, True, topk=plan.topk)
             state.handle.barrier(channel=2)
