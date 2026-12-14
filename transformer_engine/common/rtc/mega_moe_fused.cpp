@@ -106,9 +106,29 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   const auto name =
       concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_", pull ? "pull" : "scatter");
   const bool scatter_only = !pull && p.d == nullptr;
+  const bool fast_fc1 = activation && p.raw == nullptr && p.peer[8] == nullptr &&
+                        ((p.k == 2048 && p.n == 1024) || (p.k == 5120 && p.n == 4608) ||
+                         (p.k == 3584 && p.n == 6144));
+  const bool sigmoid_table = fast_fc1 && p.n == 1024;
+  // Vector writes pay off on larger routed 5120x4608 owner matrices.
+  const bool vector_fc1 = fast_fc1 && p.n == 4608 && p.tiles >= 50;
+  // The fused training backend requires 224 KiB of opt-in shared memory.
+  const int sms = cuda::sm_count();
+  // Unused peer slots are zero. Slot 8 distinguishes EP8 from EP16.
+  const bool qwen_scatter = scatter_only && p.peer[8] == nullptr && p.topk == 8 && p.n == 2048 &&
+                            p.k == (transpose ? 512 : 1024) && p.capacity == 4096 &&
+                            p.tiles >= 3 * sms;
+  const bool split_scatter = qwen_scatter && sms == 39 && p.tiles <= 4 * sms;
+  const bool half_scatter = split_scatter && transpose;
+  const bool narrow_scatter = split_scatter && !transpose;
+  // Dgrad uses 144 KiB of GEMM scratch alongside the previous 68 KiB result.
+  const int smem = narrow_scatter ? 217088 : 196608 + (sigmoid_table ? 8192 * sizeof(float) : 0);
   const auto label = concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk,
                                     scatter_only ? "_direct" : "", p.links ? "_fanout" : "",
-                                    activation ? "_activation" : "");
+                                    activation ? "_activation" : "", fast_fc1 ? "_fast" : "",
+                                    fast_fc1 && p.mask_padding ? "_mask" : "", sigmoid_table ? "_table" : "",
+                                    vector_fc1 ? "_vec8" : "", half_scatter ? "_m128" : "",
+                                    narrow_scatter ? "_n128" : "");
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -123,25 +143,29 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            concat_strings("-DTRAIN_PULL=", static_cast<int>(pull)),
            concat_strings("-DTRAIN_FANOUT=", static_cast<int>(p.links != nullptr)),
            concat_strings("-DTRAIN_ACTIVATION=", static_cast<int>(activation)),
+           concat_strings("-DTRAIN_FAST_FC1=", static_cast<int>(fast_fc1)),
+           concat_strings("-DTRAIN_VECTOR_FC1=", static_cast<int>(vector_fc1)),
+           concat_strings("-DTRAIN_FC1_SIGMOID_TABLE=", static_cast<int>(sigmoid_table)),
+           concat_strings("-DTRAIN_FC1_MASK=", static_cast<int>(fast_fc1 && p.mask_padding)),
            concat_strings("-DTRAIN_SCATTER_ONLY=", static_cast<int>(scatter_only)),
            concat_strings("-DTRAIN_TOPK=", p.topk), concat_strings("-DTRAIN_K=", p.k),
            concat_strings("-DTRAIN_N=", p.n)});
+      if (half_scatter) opts.emplace_back("-DTRAIN_HALF_SCATTER=1");
+      if (narrow_scatter) opts.emplace_back("-DTRAIN_NARROW_SCATTER=1");
       manager.compile(label, name, string_code_mega_moe_train_cuh, "mega_moe_train.cu", opts,
                       headers());
       manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                     196608);
+                                     smem);
       configured.insert({cuda::current_device(), label});
     }
   }
-  const int sms = cuda::sm_count();
-  // The peer array is zero-initialized and contains either eight or sixteen nonempty buffers.
-  // Direct scatter has no grid barrier. With at least three waves of row tiles, its eight
-  // column tiles per row provide enough work for four waves of independently scheduled CTAs.
-  if (scatter_only && p.peer[8] == nullptr && p.topk == 8 && p.n == 2048 &&
-      p.k == (transpose ? 512 : 1024) && p.capacity == 4096 && p.tiles >= 3 * sms) {
-    manager.launch(label, 4 * sms, 512, 196608, stream, p);
+  if (split_scatter) {
+    // One persistent CTA per SM, with eight projection and eight return warps.
+    manager.launch(label, sms, 512, smem, stream, p);
+  } else if (qwen_scatter) {
+    manager.launch(label, 4 * sms, 512, smem, stream, p);
   } else {
-    manager.launch_cooperative(label, sms, 512, 196608, stream, p);
+    manager.launch_cooperative(label, sms, 512, smem, stream, p);
   }
 }
 }  // namespace transformer_engine::rtc

@@ -188,7 +188,7 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     }
     blocks_per_sm = it->second;
   }
-  // Compact weight gradients can run two persistent CTAs per CU.
+  // Compact weight gradients can run two CTAs per CU.
   const int sm = cuda::sm_count();
   int blocks = sm;
   if (wgrad) {
@@ -196,7 +196,15 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     // Leave the requested CUs available for the concurrent source-gradient return.
     blocks = int(std::min<int64_t>(std::max(1, sm - p.reserve_sms), count));
   }
-  manager.launch(label, blocks * blocks_per_sm, threads, smem, stream, p);
+  // Give the scheduler one CTA per run of adjacent columns. The compact
+  // path has no reserved SMs, and experts can have different K lengths.
+  int grid = blocks * blocks_per_sm;
+  if (compact_wgrad && p.output_width == 4608 && n == 5120) {
+    grid = p.groups * (4608 / 128) * 2;
+  } else if (compact_wgrad && p.output_width == 5120 && n == 2304) {
+    grid = p.groups * (5120 / 128);
+  }
+  manager.launch(label, grid, threads, smem, stream, p);
 }
 
 void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projection,
