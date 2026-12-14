@@ -19,7 +19,7 @@ _cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 
 _avail = availability.is_available() if torch.cuda.is_available() else False
 _tier_b = pytest.mark.skipif(not _avail, reason="DeepGEMM backend unavailable on this device")
 _nvidia_only = pytest.mark.skipif(
-    not _avail or availability.vendor() != "nvidia", reason="NVIDIA-only feature"
+    not _avail or availability.vendor() != "upstream", reason="NVIDIA-only feature"
 )
 
 
@@ -91,8 +91,8 @@ def _reference_bf16(a, b, layout):
     ],
 )
 def test_bf16_layouts(monkeypatch, layout, grad, shape_a, shape_b):
-    if layout != "TN" and availability.vendor() != "nvidia":
-        pytest.skip("PPU fork only supports dense NT (fprop)")
+    if layout != "TN" and availability.vendor() != "upstream":
+        pytest.skip("Sail DeepGEMM only supports dense NT (fprop)")
     _enable(monkeypatch)
     a = torch.randn(*shape_a, dtype=torch.bfloat16, device="cuda")
     b = torch.randn(*shape_b, dtype=torch.bfloat16, device="cuda")
@@ -194,3 +194,23 @@ def test_cuda_graph_capture(monkeypatch):
         graph.replay()
     assert tuple(out.shape) == (64, 256)
     torch.testing.assert_close(out, layer(x), rtol=2e-2, atol=2e-2)
+
+
+def test_backend_support_matrix():
+    from transformer_engine.pytorch.deepgemm_backend.backends.sail import (  # pylint: disable=import-outside-toplevel
+        SailBackend,
+    )
+    from transformer_engine.pytorch.deepgemm_backend.backends.upstream import (  # pylint: disable=import-outside-toplevel
+        UpstreamBackend,
+    )
+
+    upstream = UpstreamBackend(None)
+    sail = SailBackend(None)
+    assert upstream.supports(op="nt", dtype="bf16", grad=False)
+    assert upstream.supports(op="tn", dtype="bf16", grad=True)
+    assert upstream.supports(op="nt", dtype="mxfp8", grad=False)
+    assert not upstream.supports(op="tn", dtype="mxfp8", grad=False)
+    assert sail.supports(op="nt", dtype="bf16", grad=False)
+    assert not sail.supports(op="nt", dtype="bf16", grad=True)
+    assert not sail.supports(op="tn", dtype="bf16", grad=True)
+    assert not sail.supports(op="nt", dtype="mxfp8", grad=False)

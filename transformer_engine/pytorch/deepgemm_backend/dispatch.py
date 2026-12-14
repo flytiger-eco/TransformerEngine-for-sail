@@ -7,20 +7,23 @@ quantized storages, so MXFP8 scale tensors are still available. Anything that
 does not match the contract below returns ``None`` and the caller proceeds with
 the native TE path.
 
-Supported contracts
--------------------
-* ``layout="TN"`` (fprop)      -> DeepGEMM ``gemm_nt(B, A)``
-* ``layout="NN"`` + ``grad``   (dgrad) -> DeepGEMM ``gemm_tn(B.T, A)``
-* ``layout="NT"`` + ``grad``   (wgrad) -> DeepGEMM ``gemm_tn(B, A)``
+TE layout -> canonical DeepGEMM operation
+-----------------------------------------
+* ``layout="TN"`` (fprop)             -> ``nt``: ``B @ A.T``
+* ``layout="NN"`` + ``grad`` (dgrad)  -> ``tn``: ``(B.T).T @ A``
+* ``layout="NT"`` + ``grad`` (wgrad)  -> ``tn``: ``B.T @ A``
 
-TE computes in column-major terms, so the row-major output shape is
-``(n, m)`` with ``m = A0 if transa else A1`` and ``n = B1 if transb else B0``.
+TE computes in column-major terms, so the row-major output shape is ``(n, m)``
+with ``m = A0 if transa else A1`` and ``n = B1 if transb else B0``.
+
+Backend-specific capabilities live in ``backends/``; this module only performs
+the shared contract checks and operand normalization.
 """
 
 import torch
 
 from . import env
-from .availability import backend, vendor
+from .availability import backend
 from .scale_layout import packed_scales_int32
 
 _MXFP8_DTYPE = torch.float8_e4m3fn
@@ -151,36 +154,39 @@ def try_gemm(
     elif tuple(out.shape) != out_shape or not out.is_contiguous() or out.device != device:
         return None
 
-    module = backend()
-    if module is None:
+    bk = backend()
+    if bk is None:
         return None
-    if vendor() == "ppu":
-        # The PPU fork only provides dense BF16 NT; everything else falls back.
-        if is_mxfp8 or layout != "TN" or grad:
-            return None
-        if not A.is_contiguous() or not B.is_contiguous():
-            return None
 
+    dtype_name = "mxfp8" if is_mxfp8 else "bf16"
     try:
         if is_bf16:
             if layout == "TN":
-                call = lambda: module.bf16_gemm_nt(B, A, out, c=out if accumulate else None)
+                op, lhs, rhs = "nt", B, A
             elif layout == "NN":
-                call = lambda: module.bf16_gemm_tn(
-                    B.transpose(0, 1), A, out, c=out if accumulate else None
-                )
+                op, lhs, rhs = "tn", B.transpose(0, 1), A
             else:  # NT
-                call = lambda: module.bf16_gemm_tn(B, A, out, c=out if accumulate else None)
+                op, lhs, rhs = "tn", B, A
+            if not bk.supports(op=op, dtype=dtype_name, grad=bool(grad)):
+                return None
+            bk.gemm(op=op, dtype=dtype_name, a=lhs, b=rhs, out=out, accumulate=accumulate)
         else:
+            op = "nt"
+            if not bk.supports(op=op, dtype=dtype_name, grad=bool(grad)):
+                return None
             a_data, a_scale = _mxfp8_operand(B, rows=b0, k=k)
             b_data, b_scale = _mxfp8_operand(A, rows=a0, k=k)
-            call = lambda: module.fp8_gemm_nt(
-                (a_data, a_scale), (b_data, b_scale), out, recipe=(1, 1, 32)
+            bk.gemm(
+                op=op,
+                dtype=dtype_name,
+                a=(a_data, a_scale),
+                b=(b_data, b_scale),
+                out=out,
+                accumulate=accumulate,
             )
-        call()
     except Exception as exc:  # fall back on any shape/layout/kernel mismatch
         _warn(f"{type(exc).__name__}: {exc}")
         return None
 
-    STATS["mxfp8" if is_mxfp8 else "bf16"] += 1
+    STATS[dtype_name] += 1
     return out, None, None, None
