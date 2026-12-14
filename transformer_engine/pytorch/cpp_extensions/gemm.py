@@ -21,6 +21,7 @@ from ..utils import (
 )
 
 from ..quantized_tensor import QuantizedTensorStorage, Quantizer
+from ..deepgemm_backend import try_gemm as _deepgemm_try_gemm
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.float8_tensor import Float8CurrentScalingQuantizer, Float8Quantizer
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
@@ -256,6 +257,29 @@ def general_gemm(
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     transa = layout[0] == "T"
     transb = layout[1] == "T"
+
+    # Optional DeepGEMM backend (BF16 / MXFP8 dense). Returns None whenever the
+    # call does not match its contract, in which case the native path runs.
+    deepgemm_out = _deepgemm_try_gemm(
+        A,
+        B,
+        out,
+        out_dtype,
+        quantization_params,
+        gelu,
+        gelu_in,
+        alpha,
+        beta,
+        accumulate,
+        layout,
+        bias,
+        grad,
+        ub,
+        extra_output,
+        bulk_overlap,
+    )
+    if deepgemm_out is not None:
+        return deepgemm_out
 
     debug_quantizer = None
     if isinstance(quantization_params, DebugQuantizer):
