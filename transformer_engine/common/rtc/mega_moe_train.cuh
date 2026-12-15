@@ -501,14 +501,75 @@ __device__ __forceinline__ void project_activation_tile(const MegaMoETrainArgs &
   __syncthreads();
 }
 #endif
-template <int Stripes = 1>
+
+// Many rows late in dgrad2 have already been filled by an earlier route head.
+// Resolve several independent heads per warp before issuing any peer loads.
+// A partial batch must not fetch rows owned by the next phase.
+template <int Rows>
+__device__ __forceinline__ void pull_dgrad_batch(const MegaMoETrainArgs &p, int first,
+                                                 int row_stride, int stop) {
+  constexpr int segments = TRAIN_K / 256;
+
+  int link[Rows], src[Rows], row[Rows];
+  const B *from[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    row[r] = first + r * row_stride;
+    link[r] = row[r] < stop ? p.links[row[r]] : -1;
+    const auto route = link[r] < 0 ? int64_t(-1) : static_cast<const int64_t *>(p.route)[row[r]];
+    src[r] = route < 0 ? -1 : static_cast<int>(route >> 32);
+    const auto token = static_cast<unsigned>(route) / TRAIN_TOPK;
+    from[r] =
+        src[r] < 0 ? nullptr : static_cast<const B *>(p.peer[src[r]]) + int64_t(token) * TRAIN_K;
+  }
+  uint4 packets[Rows][segments];
+  // Load all eight 512-byte segments of each head before walking any fanout chain.
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    if (link[r] < 0) continue;
+#pragma unroll
+    for (int s = 0; s < segments; ++s) {
+      if (src[r] < 0) {
+        packets[r][s] = make_uint4(0, 0, 0, 0);
+      } else if (src[r] == p.rank) {
+        packets[r][s] = __ppu_global_ldcg_bulk_b32x4(from[r] + s * 256);
+      } else {
+        packets[r][s] = __ppu_remote_load_bulk_b32x4(from[r] + s * 256);
+      }
+    }
+  }
+  // Keep the compiler from moving dependent stores into the load batch.
+  asm volatile("" ::: "memory");
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    if (link[r] < 0) continue;
+    int dest = row[r], next = link[r];
+#pragma unroll 1
+    for (int copy = 0; copy < TRAIN_TOPK; ++copy) {
+      auto *to = static_cast<B *>(p.a) + int64_t(dest) * TRAIN_K;
+#pragma unroll
+      for (int j = 0; j < segments; ++j)
+        __ppu_global_store_bulk_volatile_b32x4(to + j * 256, packets[r][j]);
+      if (next <= dest + 1 || next > p.tiles * 256) break;
+      dest = next - 1;
+      next = ~p.links[dest];
+    }
+  }
+}
+
+template <int Stripes = 1, int Rows = 1>
 __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, int ctas, int first,
                                           int end) {
   static_assert(256 % Stripes == 0);
   constexpr int segments = TRAIN_K / 256;
   for (int row =
            first * 256 + (cta * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) / 32;
-       row < end * 256; row += ctas * static_cast<int>(blockDim.x) / 32) {
+       row < end * 256; row += Rows * ctas * static_cast<int>(blockDim.x) / 32) {
+    if constexpr (Rows > 1) {
+      static_assert(Stripes == 1 && TRAIN_K == 2048 && TRAIN_FANOUT);
+      pull_dgrad_batch<Rows>(p, row, ctas * static_cast<int>(blockDim.x) / 32, end * 256);
+      continue;
+    }
     int source = row;
     if constexpr (Stripes > 1) {
       const int offset = row - first * 256;
@@ -577,6 +638,14 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
   }
 }
 
+// The next group may have incremented the high byte before this wait starts.
+__device__ __forceinline__ void wait_first_batch(const int *counter, int expected) {
+  unsigned arrived;
+  do {
+    asm volatile("ppu.ld.acquire.sys.b32 %0, [%1];" : "=r"(arrived) : "l"(counter) : "memory");
+  } while ((arrived & 255) != expected);
+}
+
 __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, char *smem) {
   const int cta = blockIdx.x, ctas = gridDim.x;
   // The peer array is zero-initialized. Only EP8 leaves slot 8 empty.
@@ -584,14 +653,15 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
        p.tiles >= 3 * ctas && p.tiles <= 4 * ctas) ||
       (kDeepSeek && p.peer[8] == nullptr && ctas == 39 && p.capacity == 1024 && p.tiles >= 48 &&
        p.tiles <= 54)) {
-    // All CTAs pull [0, first). The producers then publish [first, middle)
-    // and [middle, tiles) while the remaining CTAs compute the previous batch.
+    // Producers publish [first, middle) and [middle, tiles) while the other
+    // CTAs project the preceding batch.
     struct Schedule {
       int first, middle, producers;
     };
     // 32 consumers process five full waves of four columns in each FC1 range.
-    // Dgrad2 has two columns and uses five waves followed by two.
-    constexpr Schedule qwen = kQwenFC1 ? Schedule{40, 80, 7} : Schedule{80, 112, 7};
+    // Dgrad2 has two columns. After the short prefix, 30 consumers run
+    // four full waves on 60 tiles, then three on the next 45.
+    constexpr Schedule qwen = kQwenFC1 ? Schedule{40, 80, 7} : Schedule{65, 110, 9};
     // DeepSeek FC1 has 18 columns, so the second batch fills three waves of
     // 30 CTAs. With nine dgrad2 columns, the suffix after tile 18 exceeds
     // eight waves at 53 tiles. Splitting at 28 keeps it to six waves.
@@ -601,35 +671,53 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     const Schedule plan = kDeepSeek ? deepseek : qwen;
     const int first = plan.first, middle = plan.middle, producers = plan.producers;
     const int consumers = ctas - producers;
-    // Spread adjacent warps across the dgrad prefix while all CTAs pull.
-    // The smaller producer group below keeps consecutive row assignments.
-    pull_rows<kQwenDgrad2 ? 4 : 1>(p, cta, ctas, 0, first);
-    // FC1 producers can start the next pull immediately. Consumers must
-    // see the complete prefix before reading the packed input.
+    // Each of the two ready words can independently count two batches.
+    // At most 39 CTAs increment each byte, so the counts cannot carry.
     constexpr int suffix_unit = 1 << 8;
-    if constexpr (kQwenFC1) {
+    constexpr int rows_per_warp = kQwenDgrad2 ? 4 : 1;
+    constexpr int early_consumers = 2;
+    const int prefix_producers = ctas - early_consumers;
+    const int prefix_ready = kQwenDgrad2 ? ctas + prefix_producers * suffix_unit : ctas;
+    constexpr int start = kQwenDgrad2 ? 5 : 0;
+    if constexpr (kQwenDgrad2) {
+      // Two CTAs project the first five tiles while 37 pull the remaining 60.
+      // Only consumers wait. Producers can move directly to their next range.
+      pull_rows<4>(p, cta, ctas, 0, start);
       if (!threadIdx.x) atomicAdd(p.ready, 1);
+      if (cta < prefix_producers) {
+        pull_rows<4>(p, cta, prefix_producers, start, first);
+        if (!threadIdx.x) atomicAdd(p.ready, suffix_unit);
+      } else {
+        if (!threadIdx.x) wait_first_batch(p.ready, ctas);
+        __syncthreads();
+        project_rows(p, cta - prefix_producers, early_consumers, 0, start, smem);
+      }
     } else {
-      grid_barrier<1>(p.ready);
+      pull_rows(p, cta, ctas, 0, first);
+      if constexpr (kQwenFC1) {
+        if (!threadIdx.x) atomicAdd(p.ready, 1);
+      } else {
+        grid_barrier<1>(p.ready);
+      }
     }
 
-    // Fanout writes only to later rows. Count FC1 middle and suffix arrivals
+    // Fanout writes only to later rows. Count middle and suffix arrivals
     // in separate bytes so a fast suffix cannot release the middle early.
     if (cta < producers) {
-      pull_rows(p, cta, producers, first, middle);
+      pull_rows<1, rows_per_warp>(p, cta, producers, first, middle);
       if (!threadIdx.x) atomicAdd(p.ready + 1, 1);
-      pull_rows(p, cta, producers, middle, p.tiles);
-      if constexpr (kQwenFC1) {
+      pull_rows<1, rows_per_warp>(p, cta, producers, middle, p.tiles);
+      if constexpr (kQwenFC1 || kQwenDgrad2) {
         if (!threadIdx.x) atomicAdd(p.ready + 1, suffix_unit);
       }
     } else {
-      if constexpr (kQwenFC1) {
-        if (!threadIdx.x) fused_moe::wait_epoch(p.ready, ctas);
+      if constexpr (kQwenFC1 || kQwenDgrad2) {
+        if (!threadIdx.x) fused_moe::wait_epoch(p.ready, prefix_ready);
         __syncthreads();
       }
-      project_rows(p, cta - producers, consumers, 0, first, smem);
+      project_rows(p, cta - producers, consumers, start, first, smem);
       if (!threadIdx.x) {
-        if constexpr (kQwenFC1) {
+        if constexpr (kQwenFC1 || kQwenDgrad2) {
           unsigned arrived;
           do {
             asm volatile("ppu.ld.acquire.sys.b32 %0, [%1];"
@@ -647,8 +735,8 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     // Suffix tasks have disjoint outputs. They need every producer's
     // writes but do not have to wait for other consumers to finish.
     if (!threadIdx.x) {
-      if constexpr (kQwenFC1) {
-        fused_moe::wait_epoch(p.ready, ctas);
+      if constexpr (kQwenFC1 || kQwenDgrad2) {
+        fused_moe::wait_epoch(p.ready, prefix_ready);
         fused_moe::wait_epoch(p.ready + 1, producers * (suffix_unit + 1));
       } else {
         if (cta < producers) atomicAdd(p.ready, 1);
