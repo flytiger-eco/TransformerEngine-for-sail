@@ -208,7 +208,12 @@ struct CollectiveMma<
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate.
+  // A split CTA may reserve some warps for the previous tile's epilogue.
+  // A zero count retains the CTA-wide barriers of a regular collective.
   template <
+    int MmaThreads = 0,
+    bool IssueEarly = false,
+    bool SingleIssuer = false,
     class FrgTensorD,
     class TensorA,
     class TensorB,
@@ -240,8 +245,16 @@ struct CollectiveMma<
     static constexpr bool SplitAIU = !(size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256 &&
                                      !(is_same_v<StrideA, cutlass::detail::TagToStrideA_t<layout::ColumnMajor>>
                                        && is_same_v<StrideB, cutlass::detail::TagToStrideB_t<layout::RowMajor>>)) &&
-                                   WARP_NUM >= 2;
+                                   WARP_NUM >= 2 && !SingleIssuer;
 
+    auto sync_mma = []() {
+      if constexpr (MmaThreads > 0) {
+        static_assert(MmaThreads == WARP_NUM * 32);
+        __barrier_sync_count(1, MmaThreads);
+      } else {
+        __syncthreads();
+      }
+    };
     int warp_idx = canonical_warp_idx_sync();
 
     // Construct shared memory tiles
@@ -275,9 +288,11 @@ struct CollectiveMma<
     // With row-major A, reserve a slot to issue the next loads before the CTA
     // waits. Column-major A benefits from prefilling all three stages.
 #if NVTE_GG_COMMON_K && NVTE_GG_N_EXPAND != 4 && NVTE_GG_ARCH == 89 && !NVTE_GG_TRANS_A
-    constexpr bool early_issue = DispatchPolicy::Stages == 3 && size<2>(TileShape{}) == 64;
+    constexpr bool early_issue =
+        IssueEarly || (DispatchPolicy::Stages == 3 && size<2>(TileShape{}) == 64);
 #else
-    constexpr bool early_issue = false;
+    // A ragged reduction may explicitly opt in when a spare stage is available.
+    constexpr bool early_issue = IssueEarly;
 #endif
     constexpr int prefill = early_issue ? DispatchPolicy::Stages - 1 : DispatchPolicy::Stages;
     CUTLASS_PRAGMA_UNROLL
@@ -346,7 +361,7 @@ struct CollectiveMma<
 
     // Only the first tile must be ready for the initial register load.
     cp_async_wait<prefill - 1>();
-    __syncthreads();
+    sync_mma();
 
     // Prefetch the first rmem from the first k-tile
     copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
@@ -389,7 +404,7 @@ struct CollectiveMma<
           // Single k_block per tile: the tile about to be prefetched was
           // issued in the previous iteration, wait for it first.
           cp_async_wait<DispatchPolicy::Stages-2>();
-          __syncthreads();
+          sync_mma();
         }
         // Load A, B shmem->regs for k_block+1
         auto k_block_next = (k_block + Int<1>{}) % K_BLOCK_MAX;  // static
@@ -412,7 +427,7 @@ struct CollectiveMma<
       if (k_block == K_ISSUE_BLOCK) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();
-        __syncthreads();
+        sync_mma();
 
         if constexpr (!early_issue) issue_next();
         // Advance the tile
@@ -455,7 +470,7 @@ struct CollectiveMma<
     // __syncthreads();
   }
   // Keep the K pipeline active across adjacent N tiles.
-  template <class Acc, class TensorA, class TensorB, class AfterNTile>
+  template <bool ShortReduction = false, class Acc, class TensorA, class TensorB, class AfterNTile>
   CUTLASS_DEVICE void compute_nexpand(Acc& accum, TensorA gA, TensorB gB,
                                       int k_tiles_per_n, int thread_idx, char* smem_buf,
                                       AfterNTile&& after_n_tile, int n_tile_start, int columns = 4) {
@@ -479,10 +494,22 @@ struct CollectiveMma<
     int load_k = 0, load_n = 0;
     auto issue_stage = [&](int pipe, auto initial_full_tile) {
       auto issue_load = [&]() {
-        copy_aiu<true>(
-            gmem_tiled_copy_A, tAgA(_,_,_,load_k), tAsA(_,_,_,pipe),
-            gmem_tiled_copy_B, tBgB(_,_,_,n_tile_start + load_n,load_k),
-            tBsB(_,_,_,pipe), warp_idx);
+        if constexpr (ShortReduction) {
+          static_assert(DispatchPolicy::Stages == 2);
+          // A is invariant across columns. For one or two K tiles the prologue
+          // populates every stage with the exact A tile needed on every reuse.
+          if (warp_idx == 0) {
+            if (decltype(initial_full_tile)::value || k_tiles_per_n > 2)
+              copy(gmem_tiled_copy_A, tAgA(_,_,_,load_k), tAsA(_,_,_,pipe));
+          } else if (warp_idx == 1) {
+            copy(gmem_tiled_copy_B, tBgB(_,_,_,n_tile_start + load_n,load_k), tBsB(_,_,_,pipe));
+          }
+        } else {
+          copy_aiu<true>(
+              gmem_tiled_copy_A, tAgA(_,_,_,load_k), tAsA(_,_,_,pipe),
+              gmem_tiled_copy_B, tBgB(_,_,_,n_tile_start + load_n,load_k),
+              tBsB(_,_,_,pipe), warp_idx);
+        }
         if (++load_k == k_tiles_per_n) { load_k = 0; ++load_n; }
       };
       if constexpr (decltype(initial_full_tile)::value) issue_load();
@@ -526,7 +553,15 @@ struct CollectiveMma<
       }
       bool last = k_block == K_BLOCK_MAX - 1 && remaining == -DispatchPolicy::Stages;
       if (!last) {
-        if constexpr (K_BLOCK_MAX == 1) {
+        if constexpr (ShortReduction) {
+          static_assert(K_BLOCK_MAX > 1);
+          // The freed stage was refilled one block ago. Wait for the next
+          // read stage only, leaving the new transfer in flight.
+          if (k_block == K_BLOCK_MAX - 1) {
+            cp_async_wait<1>();
+            __syncthreads();
+          }
+        } else if constexpr (K_BLOCK_MAX == 1) {
           cp_async_wait<DispatchPolicy::Stages-2>();
           __syncthreads();
         }
@@ -542,7 +577,7 @@ struct CollectiveMma<
         cute::gemm(tiled_mma, accum, tCrA(_,_,idx), tCrB(_,_,idx), accum);
       }
       if (k_block == K_ISSUE_BLOCK) {
-        cp_async_wait<DispatchPolicy::Stages-2>();
+        if constexpr (!ShortReduction) cp_async_wait<DispatchPolicy::Stages-2>();
         __syncthreads();
         issue_stage(read_pipe, cute::false_type{});
         if (++read_pipe == DispatchPolicy::Stages) read_pipe = 0;

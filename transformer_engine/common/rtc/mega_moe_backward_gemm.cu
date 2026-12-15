@@ -94,29 +94,22 @@ static_assert(Gemm::SharedStorageSize == (NVTE_MOE_WGRAD_M128 ? 98304 : 196608))
 #if NVTE_MOE_WGRAD_M128
 // Every expert owns a complete, identically shaped dW matrix. A work item
 // always owns the same columns, even when a ragged K uses individual GEMMs.
-template <bool Octets = false>
 __device__ void compact_wgrad(const Args &p, char *smem) {
   constexpr int n = NVTE_MOE_COMMON_N, m = NVTE_MOE_WEIGHT_ROWS;
-  constexpr int ntiles = n / RaggedGemm::BN, groups_of_four = ntiles / 4;
-  static_assert(!Octets || ntiles == 20);
-  constexpr int items_per_row = Octets ? 3 : groups_of_four + ntiles % 4;
-  constexpr int per_group = (m / RaggedGemm::BM) * items_per_row;
+  constexpr int ntiles = n / RaggedGemm::BN, rows = m / RaggedGemm::BM;
+  constexpr bool w1 = m == 4608 && n == 5120, w2 = m == 5120 && n == 2304;
+  // Split the 20 columns of W1 evenly. Each W2 row has nine columns.
+  // Neighboring CTAs project different rows against the same B tiles.
+  constexpr int span = w1 ? 10 : (w2 ? 9 : 4);
+  constexpr int runs = ntiles / span, items = runs + ntiles % span;
+  constexpr int per_group = rows * items;
   static_assert(n % RaggedGemm::BN == 0 && m % RaggedGemm::BM == 0);
   for (int work = blockIdx.x; work < p.groups * per_group; work += gridDim.x) {
     const int group = work / per_group;
-    const int row = work % per_group / items_per_row;
-    int item = work % items_per_row;
-    if constexpr (Octets || (m == 5120 && n == 2304)) {
-      // Rotate the tail between CTAs when the persistent grid is divisible by three.
-      if (Octets || gridDim.x % items_per_row == 0) {
-        const int phase = work / items_per_row % items_per_row;
-        item += phase;
-        if (item >= items_per_row) item -= items_per_row;
-      }
-    }
-    const int first_col =
-        Octets ? 8 * item : (item < groups_of_four ? 4 * item : item + 3 * groups_of_four);
-    const int octet_columns = item < 2 ? 8 : 4;
+    const int row = (w1 || w2) ? work % rows : work % per_group / items;
+    const int item = (w1 || w2) ? work % per_group / rows : work % items;
+    const int first_col = item < runs ? span * item : item + (span - 1) * runs;
+    const int columns = item < runs ? span : 1;
 
     const int begin = min(max(0, p.offsets[group]), p.rows);
     const int end = min(max(begin, p.offsets[group + 1]), p.rows);
@@ -128,14 +121,9 @@ __device__ void compact_wgrad(const Args &p, char *smem) {
     e.n = n;
     e.k = min(end - begin, max(0, p.reduction_rows[group]));
     e.alpha = 1.f;
-    if ((Octets || item < groups_of_four) && e.k > 0 && e.k <= 512 && e.k % 64 == 0) {
-      if constexpr (Octets) {
-        RaggedGemm::run_nexpand(e, row, first_col, smem, octet_columns);
-      } else {
-        RaggedGemm::run_nexpand(e, row, first_col, smem);
-      }
+    if (columns > 1 && e.k > 0 && e.k <= 512 && e.k % 64 == 0) {
+      RaggedGemm::run_nexpand<w1 || w2>(e, row, first_col, smem, columns);
     } else {
-      const int columns = Octets ? octet_columns : (item < groups_of_four ? 4 : 1);
       CUTLASS_PRAGMA_NO_UNROLL
       for (int col = 0; col < columns; ++col)
         RaggedGemm::run_tile<true>(e, row, first_col + col, smem);
@@ -238,8 +226,12 @@ __device__ void direct_wgrad(const Args &p, char *smem) {
         RaggedGemm::run_nexpand(e, row, col, smem);
         continue;
       }
+      for (int i = 0; i < columns; ++i) RaggedGemm::run_tile(e, row, col + i, smem);
+    } else {
+      // W2 has complete 256x256 output tiles and aligned BF16 destinations.
+      // Only K varies. Prefill two stages and issue the third alongside MMA.
+      RaggedGemm::run_tile<true, true>(e, row, col, smem);
     }
-    for (int i = 0; i < columns; ++i) RaggedGemm::run_tile(e, row, col + i, smem);
   }
 }
 #endif
@@ -338,13 +330,6 @@ extern "C" __global__ __launch_bounds__(2 * kTileM, 1) void NVTE_MOE_GRAD_KERNEL
 #if NVTE_MOE_DIRECT_WGRAD
   direct_wgrad(p, smem);
 #elif NVTE_MOE_WGRAD_M128
-  if constexpr (NVTE_MOE_WEIGHT_ROWS == 4608 && NVTE_MOE_COMMON_N == 5120) {
-    // Twenty N tiles form two eight-column rings and a four-column tail.
-    if (gridDim.x % 3 == 0) {
-      compact_wgrad<true>(p, smem);
-      return;
-    }
-  }
   compact_wgrad(p, smem);
 #elif NVTE_MOE_DENSE_WGRAD
   dense_wgrad(p, smem);

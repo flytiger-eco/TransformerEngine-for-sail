@@ -49,6 +49,7 @@ struct NvteNativeGrouped {
     return stride;
   }
 
+  template <bool ShortReduction = false>
   CUTLASS_DEVICE static void run_nexpand(NativeExpert e, int mi, int ni, char* smem,
                                          int columns = 4) {
     using namespace cute;
@@ -76,7 +77,7 @@ struct NvteNativeGrouped {
                            make_coord(_, _));
     Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
     // Consecutive columns share one ring. The last column drains it.
-    mainloop.compute_nexpand(
+    mainloop.template compute_nexpand<ShortReduction>(
         acc, ga, gb, size<2>(ga), tid, smem,
         [&](int column) {
           auto coordinate = make_coord(mi, ni + column, _, 0);
@@ -88,7 +89,7 @@ struct NvteNativeGrouped {
     __syncthreads();
   }
 
-  template <bool FullOutput = false>
+  template <bool FullOutput = false, bool IssueEarly = false>
   CUTLASS_DEVICE static void run_tile(const NativeExpert& expert, int mi, int ni, char* smem) {
     NativeExpert e = expert;
     if constexpr (CommonK != 0) {
@@ -125,8 +126,13 @@ struct NvteNativeGrouped {
                            Step<Underscore, _1, _1>{});
       Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
       int k_tiles = size<2>(ga);
-      mainloop(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), k_tiles,
-               make_coord(rows, cols, e.k - int64_t(k_tiles) * BK), tid, smem);
+      auto residue = make_coord(rows, cols, e.k - int64_t(k_tiles) * BK);
+      if constexpr (IssueEarly) {
+        mainloop.template operator()<0, true>(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)),
+                                              k_tiles, residue, tid, smem);
+      } else {
+        mainloop(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), k_tiles, residue, tid, smem);
+      }
     }
     cp_async_wait<0>();
     __syncthreads();
