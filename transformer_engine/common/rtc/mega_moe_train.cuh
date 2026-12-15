@@ -108,7 +108,7 @@ __device__ __forceinline__ float arithmetic_sigmoid(float gate) {
 #endif
 }
 
-#if TRAIN_FC1_SIGMOID_TABLE
+#if TRAIN_FAST_FC1
 __device__ __forceinline__ float *sigmoid_table() {
   extern __shared__ char smem[];
   return reinterpret_cast<float *>(smem + Gemm::SharedStorageSize);
@@ -118,7 +118,7 @@ constexpr unsigned kSigmoidMin = 0x32c0u;
 constexpr unsigned kSigmoidMax = kSigmoidMin + 4095u;
 
 __device__ __forceinline__ void fill_sigmoid_table() {
-  // The Qwen table covers both signs. Its endpoints already round to 0.5
+  // The table covers both signs. Its endpoints already round to 0.5
   // and 0 or 1 in arithmetic_sigmoid, including the scaled reciprocal tail.
   for (unsigned i = threadIdx.x; i < 8192; i += blockDim.x) {
     const unsigned bits = kSigmoidMin + (i & 4095u) + ((i & 4096u) << 3);
@@ -129,7 +129,7 @@ __device__ __forceinline__ void fill_sigmoid_table() {
 #endif
 
 __device__ __forceinline__ float training_sigmoid(float gate) {
-#if TRAIN_FC1_SIGMOID_TABLE
+#if TRAIN_FAST_FC1
   const unsigned bits = __float_as_uint(gate) >> 16;
   // Clamp in BF16 bit order. All finite inputs and infinities then take
   // the same lookup path. Preserve the PPU arithmetic result for NaNs.
@@ -522,7 +522,9 @@ __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, in
   __syncthreads();
 }
 
-constexpr bool kQwenFC1 = TRAIN_FC1_SIGMOID_TABLE && TRAIN_FANOUT && TRAIN_TOPK == 8;
+// The staged schedule assumes four FC1 column tiles and two dgrad2 column tiles.
+constexpr bool kQwenFC1 =
+    TRAIN_FAST_FC1 && TRAIN_FANOUT && TRAIN_TOPK == 8 && TRAIN_K == 2048 && TRAIN_N == 1024;
 constexpr bool kQwenDgrad2 = TRAIN_PULL && !NVTE_GG_TRANS_B && TRAIN_FANOUT &&
                              TRAIN_TOPK == 8 && TRAIN_K == 2048 && TRAIN_N == 512;
 constexpr bool kDeepSeek = TRAIN_PULL && !TRAIN_FANOUT && TRAIN_TOPK == 6 && TRAIN_K == 5120 &&
@@ -578,10 +580,10 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
 __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, char *smem) {
   const int cta = blockIdx.x, ctas = gridDim.x;
   // The peer array is zero-initialized. Only EP8 leaves slot 8 empty.
-  if (((kQwenFC1 || (kQwenDgrad2 && p.peer[8] == nullptr)) && ctas == 39 &&
-       p.capacity == 4096 && p.tiles >= 3 * ctas && p.tiles <= 4 * ctas) ||
-      (kDeepSeek && p.peer[8] == nullptr && ctas == 39 && p.capacity == 1024 &&
-       p.tiles >= 48 && p.tiles <= 54)) {
+  if (((kQwenFC1 || kQwenDgrad2) && p.peer[8] == nullptr && ctas == 39 && p.capacity == 4096 &&
+       p.tiles >= 3 * ctas && p.tiles <= 4 * ctas) ||
+      (kDeepSeek && p.peer[8] == nullptr && ctas == 39 && p.capacity == 1024 && p.tiles >= 48 &&
+       p.tiles <= 54)) {
     // All CTAs pull [0, first). The producers then publish [first, middle)
     // and [middle, tiles) while the remaining CTAs compute the previous batch.
     struct Schedule {
@@ -683,7 +685,7 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
 
 extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainArgs p) {
   extern __shared__ char smem[];
-#if TRAIN_FC1_SIGMOID_TABLE
+#if TRAIN_FAST_FC1
   fill_sigmoid_table();
 #endif
   if constexpr (TRAIN_PULL) {

@@ -106,12 +106,10 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   const auto name =
       concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_", pull ? "pull" : "scatter");
   const bool scatter_only = !pull && p.d == nullptr;
-  const bool fast_fc1 = activation && p.raw == nullptr && p.peer[8] == nullptr &&
-                        ((p.k == 2048 && p.n == 1024) || (p.k == 5120 && p.n == 4608) ||
-                         (p.k == 3584 && p.n == 6144));
-  const bool sigmoid_table = fast_fc1 && p.n == 1024;
-  // Vector writes pay off on larger routed 5120x4608 owner matrices.
-  const bool vector_fc1 = fast_fc1 && p.n == 4608 && p.tiles >= 50;
+  // The table indexes rounded BF16 gates, independent of FC1 dimensions and EP size.
+  // Only the general epilogue also saves the unweighted FP32 activation.
+  const bool fast_fc1 = activation && p.raw == nullptr;
+  const bool vector_fc1 = fast_fc1 && p.k == 5120 && p.n == 4608;
   // The fused training backend requires 224 KiB of opt-in shared memory.
   const int sms = cuda::sm_count();
   // Unused peer slots are zero. Slot 8 distinguishes EP8 from EP16.
@@ -122,13 +120,12 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   const bool half_scatter = split_scatter && transpose;
   const bool narrow_scatter = split_scatter && !transpose;
   // Dgrad uses 144 KiB of GEMM scratch alongside the previous 68 KiB result.
-  const int smem = narrow_scatter ? 217088 : 196608 + (sigmoid_table ? 8192 * sizeof(float) : 0);
-  const auto label = concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk,
-                                    scatter_only ? "_direct" : "", p.links ? "_fanout" : "",
-                                    activation ? "_activation" : "", fast_fc1 ? "_fast" : "",
-                                    fast_fc1 && p.mask_padding ? "_mask" : "", sigmoid_table ? "_table" : "",
-                                    vector_fc1 ? "_vec8" : "", half_scatter ? "_m128" : "",
-                                    narrow_scatter ? "_n128" : "");
+  const int smem = narrow_scatter ? 217088 : 196608 + (fast_fc1 ? 8192 * sizeof(float) : 0);
+  const auto label = concat_strings(
+      name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
+      p.links ? "_fanout" : "", activation ? "_activation" : "", fast_fc1 ? "_fast_table" : "",
+      fast_fc1 && p.mask_padding ? "_mask" : "", vector_fc1 ? "_vec8" : "",
+      half_scatter ? "_m128" : "", narrow_scatter ? "_n128" : "");
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -145,7 +142,6 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            concat_strings("-DTRAIN_ACTIVATION=", static_cast<int>(activation)),
            concat_strings("-DTRAIN_FAST_FC1=", static_cast<int>(fast_fc1)),
            concat_strings("-DTRAIN_VECTOR_FC1=", static_cast<int>(vector_fc1)),
-           concat_strings("-DTRAIN_FC1_SIGMOID_TABLE=", static_cast<int>(sigmoid_table)),
            concat_strings("-DTRAIN_FC1_MASK=", static_cast<int>(fast_fc1 && p.mask_padding)),
            concat_strings("-DTRAIN_SCATTER_ONLY=", static_cast<int>(scatter_only)),
            concat_strings("-DTRAIN_TOPK=", p.topk), concat_strings("-DTRAIN_K=", p.k),
