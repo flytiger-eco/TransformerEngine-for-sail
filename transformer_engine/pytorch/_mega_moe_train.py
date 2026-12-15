@@ -140,6 +140,8 @@ def _main_gradients(weights):
 
 
 class _Train(torch.autograd.Function):
+    """Return input and routing gradients and optionally accumulate expert gradients."""
+
     @staticmethod
     def forward(
         ctx,
@@ -188,7 +190,6 @@ class _Train(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        """Return input and routing gradients, and optionally accumulate expert gradients."""
         x, z, y, prob, route, tiles, offsets, reduction_rows, links, *weights = ctx.saved_tensors
         # Saved-tensor hooks may restore a strided view of the packed links.
         if links is not None:

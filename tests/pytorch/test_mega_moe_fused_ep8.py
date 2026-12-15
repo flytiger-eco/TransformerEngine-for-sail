@@ -592,7 +592,21 @@ def test_main_grad_buffers():
         _main_gradients([w1, w2])
     w2.main_grad = storage[16:]
     assert _main_gradients([w1, w2]) == [w1.main_grad, w2.main_grad]
-    for invalid in (storage[12:20], storage[:8].T, storage[:7], storage[:8].bfloat16()):
+    for attr in ("overwrite_main_grad", "zero_out_wgrad"):
+        with patch.object(w2, attr, True, create=True), pytest.raises(
+            RuntimeError, match="main_grad"
+        ):
+            _main_gradients([w1, w2])
+    with pytest.raises(RuntimeError, match="trainable leaf"):
+        _main_gradients([w1, w2.detach()])
+    for invalid in (
+        storage[12:20],
+        storage[:8].T,
+        storage[:7],
+        storage[:8].bfloat16(),
+        storage[16:].detach().requires_grad_(),
+        storage.flatten()[1:65].view_as(w2),
+    ):
         w2.main_grad = invalid
         with pytest.raises(RuntimeError, match="main_grad"):
             _main_gradients([w1, w2])
