@@ -1,0 +1,273 @@
+diff --git a/transformer_engine/common/__init__.py b/transformer_engine/common/__init__.py
+index 1c55083f34bd7515cfb7ad2a2366ad3c073c40c6..294e541b9424e8e749428ffeda6422c3381ccc54 100644
+--- a/transformer_engine/common/__init__.py
++++ b/transformer_engine/common/__init__.py
+@@ -21,7 +21,7 @@ import warnings
+
+ # Minimum cuDNN version supported by Transformer Engine, as (major, minor, patch).
+ # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
+-MIN_CUDNN_VERSION = (9, 12, 0)
++MIN_CUDNN_VERSION = (8, 9, 5)
+
+
+ def decode_cudnn_version(encoded_version: int) -> Tuple[int, int, int]:
+diff --git a/transformer_engine/common/cmake/cuDNN.cmake b/transformer_engine/common/cmake/cuDNN.cmake
+index aa9440303705c8d1e7ed6f644a6e3a8e78a638b9..12a870bf7c343d08aa3c97a5ecbd9bb530a30397 100644
+--- a/transformer_engine/common/cmake/cuDNN.cmake
++++ b/transformer_engine/common/cmake/cuDNN.cmake
+@@ -39,9 +39,9 @@ if(CUDNN_INCLUDE_DIR)
+         set(CUDNN_VERSION
+             "${CUDNN_VERSION_MAJOR}.${CUDNN_VERSION_MINOR}.${CUDNN_VERSION_PATCH}")
+         # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
+-        if(CUDNN_VERSION VERSION_LESS "9.12.0")
++        if(CUDNN_VERSION VERSION_LESS "8.9.5")
+             message(FATAL_ERROR
+-                    "Transformer Engine requires cuDNN 9.12.0 or later, but found ${CUDNN_VERSION} "
++                    "Transformer Engine requires cuDNN 8.9.5 or later, but found ${CUDNN_VERSION} "
+                     "headers in ${CUDNN_INCLUDE_DIR}.")
+         endif()
+     endif()
+@@ -124,7 +124,25 @@ else()
+     )
+ endif()
+
+-if(CUDNN_MAJOR_VERSION EQUAL 9)
++if(CUDNN_MAJOR_VERSION EQUAL 8)
++    find_cudnn_library(cudnn_adv_infer)
++    find_cudnn_library(cudnn_adv_train)
++    find_cudnn_library(cudnn_cnn_infer)
++    find_cudnn_library(cudnn_cnn_train)
++    find_cudnn_library(cudnn_ops_infer)
++    find_cudnn_library(cudnn_ops_train)
++
++    target_link_libraries(
++        CUDNN::cudnn_all
++        INTERFACE
++        CUDNN::cudnn_adv_train
++        CUDNN::cudnn_ops_train
++        CUDNN::cudnn_cnn_train
++        CUDNN::cudnn_adv_infer
++        CUDNN::cudnn_cnn_infer
++        CUDNN::cudnn_ops_infer
++    )
++elseif(CUDNN_MAJOR_VERSION EQUAL 9)
+     find_cudnn_library(cudnn_graph)
+     find_cudnn_library(cudnn_engines_runtime_compiled)
+     find_cudnn_library(cudnn_ops OPTIONAL)
+diff --git a/transformer_engine/common/cudnn/attention.py b/transformer_engine/common/cudnn/attention.py
+index ee18664fe47c3e3e6d198e2e279f4eba2baf36fd..a579ff21d9182077e36346c32a3bea3517acf3f4 100644
+--- a/transformer_engine/common/cudnn/attention.py
++++ b/transformer_engine/common/cudnn/attention.py
+@@ -6,7 +6,7 @@
+
+ from dataclasses import dataclass
+
+-from .graph import TensorSpec, apply_tensor_spec, create_tensor
++from .graph import TensorSpec, UnsupportedGraph, apply_tensor_spec, create_tensor
+
+
+ @dataclass(frozen=True)
+@@ -56,6 +56,23 @@ class BuiltAttentionGraph:
+ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop=None):
+     """Build ordinary, FP8, MXFP8, or score-modified SDPA using logical bindings."""
+     specs = dict(spec.tensors)
++    options = spec.options
++    version = cudnn.backend_version()
++    if version < 90600 and any(desc.ragged_offset for desc in specs.values()):
++        raise UnsupportedGraph(
++            "This THD fused attention implementation requires cuDNN 9.6.0 or later."
++        )
++    if (version < 90200 and options.left_bound is not None) or (
++        version < 90600 and options.right_bound is not None and options.right_bound > 0
++    ):
++        raise UnsupportedGraph(
++            "The requested sliding window is not supported by this cuDNN version."
++        )
++    if version < 90000 and options.backward and options.deterministic:
++        raise UnsupportedGraph(
++            "Deterministic fused attention backward requires cuDNN 9.0.0 or later."
++        )
++
+     tensors = {}
+     uids = {name: index + 1 for index, (name, _) in enumerate(spec.tensors)}
+
+@@ -71,7 +88,6 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
+         if not desc.output:
+             tensor(name)
+
+-    options = spec.options
+     kwargs = {
+         "attn_scale": (
+             tensor(options.attn_scale)
+@@ -119,7 +135,8 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
+     if score_mod_bprop is not None:
+         kwargs["score_mod_bprop"] = score_mod_bprop
+     if options.backward:
+-        kwargs["use_deterministic_algorithm"] = options.deterministic
++        if version >= 90000:
++            kwargs["use_deterministic_algorithm"] = options.deterministic
+         if options.max_total_seqlen_q:
+             kwargs["max_total_seq_len_q"] = options.max_total_seqlen_q
+         if options.max_total_seqlen_kv:
+diff --git a/transformer_engine/common/cudnn_min_version.h b/transformer_engine/common/cudnn_min_version.h
+index 1e3ff0a34a3968c6e1ee9e5d1753ab0ff4dae958..0d83334a30667a00dec853f8414083c8e6c79fcc 100644
+--- a/transformer_engine/common/cudnn_min_version.h
++++ b/transformer_engine/common/cudnn_min_version.h
+@@ -18,10 +18,10 @@ namespace transformer_engine {
+
+ // Minimum cuDNN version supported by Transformer Engine, encoded as cudnnGetVersion() reports it.
+ // Keep in sync with MIN_CUDNN_VERSION in transformer_engine/common/__init__.py.
+-constexpr size_t kMinCudnnVersion = 91200;
++constexpr size_t kMinCudnnVersion = 8905;
+
+ static_assert(static_cast<size_t>(CUDNN_VERSION) >= kMinCudnnVersion,
+-              "Transformer Engine must be built against cuDNN 9.12.0 or later headers.");
++              "Transformer Engine must be built against cuDNN 8.9.5 or later headers.");
+
+ }  // namespace transformer_engine
+
+diff --git a/transformer_engine/common/fused_attn/fused_attn.cpp b/transformer_engine/common/fused_attn/fused_attn.cpp
+index 0b5a36cffd6967cb7a2a2f19285cdef1e4f27dff..9b5c4a56bd97c40fb03c20b1330cf029809ac044 100644
+--- a/transformer_engine/common/fused_attn/fused_attn.cpp
++++ b/transformer_engine/common/fused_attn/fused_attn.cpp
+@@ -256,10 +256,23 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
+   cfg.derive();
+   if (message != nullptr) *message = "";
+
+-  cudnnHandle_t handle = cudnnExecutionPlanManager::Instance().GetHandle();
+   const auto cudnn_runtime_version = cudnnGetVersion();
+   const int sm_arch = cuda::sm_arch(cuda::current_device());
+
++  if (cudnn_runtime_version < 90600 && (cfg.is_ragged_q || cfg.is_ragged_kv)) {
++    return reject(message, "This THD fused attention implementation requires cuDNN 9.6.0 or later.");
++  }
++  if ((cudnn_runtime_version < 90200 && cfg.window_size_left != -1) ||
++      (cudnn_runtime_version < 90600 && cfg.window_size_right > 0)) {
++    return reject(message, "The requested sliding window is not supported by this cuDNN version.");
++  }
++  if (cudnn_runtime_version < 90000 && cfg.is_training && cfg.check_for_backward_support &&
++      cfg.deterministic) {
++    return reject(message, "Deterministic fused attention backward requires cuDNN 9.0.0 or later.");
++  }
++
++  cudnnHandle_t handle = cudnnExecutionPlanManager::Instance().GetHandle();
++
+   // THD input requires a padding mask
+   if ((cfg.is_ragged_q || cfg.is_ragged_kv) && !cfg.is_padding) {
+     return reject(
+diff --git a/transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu b/transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu
+index 723e1991db907907e476aec8221f89bb41324b14..b0599d79afe0810e772f6ad7fd36bd297b68ad63 100644
+--- a/transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu
++++ b/transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu
+@@ -708,7 +708,9 @@ static F16BwdGraphAndTensors create_graph_f16_bwd(const FusedAttnConfig &cfg) {
+     sdpa_backward_options.set_diagonal_band_right_bound(0);
+   }
+
+-  sdpa_backward_options.set_deterministic_algorithm(deterministic);
++  if (cudnnGetVersion() >= 90000) {
++    sdpa_backward_options.set_deterministic_algorithm(deterministic);
++  }
+
+   sdpa_backward_options.set_alibi_mask(is_alibi);
+
+diff --git a/transformer_engine/common/normalization/common.cpp b/transformer_engine/common/normalization/common.cpp
+index fa19159769f51afd97b1cb045525238b6253ac7f..8fc0ca79b675c66680d4bff077d6be582ab6222d 100644
+--- a/transformer_engine/common/normalization/common.cpp
++++ b/transformer_engine/common/normalization/common.cpp
+@@ -220,6 +220,8 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
+     _ndim_scale_block = 0;
+   } else {
+     NVTE_CHECK(mode == NVTE_MXFP8_1D_SCALING, "Unsupported scaling mode.");
++    NVTE_CHECK(cudnnGetVersion() >= 91000,
++               "cuDNN MXFP8 normalization requires cuDNN 9.10.0 or later.");
+     _ndim_scale_block = 1;
+   }
+
+@@ -239,7 +241,9 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
+       .set_intermediate_data_type(get_cudnn_fe_dtype(ctype))
+       .set_compute_data_type(get_cudnn_fe_dtype(ctype));
+
+-  _graph.set_sm_count(sm_count);
++  if (cudnnGetVersion() >= 90400) {
++    _graph.set_sm_count(sm_count);
++  }
+
+   const auto batch_dim = static_cast<int32_t>(batch_size);
+   const auto hidden_dim = static_cast<int32_t>(hidden_size);
+diff --git a/transformer_engine/jax/cpp_extensions/normalization.py b/transformer_engine/jax/cpp_extensions/normalization.py
+index b4fad458a01b417d490c913b54834fa4427abca8..0dfe4f54f91e4b878b9783661a8e0db72e4c895b 100644
+--- a/transformer_engine/jax/cpp_extensions/normalization.py
++++ b/transformer_engine/jax/cpp_extensions/normalization.py
+@@ -26,6 +26,7 @@ from .misc import (
+     jax_dtype_to_te_dtype,
+     te_dtype_to_jax_dtype,
+     NamedSharding,
++    get_cudnn_version,
+ )
+ from .quantization import quantize, AmaxScope
+ from ..sharding import (
+@@ -84,6 +85,16 @@ def is_norm_zero_centered_gamma_in_weight_dtype(scaling_mode: ScalingMode) -> bo
+     return int(os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE", "0")) == 1
+
+
++FUSED_MXFP8_NORM_CUDNN_MIN_VERSION = (9, 10, 0)
++
++
++def _needs_unfused_mxfp8_norm(scaling_mode: ScalingMode) -> bool:
++    return (
++        scaling_mode == ScalingMode.MXFP8_1D_SCALING
++        and get_cudnn_version() < FUSED_MXFP8_NORM_CUDNN_MIN_VERSION
++    )
++
++
+ class NormFwdPrimitive(BasePrimitive):
+     """
+     Layer Normalization Forward FP8 Primitive
+@@ -1129,11 +1140,13 @@ def layernorm_fwd(
+         )
+         return NoScaleTensor(data=output, amax=updated_amax), mu, rsigma
+
++    unfused_mxfp8 = _needs_unfused_mxfp8_norm(quantizer.scaling_mode)
+     if (
+         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
+         or quantizer.scaling_mode.is_nvfp4_scaling
++        or unfused_mxfp8
+     ):
+-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
++        # Normalize in higher precision before quantizing when fusion is unavailable.
+         out, mu, rsigma = layernorm_fwd(
+             x=x,
+             gamma=gamma,
+@@ -1143,7 +1156,7 @@ def layernorm_fwd(
+             quantizer=None,
+             amax_scope=amax_scope,
+             transpose_batch_sequence=transpose_batch_sequence,
+-            output_amax_when_no_scaling=True,
++            output_amax_when_no_scaling=not unfused_mxfp8,
+             mesh_resource=mesh_resource,
+         )
+         out = quantize(
+@@ -1370,11 +1383,13 @@ def rmsnorm_fwd(
+         )
+         return NoScaleTensor(data=output, amax=updated_amax), rsigma
+
++    unfused_mxfp8 = _needs_unfused_mxfp8_norm(quantizer.scaling_mode)
+     if (
+         quantizer.scaling_mode == ScalingMode.CURRENT_TENSOR_SCALING
+         or quantizer.scaling_mode.is_nvfp4_scaling
++        or unfused_mxfp8
+     ):
+-        # Current scaling does not support fused operations. Perform norm in higher precision then quantize after.
++        # Normalize in higher precision before quantizing when fusion is unavailable.
+         out, rsigma = rmsnorm_fwd(
+             x=x,
+             gamma=gamma,
+@@ -1383,7 +1398,7 @@ def rmsnorm_fwd(
+             quantizer=None,
+             amax_scope=amax_scope,
+             transpose_batch_sequence=transpose_batch_sequence,
+-            output_amax_when_no_scaling=True,
++            output_amax_when_no_scaling=not unfused_mxfp8,
+             mesh_resource=mesh_resource,
+         )
+         out = quantize(

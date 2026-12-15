@@ -64,33 +64,53 @@ SCOPE_PATHS = (
 SCOPE = re.compile("^(?:" + "|".join(fnmatch.translate(path) for path in SCOPE_PATHS) + ")")
 
 
+# The original compatibility commit is not in main's history after the SAIL port.
+# Freeze only its build fixes: git -c diff.suppressBlankEmpty=true diff --full-index
+# <commit>^ <commit> -- transformer_engine
 BASELINE_COMPAT_COMMIT = "47a52b562a57c52ef327cece315b6a565fb3e087"
+BASELINE_COMPAT_PATCH = "qa/L0_pytorch_grouped_gemm_rtc/cudnn-8.9.5.patch"
+BASELINE_COMPAT_SHA256 = "b5712db3468183aded884eb796ecf5662179710c21c779128dcc7fba88a8903c"
 BASELINE_BUILD_PATHS = (
     "transformer_engine/common/CMakeLists.txt",
     "transformer_engine/common/cast/mxfp8/specialized/swizzle.cuh",
 )
+LEGACY_ATTN_PATHS = (
+    "transformer_engine/common/fused_attn/fused_attn.cpp",
+    "transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu",
+)
 BASELINE_COMPAT_PATHS = (
     "transformer_engine/common/__init__.py",
     "transformer_engine/common/cmake/cuDNN.cmake",
-    "transformer_engine/common/cudnn_min_version.h",
     "transformer_engine/common/cudnn/attention.py",
-    "transformer_engine/common/fused_attn/fused_attn.cpp",
-    "transformer_engine/common/fused_attn/fused_attn_f16_arbitrary_seqlen.cu",
+    "transformer_engine/common/cudnn_min_version.h",
+    *LEGACY_ATTN_PATHS,
     "transformer_engine/common/normalization/common.cpp",
     "transformer_engine/jax/cpp_extensions/normalization.py",
 )
 
 
 def baseline_compat_patches(source, tree):
+    bundle = (Path(source) / BASELINE_COMPAT_PATCH).read_bytes()
+    if hashlib.sha256(bundle).hexdigest() != BASELINE_COMPAT_SHA256:
+        raise ValueError("Unexpected cuDNN compatibility patch digest")
+    sections = re.split(rb"(?m)(?=^diff --git )", bundle)[1:]
+    if len(sections) != len(BASELINE_COMPAT_PATHS):
+        raise ValueError("Incomplete cuDNN compatibility patch")
+
+    # TE 3.0 removed the C attention backend (45e6f2d). Skip its two hunks only
+    # when both targets are gone. A partial migration must still fail validation.
+    backend, seqlen = (Path(tree) / path for path in LEGACY_ATTN_PATHS)
+    legacy_attn = "nvte_get_fused_attn_backend_v2" in backend.read_text(encoding="utf-8")
+    if legacy_attn != seqlen.is_file():
+        raise ValueError("Incomplete legacy C attention backend in baseline")
     patches = []
-    for path in BASELINE_COMPAT_PATHS:
-        patch = subprocess.check_output([
-            "git", "-C", str(source), "diff", "--no-ext-diff", "--no-textconv",
-            BASELINE_COMPAT_COMMIT + "^", BASELINE_COMPAT_COMMIT, "--", path,
-        ])
-        if not patch:
-            raise ValueError(f"Missing frozen compatibility patch: {path}")
+    for path, patch in zip(BASELINE_COMPAT_PATHS, sections):
+        if not patch.startswith(f"diff --git a/{path} b/{path}\n".encode()):
+            raise ValueError(f"Unexpected cuDNN compatibility patch for {path}")
+        if not legacy_attn and path in LEGACY_ATTN_PATHS:
+            continue
         patches.append((path, patch))
+
     def add_replacement(path, old, new):
         before = (Path(tree) / path).read_text(encoding="utf-8")
         if before.count(new) == 1:

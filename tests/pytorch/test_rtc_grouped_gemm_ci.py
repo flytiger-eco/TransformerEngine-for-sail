@@ -1095,14 +1095,54 @@ def test_nccl_discovery_hints(tmp_path, location):
     subprocess.run(["cmake", "-P", str(script)], env=env, check=True, capture_output=True)
 
 
+def checkout_baseline(tmp_path, sha):
+    tree = tmp_path / "baseline"
+    subprocess.run(
+        ["git", "clone", "--shared", "--no-checkout", str(ROOT), str(tree)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tree), "checkout", "--detach", sha], check=True, capture_output=True
+    )
+    return tree
+
+
 @pytest.fixture
 def baseline_tree(tmp_path):
-    tree = tmp_path / "baseline"
-    subprocess.run(["git", "clone", "--shared", "--no-checkout", str(ROOT), str(tree)],
-                   check=True, capture_output=True)
     sha = "3326e96e83035d66662b6e613cefa70e7087819f"
-    subprocess.run(["git", "-C", str(tree), "checkout", "--detach", sha], check=True, capture_output=True)
-    return tree, sha
+    return checkout_baseline(tmp_path, sha), sha
+
+
+@pytest.mark.parametrize("mega_moe", [False, True])
+def test_migrated_baseline_needs_no_overlay(tmp_path, mega_moe):
+    sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    tree = checkout_baseline(tmp_path, sha)
+    args = argparse.Namespace(
+        source=ROOT, tree=tree, base_sha=sha, output=tmp_path / "out", mega_moe=mega_moe
+    )
+    assert GATE.prepare_baseline(args) == 0
+    metadata = GATE.load_baseline_metadata(args.output, sha)
+    assert metadata["status"] == "unmodified"
+    assert (args.output / "base-compatibility.patch").read_bytes() == b""
+    assert not subprocess.check_output(["git", "-C", str(tree), "status", "--porcelain"])
+    if mega_moe:
+        assert "no build overlay" in (args.output / "comparison.md").read_text()
+
+
+def test_baseline_rejects_partial_attention_removal(baseline_tree):
+    tree, _ = baseline_tree
+    (tree / GATE.LEGACY_ATTN_PATHS[1]).unlink()
+    with pytest.raises(ValueError, match="Incomplete legacy C attention"):
+        GATE.baseline_compat_patches(ROOT, tree)
+
+
+def test_baseline_rejects_modified_bundle(tmp_path):
+    bundle = tmp_path / GATE.BASELINE_COMPAT_PATCH
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes((ROOT / GATE.BASELINE_COMPAT_PATCH).read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="compatibility patch digest"):
+        GATE.baseline_compat_patches(tmp_path, ROOT)
 
 
 def test_baseline_overlay_preserves_kernels(tmp_path, baseline_tree, monkeypatch):
