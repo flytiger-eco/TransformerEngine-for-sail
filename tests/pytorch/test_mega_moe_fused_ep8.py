@@ -8,6 +8,7 @@ Includes empty/ragged source ranks, skipped/duplicate/zero-weight slots, empty
 expert owners, and workspace growth/reuse across independently scheduled streams.
 This is correctness-only and performs no timing or profiling.
 """
+
 import argparse
 import json
 import os
@@ -89,7 +90,7 @@ def check_collectively(label, actual, expected, device):
 
 
 @torch.no_grad()
-def training_reference(x, ids, probs, dy, all1, all2):
+def training_reference(x, ids, probs, dy, all1, all2, *, fp32_wgrad=False):
     # Compute each route on its source, independently of MegaMoE's owner layout.
     out = torch.zeros_like(x, dtype=torch.float32)
     dx = torch.zeros_like(out)
@@ -118,7 +119,8 @@ def training_reference(x, ids, probs, dy, all1, all2):
     dist.all_reduce(dw2)
     local = len(all1) // dist.get_world_size()
     owner = slice(local * dist.get_rank(), local * (dist.get_rank() + 1))
-    return (out.to(x.dtype), dx.to(x.dtype), dp, *dw1[owner].to(x.dtype), *dw2[owner].to(x.dtype))
+    dtype = torch.float32 if fp32_wgrad else x.dtype
+    return (out.to(x.dtype), dx.to(x.dtype), dp, *dw1[owner].to(dtype), *dw2[owner].to(dtype))
 
 
 @torch.enable_grad()
@@ -236,6 +238,54 @@ def check_training(rank, device, local_experts=2, topk=8, tokens_per_rank=2048):
         assert drift.max().item() < 0.01, drift
     if not rank:
         print("EP8 saved-activation gradient checks passed", flush=True)
+
+
+@torch.enable_grad()
+def check_main_grad(rank, device):
+    import transformer_engine.pytorch as te
+
+    all1, all2 = make_weights(512, 256, 16, device, 87001)
+    owner = slice(2 * rank, 2 * rank + 2)
+    w1, w2 = all1[owner], all2[owner]
+    weights = w1 + w2
+    for w in weights:
+        w.requires_grad_()
+        w.main_grad = torch.full_like(w, 0.25, dtype=torch.float32)
+        w.grad_added_to_main_grad = False
+    expected = [w.main_grad.clone() for w in weights]
+    for step in range(2):
+        previous = [w.main_grad.clone() for w in weights]
+        x, ids, p = make_case(
+            2048, rank, 87035 + step, device, special=True, empty_owners=bool(step)
+        )
+        x.requires_grad_()
+        p.requires_grad_()
+        dy = torch.randn_like(x)
+        out_ref, dx, dp, *dw = training_reference(x, ids, p, dy, all1, all2, fp32_wgrad=True)
+        # Unpacked tensors do not carry the original weights' main_grad attributes.
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t):
+            out = te.bf16_mega_moe(
+                x, ids, p, w1, w2, ep_group=dist.group.WORLD, fuse_wgrad_accumulation=True
+            )
+        out.backward(dy)
+        assert all(w.grad is None and w.grad_added_to_main_grad for w in weights)
+        for total, grad in zip(expected, dw):
+            total.add_(grad)
+        if step and rank >= 4:
+            # No routes to these owners in the second microbatch.
+            for w, prev in zip(weights, previous):
+                torch.testing.assert_close(w.main_grad, prev, atol=0, rtol=0)
+        actual = [w.main_grad for w in weights]
+        drift = torch.stack(
+            [
+                (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-10)
+                for a, b in zip((out, x.grad, p.grad, *actual), (out_ref, dx, dp, *expected))
+            ]
+        )
+        dist.all_reduce(drift, op=dist.ReduceOp.MAX)
+        if not rank:
+            print("EP8 main_grad relative L2", drift.tolist(), flush=True)
+        assert drift.max().item() < 0.01, drift
 
 
 @torch.enable_grad()
@@ -373,6 +423,7 @@ def main():
         for width in (256, 768):
             check_saved_route_hooks(rank, device, width)
         check_training(rank, device)
+        check_main_grad(rank, device)
         check_training(rank, device, local_experts=32)
         check_training(rank, device, local_experts=48, topk=6, tokens_per_rank=1024)
         check_training_tile_tails(rank, device)
@@ -528,6 +579,46 @@ def test_balanced_routes(tokens, experts, topk):
     ids, _ = routes(tokens, experts, topk, 73, 0, "cpu")
     assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
     assert torch.bincount(ids.flatten().long()).eq(tokens * topk // experts).all()
+
+
+def test_main_grad_buffers():
+    pytest.importorskip("triton")
+    from transformer_engine.pytorch._mega_moe_train import _main_gradients
+
+    w1, w2 = [torch.nn.Parameter(torch.empty(n, 8, dtype=torch.bfloat16)) for n in (16, 8)]
+    storage = torch.zeros(24, 8)
+    w1.main_grad = storage[:16]
+    with pytest.raises(RuntimeError, match="main_grad"):
+        _main_gradients([w1, w2])
+    w2.main_grad = storage[16:]
+    assert _main_gradients([w1, w2]) == [w1.main_grad, w2.main_grad]
+    for attr in ("overwrite_main_grad", "zero_out_wgrad"):
+        with patch.object(w2, attr, True, create=True), pytest.raises(
+            RuntimeError, match="main_grad"
+        ):
+            _main_gradients([w1, w2])
+    with pytest.raises(RuntimeError, match="trainable leaf"):
+        _main_gradients([w1, w2.detach()])
+    for invalid in (
+        storage[12:20],
+        storage[:8].T,
+        storage[:7],
+        storage[:8].bfloat16(),
+        storage[16:].detach().requires_grad_(),
+        storage.flatten()[1:65].view_as(w2),
+    ):
+        w2.main_grad = invalid
+        with pytest.raises(RuntimeError, match="main_grad"):
+            _main_gradients([w1, w2])
+
+
+def test_main_grad_requires_eager_training():
+    import transformer_engine.pytorch as te
+
+    x, ids, p = make_case(4, 0, 71, "cpu")
+    w1, w2 = make_weights(512, 256, 16, "cpu", 73)
+    with torch.enable_grad(), pytest.raises(RuntimeError, match="eager BF16 MegaMoE"):
+        te.bf16_mega_moe(x.requires_grad_(), ids, p, w1, w2, fuse_wgrad_accumulation=True)
 
 
 def test_fused_ep8_top8_forward():

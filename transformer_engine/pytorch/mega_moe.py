@@ -127,7 +127,28 @@ _bf16_forward = _register_ops("bf16")
 _fp16_forward = _register_ops("fp16")
 
 
-def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward):
+def _mega_moe(
+    x,
+    expert_ids,
+    routing_weights,
+    fc1_weights,
+    fc2_weights,
+    ep_group,
+    dtype,
+    forward,
+    fuse_wgrad_accumulation=False,
+):
+    args = (
+        x,
+        expert_ids,
+        routing_weights,
+        fc1_weights,
+        fc2_weights,
+        ep_group,
+        dtype,
+        forward,
+        fuse_wgrad_accumulation,
+    )
     if not torch.compiler.is_compiling() and x.is_cuda and not is_fake(x):
         _show_replay_hint()
         if mode := os.getenv("NVTE_MOE_CAPTURE_TAG"):
@@ -136,23 +157,20 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
             tag = capture(mode, x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group)
             if tag is not None:
                 with torch.cuda.nvtx.range(tag):
-                    return _run_mega_moe(
-                        x,
-                        expert_ids,
-                        routing_weights,
-                        fc1_weights,
-                        fc2_weights,
-                        ep_group,
-                        dtype,
-                        forward,
-                    )
-    return _run_mega_moe(
-        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
-    )
+                    return _run_mega_moe(*args)
+    return _run_mega_moe(*args)
 
 
 def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
+    x,
+    expert_ids,
+    routing_weights,
+    fc1_weights,
+    fc2_weights,
+    ep_group,
+    dtype,
+    forward,
+    fuse_wgrad_accumulation,
 ):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
@@ -201,7 +219,13 @@ def _run_mega_moe(
                     from ._mega_moe_train import training_forward
 
                     output = training_forward(
-                        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
+                        x,
+                        expert_ids,
+                        routing_weights,
+                        fc1_weights,
+                        fc2_weights,
+                        ep_group,
+                        fuse_wgrad_accumulation,
                     )
                     if output is not None:
                         return output
@@ -209,6 +233,8 @@ def _run_mega_moe(
                     from ._mega_moe_train_route import agree_fallback_mode
 
                     agree_fallback_mode(x, ep_group, bf16, grad)
+    if fuse_wgrad_accumulation and torch.is_grad_enabled():
+        raise RuntimeError("fuse_wgrad_accumulation requires the eager BF16 MegaMoE training path")
     return forward(
         x,
         expert_ids,
@@ -227,6 +253,7 @@ def bf16_mega_moe(
     fc2_weights: Sequence[Tensor],
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    fuse_wgrad_accumulation: bool = False,
 ) -> Tensor:
     """Apply routed BF16 SwiGLU experts and return BF16 [tokens, hidden].
 
@@ -257,6 +284,16 @@ def bf16_mega_moe(
     on all sixteen ranks to use this training path on an ICN fabric with cross-host
     CUDA symmetric memory. All ranks must use a compatible symmetric-memory runtime.
 
+    Set ``fuse_wgrad_accumulation=True`` to add both weight gradients directly
+    into caller-initialized FP32 ``weight.main_grad`` buffers on the eager training
+    path. This avoids rounding each weight gradient to BF16 before accumulation.
+    All expert weights must be trainable leaves with separate, contiguous,
+    16-byte aligned buffers matching their shapes and devices. Clear the buffers
+    before the first microbatch. Backward returns no weight gradients to autograd
+    and sets ``grad_added_to_main_grad`` where present. Hooks must accept a
+    missing ``.grad``. With gradients enabled, unsupported paths raise an error
+    to avoid silently changing the gradient destination.
+
     The fallback first-order backward recomputes FC1 and returns gradients for x, routing
     weights and both local expert weight lists. Two peer-accessible SM89 PPUs
     with Triton use symmetric backward dispatch when H >= 256 and I >= 128
@@ -277,6 +314,7 @@ def bf16_mega_moe(
         ep_group,
         torch.bfloat16,
         _bf16_forward,
+        fuse_wgrad_accumulation,
     )
 
 

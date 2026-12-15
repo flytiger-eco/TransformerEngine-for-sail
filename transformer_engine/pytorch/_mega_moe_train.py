@@ -3,6 +3,9 @@
 # See LICENSE for license information.
 
 """Saved owner-local activations for eager BF16 peer-accessible EP training."""
+
+from weakref import ref
+
 import torch
 import triton
 import triton.language as tl
@@ -100,11 +103,63 @@ def _stage(state, group, source, cap, topk, dropped):
     return peers, slots
 
 
+def _main_gradients(weights):
+    """Validate both projections before writing to either set of buffers."""
+    from .ops._common import get_main_grad_from_param
+
+    gradients = []
+    for weight in weights:
+        if weight is None or not weight.is_leaf or not weight.requires_grad:
+            raise RuntimeError("MegaMoE fused accumulation requires trainable leaf weights")
+        if (
+            getattr(weight, "overwrite_main_grad", False)
+            or getattr(weight, "zero_out_wgrad", False)
+            or hasattr(weight, "get_main_grad")
+        ):
+            raise RuntimeError("MegaMoE requires persistent, additive main_grad buffers")
+        grad = get_main_grad_from_param(weight, op_label="MegaMoE")
+        if not isinstance(grad, torch.Tensor) or grad.requires_grad:
+            raise RuntimeError("MegaMoE main_grad must be a detached tensor")
+        if (
+            grad.dtype != torch.float32
+            or grad.device != weight.device
+            or grad.shape != weight.shape
+            or not grad.is_contiguous()
+            or grad.data_ptr() % 16
+        ):
+            raise RuntimeError(
+                "MegaMoE main_grad must be a contiguous, 16-byte aligned FP32 "
+                "buffer matching the weight shape and device"
+            )
+        gradients.append(grad)
+    # The two grouped GEMMs check their outputs independently.
+    regions = sorted((g.data_ptr(), g.data_ptr() + g.nbytes) for g in gradients)
+    if any(end > start for (_, end), (start, _) in zip(regions, regions[1:])):
+        raise RuntimeError("MegaMoE main_grad buffers must not overlap")
+    return gradients
+
+
 class _Train(torch.autograd.Function):
+    """Return input and routing gradients and optionally accumulate expert gradients."""
+
     @staticmethod
     def forward(
-        ctx, x, probs, plan, route, tiles, offsets, prob, staged, reduction_rows, links, *weights
+        ctx,
+        x,
+        probs,
+        plan,
+        route,
+        tiles,
+        offsets,
+        prob,
+        staged,
+        reduction_rows,
+        links,
+        fuse_wgrad_accumulation,
+        *weights
     ):
+        """Stage the routed inputs and save activations for the local experts."""
+        del probs  # Routing weights are already packed in prob.
         cap = plan.cap
         group = plan.group
         e = len(weights) // 2
@@ -128,6 +183,8 @@ class _Train(torch.autograd.Function):
         ctx.save_for_backward(
             packed, z, y, prob, route, tiles, offsets, reduction_rows, links, *weights
         )
+        # Saved tensor hooks may unpack new tensors without the parameter attributes.
+        ctx.weight_refs = [ref(w) for w in weights] if fuse_wgrad_accumulation else None
         ctx.plan, ctx.cap, ctx.experts = plan, cap, e
         return out
 
@@ -166,10 +223,18 @@ class _Train(torch.autograd.Function):
             state.handle.barrier(channel=2)
             dx = tex.mega_moe_combine(slots)
             state.done.record(torch.cuda.current_stream(x.device))
-        dw1 = [torch.empty_like(w) for w in w1]
-        dw2 = [torch.empty_like(w) for w in w2]
-        tex.mega_moe_wgrad(routed_dy, y, offsets, dw2, False, reduction_rows)
-        tex.mega_moe_wgrad(dz, x, offsets, dw1, False, reduction_rows)
+        accumulate = ctx.weight_refs is not None
+        if accumulate:
+            params = [weight_ref() for weight_ref in ctx.weight_refs]
+            grads = _main_gradients(params)
+        else:
+            grads = [torch.empty_like(w) for w in weights]
+        tex.mega_moe_wgrad(routed_dy, y, offsets, grads[e:], accumulate, reduction_rows)
+        tex.mega_moe_wgrad(dz, x, offsets, grads[:e], accumulate, reduction_rows)
+        if accumulate:
+            from .ops._common import mark_wgrads_accumulated
+
+            grads = mark_wgrads_accumulated(params)
         return (
             dx,
             return_grad(dp, route, plan),
@@ -181,12 +246,13 @@ class _Train(torch.autograd.Function):
             None,
             None,
             None,
-            *dw1,
-            *dw2,
+            None,
+            *grads,
         )
 
 
-def training_forward(x, ids, probs, w1, w2, group):
+def training_forward(x, ids, probs, w1, w2, group, fuse_wgrad_accumulation=False):
+    """Run eager training if all ranks admit the saved-activation path."""
     i = w2[0].size(1)
     aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (*w1, *w2))
     state = _workspace(group)
@@ -197,6 +263,6 @@ def training_forward(x, ids, probs, w1, w2, group):
         if result is None:
             return None
         try:
-            return _Train.apply(x, probs, *result, *w1, *w2)
+            return _Train.apply(x, probs, *result, fuse_wgrad_accumulation, *w1, *w2)
         finally:
             state.done.record(torch.cuda.current_stream(x.device))
