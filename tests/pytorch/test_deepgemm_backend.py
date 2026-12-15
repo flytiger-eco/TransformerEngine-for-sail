@@ -196,6 +196,19 @@ def test_cuda_graph_capture(monkeypatch):
     torch.testing.assert_close(out, layer(x), rtol=2e-2, atol=2e-2)
 
 
+@_tier_b
+def test_bf16_multidim_fprop(monkeypatch):
+    _enable(monkeypatch)
+    a = torch.randn(3072, 2048, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(32, 1, 2048, dtype=torch.bfloat16, device="cuda")
+    dispatch.STATS["bf16"] = 0
+    out, *_ = general_gemm(a, b)
+    assert tuple(out.shape) == (32, 1, 3072)
+    assert dispatch.STATS["bf16"] == 1
+    ref = b.reshape(32, 2048) @ a.T
+    torch.testing.assert_close(out.reshape(32, 3072).float(), ref.float(), rtol=2e-2, atol=2e-2)
+
+
 def test_backend_support_matrix():
     from transformer_engine.pytorch.deepgemm_backend.backends.sail import (  # pylint: disable=import-outside-toplevel
         SailBackend,
