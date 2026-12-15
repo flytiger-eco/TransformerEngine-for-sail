@@ -269,6 +269,9 @@ def validate_result(result, api, tag, samples, *, head=False):
         raise ValueError(f"{api} RTC kernel is missing or the wrong path was selected")
     if head and "n_expand:4" in tag.split(",") and any("_ne4" not in name for name in names):
         raise ValueError(f"{api} did not select the required N_expand=4 path for this case")
+    if head and api == "ordinary" and "indexed_wgrad:1" in tag.split(","):
+        if any(not name.endswith("_indexed_wgrad") for name in names):
+            raise ValueError("Expected the indexed_wgrad kernel for ordinary Wgrad")
     if not 0 <= result["max_relative_error"] < 4e-3:
         raise ValueError(f"{api} numerical comparison failed")
     for values, median in (("samples_us", "median_us"), ("e2e_samples_us", "e2e_us")):

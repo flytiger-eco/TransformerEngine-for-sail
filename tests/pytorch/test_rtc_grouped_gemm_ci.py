@@ -238,6 +238,11 @@ def test_mega_moe_publisher_failed_replay(result, report, charts, error):
 
 
 def api_payload(tag, latency, api="ordinary", samples=5):
+    kernel = f"nvte_grouped_gemm3_{api}"
+    if "n_expand:4" in tag.split(","):
+        kernel += "_ne4"
+    if api == "ordinary" and "indexed_wgrad:1" in tag.split(","):
+        kernel += "_indexed_wgrad"
     return {
         "tag": tag,
         "api": api,
@@ -246,7 +251,7 @@ def api_payload(tag, latency, api="ordinary", samples=5):
         "e2e_us": latency,
         "e2e_samples_us": [latency] * samples,
         "max_relative_error": 0.001,
-        "kernels": [f"nvte_grouped_gemm3_{api}" + ("_ne4" if ",n_expand:4" in tag else "")],
+        "kernels": [kernel],
         "device": "ZW-M890P",
         "device_uuid": "test-ppu-0",
         "capability": [8, 9],
@@ -1308,3 +1313,40 @@ def test_nexpand_required_on_designated_head_cases():
         GATE.validate_result(result, api, tag, 5)
         with pytest.raises(ValueError, match="N_expand"):
             GATE.validate_result(result, api, tag, 5, head=True)
+
+
+@pytest.mark.parametrize("source_id,wgrad_id", [(7, 13), (8, 14)])
+def test_ci_accumulating_wgrad(source_id, wgrad_id):
+    source = REPLAY.parse_tag(CASES[source_id - 1])[1]
+    tag = CASES[wgrad_id - 1]
+    grad = REPLAY.parse_tag(tag)[1]
+    assert grad["groups"] == source["groups"]
+    assert grad["k"] == source["m"]
+    assert grad["tile"] == source["tile"]
+    weight_shape = (source["n"], source["k"])
+    if source["layout"] == "NN":
+        weight_shape = weight_shape[::-1]
+    assert (grad["m"], grad["n"]) == weight_shape
+    assert (grad["layout"], grad["accumulate"], grad["out_dtype"]) == ("TN", "1", "fp32")
+    base = api_payload(tag, 100)
+    base["kernels"] = ["nvte_grouped_gemm3_generic"]
+    GATE.validate_result(base, "ordinary", tag, 5)
+    with pytest.raises(ValueError, match="indexed_wgrad"):
+        GATE.validate_result(base, "ordinary", tag, 5, head=True)
+    grouped = api_payload(tag, 100, "grouped_tensor")
+    GATE.validate_result(grouped, "grouped_tensor", tag, 5, head=True)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("layout:TN", "layout:NN"),
+        ("out_dtype:fp32", "out_dtype:bf16"),
+        ("accumulate:1", "accumulate:0"),
+        ("accumulate:1", "accumulate:2"),
+    ],
+)
+def test_ci_rejects_invalid_accumulation(old, new, tmp_path):
+    tag = next(tag for tag in CASES if "indexed_wgrad:1" in tag)
+    with pytest.raises(ValueError, match="CI"):
+        REPLAY.run_ci_case(tag.replace(old, new), tmp_path / "result.json", 1, 1, 1)

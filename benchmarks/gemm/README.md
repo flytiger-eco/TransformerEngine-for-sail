@@ -245,8 +245,13 @@ done < tags.txt
   replay an uneven-m case (see section 3.2).
 - `column=` args with bracketed names (e.g. `Avg (ns)`) fail to parse in
   `hgtx_*` reports; slice columns via sqlite instead.
-- Replay does not support `fp8` data_type or `accumulate=1` (GroupedLinear
-  does not expose them; the tool warns).
+- GroupedLinear replay does not support `fp8` or `accumulate=1`. For BF16
+  Wgrad with `layout:TN,accumulate:1,out_dtype:fp32`, use `--ci-output result.json`
+  to call the GEMM API directly. The check uses a nonzero FP32 destination
+  and exactly representable products. On SM89 the ordinary list API indexes
+  tiles directly for at least eight active experts with equal positive M and N.
+  Each expert keeps its own K. The CI tag `indexed_wgrad:1` checks this selection
+  on the candidate build only.
 - `TFLOPS=1` and acu capture are mutually exclusive (section 2).
 
 ## 7. Local Reference Artifacts (not committed)

@@ -762,6 +762,37 @@ def test_grouped_wgrad_rtc_single_fp32_launch(accumulate, input_dtype, fp32_outp
     torch.testing.assert_close(out[0].float(), expected, rtol=0.005, atol=0.01)
 
 
+def test_indexed_wgrad_alternates_with_generic():
+    """Exercise both cached schedulers, with ragged K and partial output tiles."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Indexed BF16 wgrad targets sm89")
+    # Reuse a process so an incomplete RTC cache key would return the wrong specialization.
+    for groups, last_m, last_n, accumulate, indexed in [
+        (8, 520, 776, True, True),
+        (8, 776, 776, True, False),
+        (8, 520, 1032, True, False),
+        (7, 520, 776, True, False),
+        (8, 520, 776, False, False),
+        (8, 520, 776, True, True),
+    ]:
+        ks = [8, 200, 64, 128, 56, 192, 16, 32][:groups]
+        ms = [520] * (groups - 1) + [last_m]
+        ns = [776] * (groups - 1) + [last_n]
+        a = [torch.randint(-2, 3, (k, n), device="cuda").bfloat16() for k, n in zip(ks, ns)]
+        b = [torch.randint(-2, 3, (k, m), device="cuda").bfloat16() for k, m in zip(ks, ms)]
+        out = [torch.full((m, n), 3.0, device="cuda") for m, n in zip(ms, ns)]
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            _wgrad_call(a, b, out, ks, accumulate)
+        names = [e.name for e in prof.events() if e.name.startswith("nvte_grouped_gemm3_")]
+        assert len(names) == 1, names
+        assert names[0].endswith("_indexed_wgrad") == indexed, names
+        for x, dy, dw in zip(a, b, out):
+            expected = dy.float().T @ x.float() + (3 if accumulate else 0)
+            torch.testing.assert_close(dw, expected, rtol=0, atol=0)
+
+
 def _packed_storage(shapes, dtype, *, mirror):
     """Build a packed GroupedTensorStorage for per-expert (rows, cols) shapes.
 
