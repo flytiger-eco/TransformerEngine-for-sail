@@ -35,5 +35,14 @@ def stats_enabled() -> bool:
     return _flag("NVTE_DEEPGEMM_STATS")
 
 
+def strict() -> bool:
+    """Raise on any call the backend cannot serve instead of falling back."""
+    return _flag("NVTE_DEEPGEMM_STRICT")
+
+
+def missing_report_path() -> str:
+    return os.getenv("NVTE_DEEPGEMM_MISSING_REPORT", "")
+
+
 def vendor() -> str:
     return os.getenv("NVTE_DEEPGEMM_VENDOR", "auto").lower()

@@ -13,6 +13,10 @@ TE layout -> canonical DeepGEMM operation
 * ``layout="NN"`` + ``grad`` (dgrad)  -> ``tn``: ``(B.T).T @ A``
 * ``layout="NT"`` + ``grad`` (wgrad)  -> ``tn``: ``B.T @ A``
 
+For MXFP8 the operand usage follows TE's ``_unwrap_tensor`` rule (A rowwise if
+``transa`` else columnwise; B columnwise if ``transb`` else rowwise) and all
+layouts are normalized to ``op="nt"`` with explicit operands.
+
 Operands may have leading dimensions; TE folds them with
 ``flat_2d_dims = (prod(shape[:-1]), shape[-1])``. The row-major output shape is
 ``(n, m)`` for ``transb=True`` and ``(*B.shape[:-1], m)`` otherwise, where
@@ -21,7 +25,18 @@ Operands may have leading dimensions; TE folds them with
 
 Backend-specific capabilities live in ``backends/``; this module only performs
 the shared contract checks and operand normalization.
+
+Diagnostics:
+* ``NVTE_DEEPGEMM_DEBUG=1`` prints each rejected call reason once.
+* ``NVTE_DEEPGEMM_MISSING_REPORT=<path>`` writes rank 0's rejected-call
+  signatures and counts (JSON) on exit.
+* ``NVTE_DEEPGEMM_STRICT=1`` raises ``RuntimeError`` with the call signature
+  instead of falling back (the missing report is flushed before raising).
 """
+
+import atexit
+import json
+import os
 
 import torch
 
@@ -34,17 +49,37 @@ _WARNED = set()
 
 # Simple hit counters for tests and debugging.
 STATS = {"bf16": 0, "mxfp8": 0}
+# Aggregated rejected calls: key -> {"reason", "signature", "count"}.
+MISSING = {}
+
+
+def _dump_missing() -> None:
+    path = env.missing_report_path()
+    if not path or os.environ.get("RANK", "0") != "0":
+        return
+    payload = {
+        "hits": dict(STATS),
+        "missing_total": sum(entry["count"] for entry in MISSING.values()),
+        "missing": list(MISSING.values()),
+    }
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False, default=str)
+    os.replace(tmp, path)
+
 
 if env.stats_enabled():
-    import atexit
-
     atexit.register(lambda: print(f"[NVTE deepgemm] hit stats: {STATS}", flush=True))
+if env.missing_report_path():
+    atexit.register(_dump_missing)
 
 
 def _warn(reason: str) -> None:
     if env.debug() and reason not in _WARNED:
         _WARNED.add(reason)
-        print(f"[NVTE deepgemm] fallback: {reason}")
+        print(f"[NVTE deepgemm] fallback: {reason}", flush=True)
 
 
 def _is_mxfp8(x) -> bool:
@@ -128,6 +163,57 @@ def _mxfp8_operand(x, usage: str):
     raise ValueError(f"unknown MXFP8 usage: {usage!r}")
 
 
+def _kind(x) -> str:
+    if _is_mxfp8(x):
+        return "mxfp8"
+    if isinstance(x, torch.Tensor):
+        return str(x.dtype).replace("torch.", "")
+    return type(x).__name__
+
+
+def _signature(A, B, out_dtype, layout, grad, accumulate, alpha, bias, gelu, qp, ub, extra, bulk):
+    def shp(x):
+        s = _shape(x)
+        return list(s) if s is not None else None
+
+    return {
+        "layout": layout,
+        "grad": bool(grad),
+        "accumulate": bool(accumulate),
+        "alpha": float(alpha) if isinstance(alpha, (int, float)) else str(alpha),
+        "bias": None
+        if bias is None
+        else {
+            "shape": list(getattr(bias, "shape", [])),
+            "dtype": str(getattr(bias, "dtype", None)).replace("torch.", ""),
+        },
+        "gelu": bool(gelu),
+        "output_quantizer": None if qp is None else type(qp).__name__,
+        "A": {"kind": _kind(A), "shape": shp(A)},
+        "B": {"kind": _kind(B), "shape": shp(B)},
+        "out_dtype": None if out_dtype is None else str(out_dtype).replace("torch.", ""),
+        "ub": ub is not None,
+        "extra_output": extra is not None,
+        "bulk_overlap": bool(bulk),
+    }
+
+
+def _reject(reason: str, sig) -> None:
+    key = json.dumps([reason, sig], sort_keys=True, default=str)
+    entry = MISSING.get(key)
+    if entry is None:
+        MISSING[key] = entry = {"reason": reason, "signature": sig, "count": 0}
+    entry["count"] += 1
+    _warn(f"{reason} :: {json.dumps(sig, sort_keys=True, default=str)}")
+    if env.strict():
+        _dump_missing()
+        raise RuntimeError(
+            "[NVTE deepgemm][strict] unsupported GEMM call: "
+            f"reason={reason} signature={json.dumps(sig, sort_keys=True, default=str)}"
+        )
+    return None
+
+
 def try_gemm(
     A,
     B,
@@ -149,23 +235,22 @@ def try_gemm(
     """Attempt a DeepGEMM launch; return TE's 4-tuple or ``None``."""
     if not env.enabled():
         return None
+    sig = _signature(
+        A, B, out_dtype, layout, grad, accumulate, alpha, bias, gelu,
+        quantization_params, ub, extra_output, bulk_overlap,
+    )
     if ub is not None or extra_output is not None or bulk_overlap:
-        _warn("userbuffers/extra_output/bulk_overlap")
-        return None
+        return _reject("userbuffers/extra_output/bulk_overlap", sig)
     if gelu or bias is not None or quantization_params is not None:
-        _warn("epilogue (gelu/bias/output-quant)")
-        return None
+        return _reject("epilogue (gelu/bias/output-quant)", sig)
     if alpha != 1.0:
-        _warn(f"alpha={alpha}")
-        return None
+        return _reject(f"alpha={alpha}", sig)
     if (layout, bool(grad)) not in (("TN", False), ("NN", True), ("NT", True)):
-        _warn(f"layout/grad ({layout}, {grad})")
-        return None
+        return _reject(f"layout/grad ({layout}, {grad})", sig)
 
     shape_a, shape_b = _shape(A), _shape(B)
     if shape_a is None or shape_b is None or min(len(shape_a), len(shape_b)) < 2:
-        _warn(f"shape ({shape_a}, {shape_b})")
-        return None
+        return _reject(f"shape ({shape_a}, {shape_b})", sig)
 
     transa = layout[0] == "T"
     transb = layout[1] == "T"
@@ -175,18 +260,15 @@ def try_gemm(
     m = a0 if transa else a1
     n = b1 if transb else b0
     if (b0 if transb else b1) != k or k <= 0 or m <= 0 or n <= 0:
-        _warn(f"incompatible dims a={shape_a} b={shape_b}")
-        return None
+        return _reject(f"incompatible dims a={shape_a} b={shape_b}", sig)
 
     out_shape = (n, m) if transb else tuple(shape_b[:-1]) + (m,)
     device = _device(A)
     if device is None or device != _device(B):
-        _warn("device mismatch")
-        return None
+        return _reject("device mismatch", sig)
     dtype = out_dtype if out_dtype is not None else torch.bfloat16
     if dtype not in (torch.bfloat16, torch.float32):
-        _warn(f"out dtype {dtype}")
-        return None
+        return _reject(f"out dtype {dtype}", sig)
 
     is_mxfp8 = _is_mxfp8(A) and _is_mxfp8(B)
     if is_mxfp8:
@@ -199,14 +281,11 @@ def try_gemm(
             and B.dtype == torch.bfloat16
         )
     if not is_mxfp8 and not is_bf16:
-        _warn(f"input dtype unsupported ({getattr(A, 'dtype', None)})")
-        return None
+        return _reject(f"input dtype unsupported ({getattr(A, 'dtype', None)})", sig)
     if is_mxfp8 and (not env.mxfp8_enabled() or k % 32 != 0):
-        _warn("mxfp8 gate (disabled/k%32)")
-        return None
+        return _reject("mxfp8 gate (disabled/k%32)", sig)
     if is_bf16 and not env.bf16_enabled():
-        _warn("bf16 disabled")
-        return None
+        return _reject("bf16 disabled", sig)
 
     if out is None:
         out = torch.empty(out_shape, dtype=dtype, device=device)
@@ -215,13 +294,14 @@ def try_gemm(
         or not out.is_contiguous()
         or out.device != device
     ):
-        _warn(f"out mismatch shape={tuple(out.shape)} want={out_shape} contig={out.is_contiguous()}")
-        return None
+        return _reject(
+            f"out mismatch shape={tuple(out.shape)} want={out_shape} contig={out.is_contiguous()}",
+            sig,
+        )
 
     bk = backend()
     if bk is None:
-        _warn("backend unavailable")
-        return None
+        return _reject("backend unavailable", sig)
 
     dtype_name = "mxfp8" if is_mxfp8 else "bf16"
     try:
@@ -236,14 +316,12 @@ def try_gemm(
             else:  # NT
                 op, lhs, rhs = "tn", b_2d, a_2d
             if not bk.supports(op=op, dtype=dtype_name, grad=bool(grad)):
-                _warn(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}")
-                return None
+                return _reject(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}", sig)
             bk.gemm(op=op, dtype=dtype_name, a=lhs, b=rhs, out=out_2d, accumulate=accumulate)
         else:
             op = "nt"
             if not bk.supports(op=op, dtype=dtype_name, grad=bool(grad)):
-                _warn(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}")
-                return None
+                return _reject(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}", sig)
             usage_a = "rowwise" if transa else "columnwise"
             usage_b = "columnwise" if transb else "rowwise"
             a_data, a_scale = _mxfp8_operand(B, usage_b)
@@ -257,8 +335,7 @@ def try_gemm(
                 accumulate=accumulate,
             )
     except Exception as exc:  # fall back on any shape/layout/kernel mismatch
-        _warn(f"{type(exc).__name__}: {exc}")
-        return None
+        return _reject(f"{type(exc).__name__}: {exc}", sig)
 
     STATS[dtype_name] += 1
     op_key = f"{dtype_name}_{op}"

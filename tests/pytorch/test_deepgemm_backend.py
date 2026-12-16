@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the optional DeepGEMM dense-GEMM backend."""
 
+import json
 import os
 import subprocess
 import sys
@@ -259,3 +260,21 @@ def test_backend_support_matrix():
     assert not sail.supports(op="nt", dtype="bf16", grad=True)
     assert not sail.supports(op="tn", dtype="bf16", grad=True)
     assert not sail.supports(op="nt", dtype="mxfp8", grad=False)
+
+
+def test_strict_mode_raises_and_reports(monkeypatch, tmp_path):
+    monkeypatch.setenv("NVTE_DEEPGEMM_BACKEND", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_STRICT", "1")
+    report = tmp_path / "missing.json"
+    monkeypatch.setenv("NVTE_DEEPGEMM_MISSING_REPORT", str(report))
+
+    a = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(16, 64, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(16, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match=r"\[NVTE deepgemm\]\[strict\]"):
+        general_gemm(a, b, bias=bias)
+
+    assert report.exists()
+    payload = json.loads(report.read_text())
+    assert payload["missing_total"] >= 1
+    assert any("epilogue" in e["reason"] for e in payload["missing"])
