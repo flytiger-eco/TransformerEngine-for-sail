@@ -149,6 +149,59 @@ routing weights through the sequence's extra-tensor channels.
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_combine
 
 
+SAIL BF16 MoE transport (experimental)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The wheel includes the kernels. This API needs no Megatron or NCCL EP bootstrap.
+Existing dispatchers stay unchanged.
+Use one process per SAIL PPU on one host. All eight devices must have peer access.
+Version 1 requires a build with SAIL intrinsics for ``sm_89``, an NCCL group,
+PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
+
+.. code-block:: python
+
+   import torch
+   from transformer_engine.pytorch.ep import FusedMoETransport, TransportFallback
+
+   # Create once per group. All ranks must use the same mode and dimensions.
+   transport = FusedMoETransport.try_create(
+       ep_group=group, device="cuda", num_experts=256, top_k=8,
+       hidden_size=2048, dtype=torch.bfloat16, mode="auto",
+   )
+
+   def run_moe(tokens, routing_map, probs, experts, regular_moe):
+       if not isinstance(transport, TransportFallback):
+           batch = transport.try_dispatch(tokens, routing_map=routing_map, probs=probs)
+           if not isinstance(batch, TransportFallback):
+               weighted = experts(batch.tokens, batch.tokens_per_expert, batch.probs)
+               return transport.combine(weighted, handle=batch.handle)
+       return regular_moe(tokens, routing_map, probs)
+
+Pass BF16 tokens ``[T, 2048]``, a boolean mask and FP32 probabilities ``[T, 256]``.
+Select up to eight experts per token. At least one rank needs 2048 tokens.
+Each rank owns 32 consecutive experts. Dispatch orders rows by expert, source
+rank and token. It returns CPU int64 counts and FP32 weights. A selected zero
+weight keeps a zero activation row. Dropped routes contribute zero.
+
+Apply weights once. Combine sums BF16 rows in descending expert order in FP32,
+then rounds once to BF16. Use each handle once on the same transport.
+All ranks must run the same eager forward and first-order backward operations,
+even with zero expert rows. Fall back only on ``TransportFallback``. Propagate
+errors. See :envvar:`NVTE_MOE_FUSED_DISPATCH` for the selection policy.
+
+Run these checks from the repository root with the wheel installed on a supported host.
+
+.. code-block:: bash
+
+   torchrun --standalone --nproc-per-node=8 tests/pytorch/distributed/run_sail_ep8.py
+   torchrun --standalone --nproc-per-node=8 benchmarks/benchmark_sail_ep8.py
+
+The peer workspace and slot reduction derive from TransformerEngine-for-sail
+revision ``a5f678dfa5874f1f2d4fe77d6f668308a59cbfc1``. Copyright (c) 2026
+NVIDIA CORPORATION & AFFILIATES and Zhejiang Runhe Cloud Intelligence Technology
+Co., Ltd. See the repository license for terms.
+
+
 Communication-computation overlap
 ---------------------------------
 

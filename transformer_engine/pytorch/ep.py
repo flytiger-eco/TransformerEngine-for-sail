@@ -15,6 +15,7 @@ import torch.distributed as dist
 
 import transformer_engine_torch as tex
 
+from ._fused_moe_transport import DispatchResult, FusedMoETransport, TransportFallback
 from .constants import DType
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc, release_symm_mem_pool
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
     from .tensor.mxfp8_tensor import MXFP8Quantizer
 
 __all__ = [
+    "DispatchResult",
+    "FusedMoETransport",
+    "TransportFallback",
     "EpConfig",
     "EpBuffer",
     "ep_bootstrap",
