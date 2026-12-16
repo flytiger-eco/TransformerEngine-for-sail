@@ -21,6 +21,7 @@
 #include "string_code_mega_moe_cu.h"
 #include "string_code_mega_moe_device_cuh.h"
 #include "string_code_mega_moe_grad_args_h.h"
+#include "string_code_mega_moe_wgrad_cuh.h"
 
 namespace transformer_engine::rtc {
 namespace {
@@ -179,7 +180,8 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
       if (direct_tiles) options.emplace_back("-DNVTE_MOE_DIRECT_WGRAD=1");
       manager.compile(label, name, string_code_mega_moe_backward_gemm_cu,
                       "mega_moe_backward_gemm.cu", options,
-                      {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"}});
+                      {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"},
+                       {string_code_mega_moe_wgrad_cuh, "mega_moe_wgrad.cuh"}});
       manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
       const int active =
           compact_wgrad ? manager.occupancy_max_active_blocks_per_sm(label, threads, smem) : 1;

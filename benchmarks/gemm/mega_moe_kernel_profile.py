@@ -11,6 +11,7 @@ import torch.distributed as dist
 
 
 STAGES = ("fwd_l1", "fwd_l2", "dgrad_l2", "dgrad_l1", "wgrad_l2", "wgrad_l1")
+FC2_BACKWARD = "nvte_mega_moe_dgrad_wgrad_pull"
 MEGA = {
     "nvte_mega_moe_fwd_pull": 0,
     "nvte_mega_moe_fwd_scatter": 1,
@@ -21,6 +22,7 @@ MEGA = {
     "nvte_mega_moe_fc1": 0,
     "nvte_mega_moe_fc2": 1,
     "nvte_mega_moe_dgrad_pull": 2,
+    FC2_BACKWARD: 2,
     "nvte_mega_moe_dgrad_scatter": 3,
 }
 
@@ -37,6 +39,9 @@ def attribute(kernels, backward, local_experts):
         # FC1 can also appear as a separate recompute during generic backward.
         if stage is not None and backward != (stage >= 2):
             continue
+        if name == FC2_BACKWARD:
+            # The remaining tensor wgrad launches belong to FC1.
+            counts[4] = tensor_chunks
         if stage is None:
             pair = None
             if name.startswith("nvte_grouped_gemm"):
@@ -108,12 +113,19 @@ def profile_steps(forward, backward, training, device, local_experts):
             ):
                 times[i] += sum(us for _, us in group) / 1000
                 symbols[i].update(n for n, _ in group)
+        # A rank with fewer routed rows may take the split path. Sum the
+        # two FC2 gradients on each rank before taking the maximum.
+        times.append(times[2] + times[4])
         values = torch.tensor(times, device=device, dtype=torch.float64)
         dist.all_reduce(values, op=dist.ReduceOp.MAX)
         samples.append(values.tolist())
     rank_symbols = [None] * dist.get_world_size()
     dist.all_gather_object(rank_symbols, symbols)
     names = [sorted(set.union(*entries)) for entries in zip(*rank_symbols)]
+    if FC2_BACKWARD in names[2]:
+        for sample in samples:
+            sample[2], sample[4] = sample[-1], 0.0
+        names[2], names[4] = sorted(set(names[2] + names[4])), []
     return {
         "layers_per_step": layers,
         "steps": steps,

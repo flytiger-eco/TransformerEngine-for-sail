@@ -6,9 +6,18 @@
 
 namespace transformer_engine::rtc {
 
+struct MegaMoEGradArgs;
+
 struct MegaMoETrainArgs {
   static constexpr int kMaxExperts = 48;
   static constexpr int kMaxPeers = 16;
+  static constexpr int kDgradSuffix = 110;
+  static constexpr int kDgradProducers = 9;
+  static constexpr int kDgradWorkers = 39;
+  static constexpr int kWgradExperts = 32;
+  // The two pull counters precede one aligned uint4 per expert in the fused path.
+  static constexpr int kWgradStart = 4;
+  static constexpr int kWgradWords = kWgradStart + 4 * kWgradExperts;
   void *peer[kMaxPeers], *a, *d;
   const void *weight[kMaxExperts];
   const void *route;  // Device int64_t source rank and top-k slot, or -1 for padding.

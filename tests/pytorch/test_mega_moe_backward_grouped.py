@@ -173,6 +173,49 @@ def test_indexed_wgrad_uses_each_experts_reduction_length(m, n):
         torch.testing.assert_close(grad[rows[:, None], cols], expected.to(x.dtype), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("tiles", [129, 130, 140, 146, 149, 150])
+def test_fc2_dgrad_wgrad_handoff(tiles):
+    """Cover both tail schedules and their fallbacks with local source rows."""
+    if torch.cuda.get_device_properties("cuda").multi_processor_count != 39:
+        pytest.skip("Requires the 39-CTA training schedule")
+    torch.manual_seed(163)
+    # One empty expert, ties in the sort and nonzero padding outside each reduction.
+    blocks = [0] + [tiles // 31 + int(j < tiles % 31) for j in range(31)]
+    counts = [256 * b for b in blocks]
+    lengths = [max(0, n - 64 * (i % 4)) for i, n in enumerate(counts)]
+    offsets = torch.tensor([0, *counts], device="cuda", dtype=torch.int32).cumsum(
+        0, dtype=torch.int32
+    )
+    rows = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    experts = torch.tensor(
+        [i for i, b in enumerate(blocks) for _ in range(b)], device="cuda", dtype=torch.int32
+    )
+    source = torch.empty((4096 * 9, 2048), device="cuda", dtype=torch.bfloat16)
+    source[:4096].random_(-1, 2)
+    tokens = torch.arange(tiles * 256, device="cuda") % 4096
+    links = torch.zeros_like(tokens, dtype=torch.int32)
+    # One source fans out across the prefix and suffix.
+    tokens[-1] = tokens[0]
+    links[0], links[-1] = len(tokens), -1
+    packed = source.new_empty((len(tokens), 2048))
+    y = source.new_empty((len(tokens), 512)).random_(-1, 2)
+    w = [source.new_empty((2048, 512)).random_(-1, 2) for _ in counts]
+    dh, dw = tex._mega_moe_train_dgrad(
+        packed, w, tokens * 8, experts, [source] * 8, 0, 4096, 8, links, y, offsets, rows
+    )
+    assert len(dw) == (32 if 130 <= tiles <= 149 else 0)
+    torch.testing.assert_close(packed, source[tokens], atol=0, rtol=0)
+    # Small integer products are exactly representable throughout the FP32 reduction.
+    for g, (a, x, d) in enumerate(zip(packed.split(counts), y.split(counts), dh.split(counts))):
+        if a.numel():
+            ref = a.float() @ w[g].float()
+            torch.testing.assert_close(d, ref.to(d.dtype), atol=0, rtol=0)
+        if dw:
+            k = lengths[g]
+            ref = a[:k].float().T @ x[:k].float() if k else torch.zeros_like(w[g])
+            torch.testing.assert_close(dw[g], ref.to(dw[g].dtype), atol=0, rtol=0)
+
+
 def test_dense_wgrad_overwrites_empty_and_partial_reductions():
     torch.manual_seed(361)
     stride, n = 1536, 2048
