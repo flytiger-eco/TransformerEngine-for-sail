@@ -41,6 +41,45 @@ def unswizzle_128x4(sf_u8: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     return tmp.reshape(rounded_m, rounded_k)[:rows, :k_blocks]
 
 
+def columnwise_scales_to_compact(sf_u8: torch.Tensor, rows: int, k: int, swizzled: bool) -> torch.Tensor:
+    """Squeeze TE columnwise E8M0 scales to ``[rows / 32, k]`` uint8.
+
+    TE stores columnwise scales as ``[round_up(rows / 32, 4), round_up(k, 128)]``.
+    When swizzled, the buffer is permuted as ``[k_tiles, m_tiles, 32, 4, 4]``
+    where the 128-aligned axis is the feature axis (``k``); the inverse gathers
+    each ``(32-row block, feature)`` pair back to row-major order.
+    """
+    n_blocks = (rows + MXFP8_BLOCK - 1) // MXFP8_BLOCK
+    padded_blocks = ((n_blocks + 3) // 4) * 4
+    padded_k = ((k + 127) // 128) * 128
+    if sf_u8 is None or sf_u8.dim() != 2:
+        raise ValueError("MXFP8 columnwise scales must be a 2-D uint8 tensor")
+    if sf_u8.dtype != torch.uint8:
+        raise ValueError(f"expected uint8 E8M0 scales, got {sf_u8.dtype}")
+    if sf_u8.shape[0] < padded_blocks or sf_u8.shape[1] < padded_k:
+        raise ValueError(
+            f"columnwise scale tensor {tuple(sf_u8.shape)} too small for "
+            f"padded_blocks={padded_blocks}, padded_k={padded_k}"
+        )
+    if swizzled:
+        k_pad, m_pad = sf_u8.shape[0], sf_u8.shape[1]
+        if k_pad % 4 != 0 or m_pad % 128 != 0:
+            raise ValueError(
+                f"swizzled columnwise scales must be [multiple of 4, multiple of 128], "
+                f"got {tuple(sf_u8.shape)}"
+            )
+        tiles = sf_u8.reshape(m_pad // 128, k_pad // 4, 32, 4, 4)
+        compact = tiles.permute(1, 4, 0, 3, 2).reshape(k_pad, m_pad)
+    else:
+        compact = sf_u8
+    if compact.shape[0] < n_blocks or compact.shape[1] < k:
+        raise ValueError(
+            f"compact columnwise scales {tuple(compact.shape)} too small for "
+            f"n_blocks={n_blocks}, k={k}"
+        )
+    return compact[:n_blocks, :k].contiguous()
+
+
 def packed_scales_int32(sf_u8: torch.Tensor, rows: int, k: int, swizzled: bool) -> torch.Tensor:
     """Convert TE E8M0 scales to DeepGEMM's packed int32, MN-major layout.
 

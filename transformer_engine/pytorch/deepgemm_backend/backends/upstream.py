@@ -10,7 +10,7 @@ class UpstreamBackend(DeepGEMMBackend):
 
     def supports(self, *, op: str, dtype: str, grad: bool) -> bool:
         if dtype == "mxfp8":
-            return op == "nt" and not grad
+            return op == "nt"
         if dtype == "bf16":
             return op in ("nt", "tn")
         return False
@@ -23,7 +23,11 @@ class UpstreamBackend(DeepGEMMBackend):
         if dtype == "mxfp8":
             (a_data, a_scale), (b_data, b_scale) = a, b
             self.module.fp8_gemm_nt(
-                (a_data, a_scale), (b_data, b_scale), out, recipe=(1, 1, 32)
+                (a_data, a_scale),
+                (b_data, b_scale),
+                out,
+                c=out if accumulate else None,
+                recipe=(1, 1, 32),
             )
             return
         raise ValueError(f"Upstream DeepGEMM does not support dtype {dtype!r}")

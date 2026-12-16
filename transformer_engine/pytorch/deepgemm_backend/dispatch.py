@@ -27,7 +27,7 @@ import torch
 
 from . import env
 from .availability import backend
-from .scale_layout import packed_scales_int32
+from .scale_layout import MXFP8_BLOCK, columnwise_scales_to_compact, packed_scales_int32
 
 _MXFP8_DTYPE = torch.float8_e4m3fn
 _WARNED = set()
@@ -89,12 +89,43 @@ def _mxfp8_swizzled(x) -> bool:
     return False
 
 
-def _mxfp8_operand(x, rows: int, k: int):
-    data = x._rowwise_data
-    if data.dtype != torch.uint8 or not data.is_contiguous():
-        raise ValueError("MXFP8 rowwise data must be contiguous uint8")
-    scale = packed_scales_int32(x._rowwise_scale_inv, rows, k, _mxfp8_swizzled(x))
-    return data.view(_MXFP8_DTYPE), scale
+def _mxfp8_operand(x, usage: str):
+    """Return DeepGEMM ``(data, packed_scale)`` for an MXFP8 storage operand.
+
+    ``rowwise`` serves the tensor as-is (``[rows, cols]``); ``columnwise``
+    serves its transposed view (``[cols, rows]``), matching TE's operand
+    selection in ``general_gemm``.
+    """
+    shape = tuple(x.shape)
+    if len(shape) < 2:
+        raise ValueError("MXFP8 operands must have at least 2 dims")
+    rows, cols = _flat2d_dims(shape)
+    if rows % MXFP8_BLOCK != 0 or cols % MXFP8_BLOCK != 0:
+        raise ValueError("MXFP8 operands require 32-aligned dimensions")
+    swizzled = _mxfp8_swizzled(x)
+    if usage == "rowwise":
+        data = x._rowwise_data
+        scale_inv = x._rowwise_scale_inv
+        if data is None or scale_inv is None:
+            raise ValueError("missing MXFP8 rowwise data or scales")
+        if data.dtype != torch.uint8 or not data.is_contiguous():
+            raise ValueError("MXFP8 rowwise data must be contiguous uint8")
+        data_2d = _flat2d(data, tuple(data.shape))
+        return data_2d.view(_MXFP8_DTYPE), packed_scales_int32(scale_inv, rows, cols, swizzled)
+    if usage == "columnwise":
+        data = x._columnwise_data
+        scale_inv = x._columnwise_scale_inv
+        if data is None or scale_inv is None:
+            raise ValueError("missing MXFP8 columnwise data or scales")
+        if data.dtype != torch.uint8 or not data.is_contiguous():
+            raise ValueError("MXFP8 columnwise data must be contiguous uint8")
+        compact = columnwise_scales_to_compact(scale_inv, rows, cols, swizzled)
+        scale = packed_scales_int32(
+            compact.transpose(0, 1).contiguous(), rows=cols, k=rows, swizzled=False
+        )
+        data_2d = _flat2d(data, tuple(data.shape)).view(_MXFP8_DTYPE)
+        return data_2d.transpose(0, 1), scale
+    raise ValueError(f"unknown MXFP8 usage: {usage!r}")
 
 
 def try_gemm(
@@ -170,14 +201,8 @@ def try_gemm(
     if not is_mxfp8 and not is_bf16:
         _warn(f"input dtype unsupported ({getattr(A, 'dtype', None)})")
         return None
-    if is_mxfp8 and (
-        grad
-        or not env.mxfp8_enabled()
-        or k % 32 != 0
-        or len(shape_a) != 2
-        or len(shape_b) != 2
-    ):
-        _warn("mxfp8 gate (grad/disabled/k%32/ndim)")
+    if is_mxfp8 and (not env.mxfp8_enabled() or k % 32 != 0):
+        _warn("mxfp8 gate (disabled/k%32)")
         return None
     if is_bf16 and not env.bf16_enabled():
         _warn("bf16 disabled")
@@ -219,8 +244,10 @@ def try_gemm(
             if not bk.supports(op=op, dtype=dtype_name, grad=bool(grad)):
                 _warn(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}")
                 return None
-            a_data, a_scale = _mxfp8_operand(B, rows=b0, k=k)
-            b_data, b_scale = _mxfp8_operand(A, rows=a0, k=k)
+            usage_a = "rowwise" if transa else "columnwise"
+            usage_b = "columnwise" if transb else "rowwise"
+            a_data, a_scale = _mxfp8_operand(B, usage_b)
+            b_data, b_scale = _mxfp8_operand(A, usage_a)
             bk.gemm(
                 op=op,
                 dtype=dtype_name,

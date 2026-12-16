@@ -148,6 +148,37 @@ def test_linear_mxfp8_hits_backend(monkeypatch):
     torch.testing.assert_close(out.float(), bf16_ref.float(), rtol=1e-1, atol=1e-1)
 
 
+@_nvidia_only
+@pytest.mark.parametrize("x_shape", [(128, 512), (2, 64, 512)])
+def test_linear_mxfp8_fwd_bwd(monkeypatch, x_shape):
+    _enable(monkeypatch)
+    import transformer_engine.pytorch as te  # pylint: disable=import-outside-toplevel
+    from transformer_engine.common.recipe import (  # pylint: disable=import-outside-toplevel
+        MXFP8BlockScaling,
+    )
+
+    torch.manual_seed(0)
+    layer = te.Linear(512, 256, params_dtype=torch.bfloat16, bias=False).cuda()
+    x = torch.randn(*x_shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    def _run(enabled):
+        monkeypatch.setenv("NVTE_DEEPGEMM_BACKEND", "1" if enabled else "0")
+        x.grad = None
+        layer.weight.grad = None
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
+            y = layer(x)
+        y.sum().backward()
+        return y.detach().clone(), x.grad.detach().clone(), layer.weight.grad.detach().clone()
+
+    y_ref, gx_ref, gw_ref = _run(False)
+    dispatch.STATS["mxfp8"] = 0
+    y, gx, gw = _run(True)
+
+    assert dispatch.STATS["mxfp8"] >= 3  # fprop + dgrad + wgrad
+    for got, ref in ((y, y_ref), (gx, gx_ref), (gw, gw_ref)):
+        torch.testing.assert_close(got.float(), ref.float(), rtol=5e-2, atol=5e-2)
+
+
 @_tier_b
 def test_linear_bf16_fwd_bwd(monkeypatch):
     import transformer_engine.pytorch as te  # pylint: disable=import-outside-toplevel
@@ -222,6 +253,7 @@ def test_backend_support_matrix():
     assert upstream.supports(op="nt", dtype="bf16", grad=False)
     assert upstream.supports(op="tn", dtype="bf16", grad=True)
     assert upstream.supports(op="nt", dtype="mxfp8", grad=False)
+    assert upstream.supports(op="nt", dtype="mxfp8", grad=True)
     assert not upstream.supports(op="tn", dtype="mxfp8", grad=False)
     assert sail.supports(op="nt", dtype="bf16", grad=False)
     assert not sail.supports(op="nt", dtype="bf16", grad=True)
