@@ -216,9 +216,15 @@ class _Train(torch.autograd.Function):
         with state.lock:
             peers, slots = _stage(state, group, dy, cap, plan.topk, plan.dropped)
             args = (route, tiles, peers, group.rank(), cap)
-            dh, dw2 = tex._mega_moe_train_dgrad(
-                routed_dy, w2, *args, plan.topk, links, y, offsets, reduction_rows
-            )
+            if plan.fuse_fc2_grads:
+                dh, dw2 = tex._mega_moe_train_dgrad(
+                    routed_dy, w2, *args, plan.topk, links, y, offsets, reduction_rows
+                )
+            else:
+                dh = tex._mega_moe_train_linear(
+                    routed_dy, w2, *args, True, False, topk=plan.topk, links=links
+                )
+                dw2 = []
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
             if x.size(0):
                 width = y.size(1)

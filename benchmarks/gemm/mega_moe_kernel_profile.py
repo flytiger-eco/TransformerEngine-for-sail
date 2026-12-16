@@ -113,19 +113,12 @@ def profile_steps(forward, backward, training, device, local_experts):
             ):
                 times[i] += sum(us for _, us in group) / 1000
                 symbols[i].update(n for n, _ in group)
-        # A rank with fewer routed rows may take the split path. Sum the
-        # two FC2 gradients on each rank before taking the maximum.
-        times.append(times[2] + times[4])
         values = torch.tensor(times, device=device, dtype=torch.float64)
         dist.all_reduce(values, op=dist.ReduceOp.MAX)
         samples.append(values.tolist())
     rank_symbols = [None] * dist.get_world_size()
     dist.all_gather_object(rank_symbols, symbols)
     names = [sorted(set.union(*entries)) for entries in zip(*rank_symbols)]
-    if FC2_BACKWARD in names[2]:
-        for sample in samples:
-            sample[2], sample[4] = sample[-1], 0.0
-        names[2], names[4] = sorted(set(names[2] + names[4])), []
     return {
         "layers_per_step": layers,
         "steps": steps,

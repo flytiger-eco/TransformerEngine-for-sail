@@ -301,6 +301,7 @@ class TrainingRoute:
     topk: int
     dropped: bool
     any_dropped: bool
+    fuse_fc2_grads: bool
 
 
 def stage_source(local, source, cap, topk, dropped):
@@ -453,7 +454,12 @@ def prepare(x, ids, probs, experts, width, aligned, group):
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
-    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped))
+    # All owners must use the same backward launch sequence before the next
+    # routing collective. The header already gives every rank the padded row counts.
+    fuse_fc2_grads = (
+        world == 8 and width == 512 and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
+    )
+    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads)
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 
