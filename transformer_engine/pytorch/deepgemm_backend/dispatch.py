@@ -245,6 +245,8 @@ def try_gemm(
         return _reject("epilogue (gelu/bias/output-quant)", sig)
     if alpha != 1.0:
         return _reject(f"alpha={alpha}", sig)
+    if beta is not None and ((not accumulate and beta != 0.0) or (accumulate and beta != 1.0)):
+        return _reject(f"beta={beta} accumulate={accumulate}", sig)
     if (layout, bool(grad)) not in (("TN", False), ("NN", True), ("NT", True)):
         return _reject(f"layout/grad ({layout}, {grad})", sig)
 
