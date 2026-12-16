@@ -138,6 +138,16 @@ def general_gemm(
 
     alpha = validate_gemm_scale(alpha, True)
     beta = validate_gemm_scale(beta, accumulate)
+    if os.getenv("NVTE_V900_TRITON_MXFP8") == "1":
+        from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+
+        if isinstance(A, MXFP8TensorStorage) and isinstance(B, MXFP8TensorStorage):
+            fused_args = (quantization_params, bias, ub, ub_type, extra_output, gelu_in)
+            if any(v is not None for v in fused_args) or gelu or bulk_overlap:
+                raise NotImplementedError("V900 Triton MXFP8 requires an unfused dense GEMM")
+            from .v900_mxfp8 import mx_gemm
+
+            return mx_gemm(A, B, layout, out_dtype, out, alpha, beta), None, None, None
     workspace = get_cublas_workspace(A.device.index, ub is not None, False)
 
     if ub_type is not None:
