@@ -791,6 +791,8 @@ function(nvte_configure_sail_ep)
     include(CheckSourceCompiles)
     set(CMAKE_CUDA_ARCHITECTURES 89)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    # The CUDA-only probe needs the parent toolchain's ranlib to index the archive.
+    list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_RANLIB)
     check_source_compiles(CUDA [[
       #include <cuda_runtime.h>
       __global__ void check(unsigned short *ptr) {
@@ -799,8 +801,8 @@ function(nvte_configure_sail_ep)
         __ppu_remote_store_bulk_volatile_b32x4(ptr, __ppu_global_ldcg_bulk_b32x4(ptr));
         __ppu_threadfence_system_uncache();
       }
-    ]] NVTE_HAS_SAIL_EP_INTRINSICS)
-    if(NVTE_HAS_SAIL_EP_INTRINSICS)
+    ]] NVTE_HAS_SAIL_EP8_INTRINSICS)
+    if(NVTE_HAS_SAIL_EP8_INTRINSICS)
       set(source ep/sail/sail_ep.cu)
       target_sources(transformer_engine PRIVATE ${source})
       set_property(SOURCE ${source} APPEND PROPERTY COMPILE_OPTIONS
