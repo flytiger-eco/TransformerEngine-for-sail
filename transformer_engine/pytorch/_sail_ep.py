@@ -10,7 +10,6 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from ._fused_moe_transport import FusedMoETransport, TransportFallback
 from ._mega_moe_peer import _workspace
 from ._mega_moe_train_route import (
     _MAX_LOCAL_EXPERTS,
@@ -50,14 +49,12 @@ def _bases(reports, bases, summary, rank, E: tl.constexpr, WORLD: tl.constexpr, 
         tokens = tl.load(headers + BINS + 5)
         flags = tl.load(headers + BINS + 7)
         cap = tl.max(tokens, 0)
-        tl.store(summary + WORLD + 4 + E, tl.min(tokens, 0))
         # Keep the original planner's conservative 32-bit row limit.
         slots = tl.sum(tokens.to(tl.int64), 0) * 8
         # Check agreement about the backward collective before any peer access.
         low = tl.min(flags, 0)
         rejected = (low == 0) | (low != tl.max(flags, 0)) | (slots + E * 256 >= 2147483648)
-        status = tl.where(invalid_id, 2, tl.where(cap < 2048, 3, 0))
-        tl.store(summary + WORLD, tl.where(rejected, 1, status))
+        tl.store(summary + WORLD, tl.where(rejected, 1, tl.where(invalid_id, 2, 0)))
         tl.store(summary + WORLD + 1, cap)
         tl.store(summary + WORLD + 2, tl.load(reports + rank * (BINS + 8) + BINS + 1))
         tl.store(summary + WORLD + 3, tl.max(dropped, 0))
@@ -74,7 +71,7 @@ def _unpack_compact(buf, route, prob, links, rows, B: tl.constexpr):
     tl.store(prob + row, payload.to(tl.int32).to(tl.float32, bitcast=True), row < rows)
 
 
-def _prepare(x, ids, probs, group, device, grad, auto, state):
+def _prepare(x, ids, probs, group, device, grad, state):
     """Plan expert-major rows while dispatch holds the workspace lock."""
     rank = group.rank()
     kwargs = {"device": device, "dtype": torch.int32}
@@ -98,7 +95,7 @@ def _prepare(x, ids, probs, group, device, grad, auto, state):
             0,  # Expert intermediate width is unused for transport.
             tokens,
             _TOPK,
-            4 | (int(grad) << 1) | 1 | (int(auto) << 3),  # Agree on mode and backward.
+            4 | (int(grad) << 1) | 1,  # BF16, backward participation, eligible.
             _BINS,
             triton.next_power_of_2(scan),
         )
@@ -110,22 +107,19 @@ def _prepare(x, ids, probs, group, device, grad, auto, state):
         header.zero_()
     reports = _gather_headers(header, group)
     bases = torch.empty(_WORLD * _LOCAL, **kwargs)
-    summary = torch.empty(_WORLD + 5 + _LOCAL, **kwargs)
+    summary = torch.empty(_WORLD + 4 + _LOCAL, **kwargs)
     _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
     if status == 2:
         raise ValueError("Expected at most eight selected experts per token")
-    if status == 3:
-        return TransportFallback.SHORT_BATCH
     if status or ids is None:
         raise RuntimeError(_REJECT)
-
-    if auto and not FusedMoETransport.is_profitable(min_tokens=host[-1], max_tokens=cap):
-        return TransportFallback.UNPROFITABLE
+    if cap < 2048:
+        raise RuntimeError("Fused MoE transport requires at least 2048 tokens on one EP rank")
 
     rows = host[rank]
-    counts = torch.tensor(host[_WORLD + 4 : -1], dtype=torch.long, device="cpu")
+    counts = torch.tensor(host[_WORLD + 4 :], dtype=torch.long, device="cpu")
     scratch = _scratch(group, device, max(2 * max(host[:_WORLD]), cap * _TOPK // 2))
     peers = state.buffers(group, ((1 + _TOPK) * cap, 2048), x)
     scratch.handle.barrier(channel=0)
@@ -261,7 +255,7 @@ def select_ids(mask):
     )
 
 
-def dispatch(x, scores, mask, group, device, auto):
+def dispatch(x, scores, mask, group, device):
     if group.size() != _WORLD:
         raise RuntimeError(_REJECT)
     valid = (
@@ -287,10 +281,9 @@ def dispatch(x, scores, mask, group, device, auto):
             route_ids = ids.to(torch.int32).masked_fill(~mask.gather(-1, ids), -1)
             # Use the collective invalid-ID path to reject overfull masks.
             route_ids.masked_fill_((mask.sum(-1, dtype=torch.int32) > 8)[:, None], 256)
-        result = _prepare(x, route_ids, probabilities, group, device, grad, auto, state)
-        if isinstance(result, TransportFallback):
-            return result
-        plan, route, counts, local_prob, peers, links = result
+        plan, route, counts, local_prob, peers, links = _prepare(
+            x, route_ids, probabilities, group, device, grad, state
+        )
         packed = x.new_empty((route.numel(), x.shape[1]))
         transfer(packed, route, peers, plan, True, local_prob, links)
         state.done.record(torch.cuda.current_stream(device))

@@ -267,13 +267,14 @@ backend-selection overview.
 MoE expert parallelism
 ^^^^^^^^^^^^^^^^^^^^^^
 
-.. envvar:: NVTE_MOE_FUSED_DISPATCH
+.. envvar:: NVTE_MOE_FUSED_TRANSPORT
 
-   :Type: ``str`` (``0``, ``auto`` or ``1``)
+   :Type: ``str`` (``0`` or ``1``)
    :Default: ``0``
-   :Description: An explicit mode in ``FusedMoETransport.try_create`` overrides this setting.
-      ``0`` disables the transport. ``auto`` requires a supported group and 8192 tokens per rank.
-      Otherwise it returns a fallback. ``1`` raises on unsupported groups or short batches.
+   :Description: ``FusedMoETransport.try_create`` reads this setting unless the caller
+      supplies ``mode``. Use the same value on every EP rank. ``0`` returns
+      ``TransportFallback.DISABLED``. ``1`` requires fused dispatch and combine.
+      Unsupported groups or batches raise an error.
 
 Context Parallelism
 ^^^^^^^^^^^^^^^^^^^

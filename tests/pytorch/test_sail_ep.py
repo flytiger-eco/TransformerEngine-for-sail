@@ -43,15 +43,25 @@ def create(monkeypatch):
 
 
 def test_modes(create, monkeypatch):
-    monkeypatch.delenv("NVTE_MOE_FUSED_DISPATCH", raising=False)
+    monkeypatch.delenv("NVTE_MOE_FUSED_TRANSPORT", raising=False)
     assert create() is TransportFallback.DISABLED
-    monkeypatch.setenv("NVTE_MOE_FUSED_DISPATCH", "auto")
-    assert create() is TransportFallback.UNSUPPORTED
+    monkeypatch.setenv("NVTE_MOE_FUSED_TRANSPORT", "1")
+    with pytest.raises(RuntimeError, match="intra-node"):
+        create()
     assert create(mode="0") is TransportFallback.DISABLED
+    monkeypatch.setenv("NVTE_MOE_FUSED_TRANSPORT", "0")
+    assert create() is TransportFallback.DISABLED
     with pytest.raises(RuntimeError, match="intra-node"):
         create(mode="1")
-    with pytest.raises(ValueError, match="NVTE_MOE_FUSED_DISPATCH"):
-        create(mode="yes")
+
+
+@pytest.mark.parametrize("mode", ["auto", "2", "", "true", " 1"])
+def test_invalid_mode(create, monkeypatch, mode):
+    monkeypatch.setenv("NVTE_MOE_FUSED_TRANSPORT", mode)
+    with pytest.raises(ValueError, match="NVTE_MOE_FUSED_TRANSPORT"):
+        create()
+    with pytest.raises(ValueError, match="NVTE_MOE_FUSED_TRANSPORT"):
+        create(mode=mode)
 
 
 def test_unsupported_peer(create, monkeypatch):
@@ -60,33 +70,18 @@ def test_unsupported_peer(create, monkeypatch):
         return config, False
 
     monkeypatch.setattr(FusedMoETransport, "is_supported", staticmethod(lambda **kwargs: True))
-    assert create(mode="auto", peer=unsupported) is TransportFallback.UNSUPPORTED
     with pytest.raises(RuntimeError, match="intra-node"):
         create(mode="1", peer=unsupported)
 
 
 def test_mismatched_settings(create):
     with pytest.raises(ValueError, match="Inconsistent"):
-        create(mode="0", peer=lambda config, ready: (("auto", *config[1:]), ready))
+        create(mode="0", peer=lambda config, ready: (("1", *config[1:]), ready))
 
 
-@pytest.mark.parametrize(
-    "low, high, expected",
-    [(8192, 8192, True), (2048, 2048, False), (8191, 8192, False), (8192, 16384, False)],
-)
-def test_policy(low, high, expected):
-    assert FusedMoETransport.is_profitable(min_tokens=low, max_tokens=high) is expected
-
-
-@pytest.mark.parametrize("reason", [TransportFallback.SHORT_BATCH, TransportFallback.UNPROFITABLE])
-def test_safe_fallback(reason):
+def test_dispatch_error():
     backend = Mock()
-    backend.dispatch.return_value = reason
-    transport = FusedMoETransport(None, None, backend, auto=True)
-    assert transport.try_dispatch(None, routing_map=None, probs=None) is reason
-    strict = FusedMoETransport(None, None, backend, auto=False)
-    with pytest.raises(RuntimeError, match=reason.value):
-        strict.try_dispatch(None, routing_map=None, probs=None)
+    transport = FusedMoETransport(None, None, backend)
     backend.dispatch.side_effect = torch.OutOfMemoryError("workspace")
     with pytest.raises(torch.OutOfMemoryError):
         transport.try_dispatch(None, routing_map=None, probs=None)
@@ -99,8 +94,8 @@ def test_handle_lifetime(monkeypatch):
     rows = torch.empty((2, 2048), dtype=torch.bfloat16)
     route = torch.arange(2)
     backend.dispatch.return_value = (rows, torch.tensor([2]), torch.ones(2), (route, None, None))
-    t = FusedMoETransport(None, rows.device, backend, auto=False)
-    other = FusedMoETransport(None, rows.device, backend, auto=False)
+    t = FusedMoETransport(None, rows.device, backend)
+    other = FusedMoETransport(None, rows.device, backend)
     batch = t.try_dispatch(None, routing_map=None, probs=None)
     assert isinstance(batch, DispatchResult)
     with pytest.raises(ValueError):

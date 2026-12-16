@@ -18,9 +18,6 @@ class TransportFallback(Enum):
     """Collective decision to run the caller's regular transport on every rank."""
 
     DISABLED = "disabled"
-    UNSUPPORTED = "unsupported"
-    SHORT_BATCH = "short_batch"
-    UNPROFITABLE = "unprofitable"
 
 
 class DispatchResult(NamedTuple):
@@ -53,11 +50,10 @@ class FusedMoETransport:
 
     API_VERSION = 1
 
-    def __init__(self, group, device, backend, auto):
+    def __init__(self, group, device, backend):
         self._group = group
         self._device = device
         self._backend = backend
-        self._auto = auto
         self._sequence = 0
 
     @staticmethod
@@ -86,25 +82,20 @@ class FusedMoETransport:
             hasattr(symm, op) for op in ("empty", "rendezvous", "get_backend")
         )
 
-    @staticmethod
-    def is_profitable(*, min_tokens, max_tokens):
-        """Conservative auto policy for per-rank source lengths. No runtime profiling."""
-        return min_tokens == max_tokens == 8192
-
     @classmethod
     def try_create(
         cls, *, ep_group, device, num_experts, top_k, hidden_size, dtype, mode=None
     ) -> FusedMoETransport | TransportFallback:
         """Collectively select a backend before the first batch.
 
-        Explicit mode overrides NVTE_MOE_FUSED_DISPATCH. "0" (default) disables,
-        "auto" permits fallback and "1" requires the backend. Even disabled ranks
-        join the initialization handshake to detect mismatched settings.
+        Explicit mode overrides NVTE_MOE_FUSED_TRANSPORT. "0" (default) disables
+        both operations and "1" requires them. Even disabled ranks join the
+        handshake so a configuration mismatch fails on every rank.
         """
         if mode is None:
-            mode = os.getenv("NVTE_MOE_FUSED_DISPATCH", "0")
+            mode = os.getenv("NVTE_MOE_FUSED_TRANSPORT", "0")
         config = (mode, num_experts, top_k, hidden_size, str(dtype), cls.API_VERSION)
-        supported = mode in ("auto", "1") and cls.is_supported(
+        supported = mode == "1" and cls.is_supported(
             device=device,
             num_experts=num_experts,
             top_k=top_k,
@@ -118,8 +109,8 @@ class FusedMoETransport:
             raise ValueError("Inconsistent MoE transport configuration across EP ranks")
         if mode == "0":
             return TransportFallback.DISABLED
-        if mode not in ("auto", "1"):
-            raise ValueError("NVTE_MOE_FUSED_DISPATCH must be 0, auto or 1")
+        if mode != "1":
+            raise ValueError("NVTE_MOE_FUSED_TRANSPORT must be 0 or 1")
         if all(ready for _, ready in reports):
             from ._mega_moe_peer import _peer_supported
 
@@ -127,25 +118,14 @@ class FusedMoETransport:
             if _peer_supported(ep_group, current):
                 from . import _sail_ep
 
-                return cls(ep_group, current, _sail_ep, mode == "auto")
-        if mode == "1":
-            raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
-        return TransportFallback.UNSUPPORTED
+                return cls(ep_group, current, _sail_ep)
+        raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
 
-    def try_dispatch(self, tokens, *, routing_map, probs) -> DispatchResult | TransportFallback:
-        """Pack [T,2048] tokens using a bool mask and FP32 probabilities [T,256].
-
-        A fallback is safe only before publishing peer data. Invalid inputs and
-        failures after selection propagate to the caller.
-        """
-        result = self._backend.dispatch(
-            tokens, probs, routing_map, self._group, self._device, self._auto
+    def try_dispatch(self, tokens, *, routing_map, probs) -> DispatchResult:
+        """Pack [T,2048] tokens using a bool mask and FP32 probabilities [T,256]."""
+        packed, counts, weights, context = self._backend.dispatch(
+            tokens, probs, routing_map, self._group, self._device
         )
-        if isinstance(result, TransportFallback):
-            if not self._auto:
-                raise RuntimeError(f"Required fused MoE transport unavailable ({result.value})")
-            return result
-        packed, counts, weights, context = result
         self._sequence += 1
         return DispatchResult(packed, counts, weights, _Handle(self, self._sequence, context))
 

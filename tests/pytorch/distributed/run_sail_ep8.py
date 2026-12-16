@@ -8,6 +8,7 @@ torchrun --standalone --nproc-per-node=8 tests/pytorch/distributed/run_sail_ep8.
 """
 
 import os
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -118,7 +119,7 @@ def check_score_grad(device):
         raise AssertionError("Incorrect empty score gradient")
 
 
-def check_rejections(t, auto, group, device):
+def check_rejections(t, group, device):
     """A defect on one rank must not leave the other seven in a peer barrier."""
     x = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
     scores = torch.ones((2048, 256), device=device, dtype=torch.float32)
@@ -136,9 +137,7 @@ def check_rejections(t, auto, group, device):
 
     short = {"probs": scores[:-1], "routing_map": mask[:-1]}
     rejected(RuntimeError, t.try_dispatch, x[:-1], **short)
-    assert auto.try_dispatch(x[:-1], **short) is TransportFallback.SHORT_BATCH
     batch = {"probs": scores, "routing_map": mask}
-    assert auto.try_dispatch(x, **batch) is TransportFallback.UNPROFITABLE
     with torch.set_grad_enabled(not bad):
         rejected(RuntimeError, t.try_dispatch, x, **batch)
     rejected(RuntimeError, t.try_dispatch, x.float() if bad else x, **batch)
@@ -179,13 +178,15 @@ def main():
             "hidden_size": 2048,
             "dtype": torch.bfloat16,
         }
-        t = FusedMoETransport.try_create(**args, mode="1")
-        auto = FusedMoETransport.try_create(**args, mode="auto")
+        with patch.dict(os.environ, NVTE_MOE_FUSED_TRANSPORT="1"):
+            if FusedMoETransport.try_create(**args, mode="0") is not TransportFallback.DISABLED:
+                raise AssertionError("Explicit disable must override the environment")
+            t = FusedMoETransport.try_create(**args)
         check_case(t, group, device, [2049] * 8, single_owner=True)
         check_case(t, group, device, [0, 65, 257, 513, 1025, 1537, 2047, 2048], single_owner=False)
-        check_case(auto, group, device, [8192] * 8, single_owner=False)
+        check_case(t, group, device, [8192] * 8, single_owner=False)
         check_score_grad(device)
-        check_rejections(t, auto, group, device)
+        check_rejections(t, group, device)
     finally:
         dist.destroy_process_group()
 

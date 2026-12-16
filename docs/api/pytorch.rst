@@ -153,7 +153,8 @@ SAIL BF16 MoE transport (experimental)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The wheel includes the kernels. This API needs no Megatron or NCCL EP bootstrap.
-Existing dispatchers stay unchanged.
+Set :envvar:`NVTE_MOE_FUSED_TRANSPORT` to ``1`` on all ranks to enable dispatch
+and combine for callers of this API. Existing dispatchers stay unchanged.
 Use one process per SAIL PPU on one host. All eight devices must have peer access.
 Version 1 requires a build with SAIL intrinsics for ``sm_89``, an NCCL group,
 PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
@@ -166,16 +167,15 @@ PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
    # Create once per group. All ranks must use the same mode and dimensions.
    transport = FusedMoETransport.try_create(
        ep_group=group, device="cuda", num_experts=256, top_k=8,
-       hidden_size=2048, dtype=torch.bfloat16, mode="auto",
+       hidden_size=2048, dtype=torch.bfloat16,
    )
 
    def run_moe(tokens, routing_map, probs, experts, regular_moe):
-       if not isinstance(transport, TransportFallback):
-           batch = transport.try_dispatch(tokens, routing_map=routing_map, probs=probs)
-           if not isinstance(batch, TransportFallback):
-               weighted = experts(batch.tokens, batch.tokens_per_expert, batch.probs)
-               return transport.combine(weighted, handle=batch.handle)
-       return regular_moe(tokens, routing_map, probs)
+       if transport is TransportFallback.DISABLED:
+           return regular_moe(tokens, routing_map, probs)
+       batch = transport.try_dispatch(tokens, routing_map=routing_map, probs=probs)
+       weighted = experts(batch.tokens, batch.tokens_per_expert, batch.probs)
+       return transport.combine(weighted, handle=batch.handle)
 
 Pass BF16 tokens ``[T, 2048]``, a boolean mask and FP32 probabilities ``[T, 256]``.
 Select up to eight experts per token. At least one rank needs 2048 tokens.
@@ -186,8 +186,8 @@ weight keeps a zero activation row. Dropped routes contribute zero.
 Apply weights once. Combine sums BF16 rows in descending expert order in FP32,
 then rounds once to BF16. Use each handle once on the same transport.
 All ranks must run the same eager forward and first-order backward operations,
-even with zero expert rows. Fall back only on ``TransportFallback``. Propagate
-errors. See :envvar:`NVTE_MOE_FUSED_DISPATCH` for the selection policy.
+even with zero expert rows. When enabled, unsupported groups and invalid
+batches raise an error on all ranks. Propagate errors to the caller.
 
 Run these checks from the repository root with the wheel installed on a supported host.
 
