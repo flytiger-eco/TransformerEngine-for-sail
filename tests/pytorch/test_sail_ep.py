@@ -93,7 +93,8 @@ def test_handle_lifetime(monkeypatch):
     backend = Mock()
     rows = torch.empty((2, 2048), dtype=torch.bfloat16)
     route = torch.arange(2)
-    backend.dispatch.return_value = (rows, torch.tensor([2]), torch.ones(2), (route, None, None))
+    plan = SimpleNamespace(tokens=2)
+    backend.dispatch.return_value = (rows, torch.tensor([2]), torch.ones(2), (route, plan, None))
     t = FusedMoETransport(None, rows.device, backend)
     other = FusedMoETransport(None, rows.device, backend)
     batch = t.try_dispatch(None, routing_map=None, probs=None)
@@ -106,4 +107,6 @@ def test_handle_lifetime(monkeypatch):
     assert t.combine(rows, handle=batch.handle) is backend.Combine.apply.return_value
     with pytest.raises(ValueError):
         t.combine(rows, handle=batch.handle)
-    backend.Combine.apply.assert_called_once_with(rows, route, None, None)
+    backend.Combine.apply.assert_called_once()
+    x, saved, context, _, out = backend.Combine.apply.call_args.args
+    assert x is rows and saved is route and context is plan and out.shape == rows.shape

@@ -8,8 +8,8 @@
 
 extern "C" int nvte_sail_ep8_available() { return 0; }
 
-extern "C" cudaError_t nvte_sail_ep8_move(void *const *, void *, const int64_t *, const float *,
-                                          const int32_t *, int, int, int, int, cudaStream_t) {
+extern "C" cudaError_t nvte_sail_ep8_move(void *const *, void *, const int64_t *, const int32_t *,
+                                          int, int, int, int, cudaStream_t) {
   return cudaErrorNotSupported;
 }
 

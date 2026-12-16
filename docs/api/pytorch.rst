@@ -156,7 +156,7 @@ The wheel includes the kernels. This API needs no Megatron or NCCL EP bootstrap.
 Set :envvar:`NVTE_MOE_FUSED_TRANSPORT` to ``1`` on all ranks to enable dispatch
 and combine for callers of this API. Existing dispatchers stay unchanged.
 Use one process per SAIL PPU on one host. All eight devices must have peer access.
-Version 1 requires a build with SAIL intrinsics for ``sm_89``, an NCCL group,
+Version 2 requires a build with SAIL intrinsics for ``sm_89``, an NCCL group,
 PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
 
 .. code-block:: python
@@ -180,8 +180,11 @@ PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
 Pass BF16 tokens ``[T, 2048]``, a boolean mask and FP32 probabilities ``[T, 256]``.
 Select up to eight experts per token. At least one rank needs 2048 tokens.
 Each rank owns 32 consecutive experts. Dispatch orders rows by expert, source
-rank and token. It returns CPU int64 counts and FP32 weights. A selected zero
-weight keeps a zero activation row. Dropped routes contribute zero.
+rank and token. It returns CPU int64 counts and FP32 weights. Only the routing map
+selects rows. A selected row keeps its activation even if its weight is zero,
+so the expert output contributes to the weight gradient. Clear padding bits
+in the routing map before dispatch. This API does not infer padding from
+zero weights or reserve expert rows for padding. Omitted routes contribute zero.
 
 Apply weights once. Combine sums BF16 rows in descending expert order in FP32,
 then rounds once to BF16. Use each handle once on the same transport.

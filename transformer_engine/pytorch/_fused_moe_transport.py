@@ -48,13 +48,14 @@ class FusedMoETransport:
     The caller runs the experts and applies the returned weights exactly once.
     """
 
-    API_VERSION = 1
+    API_VERSION = 2
 
     def __init__(self, group, device, backend):
         self._group = group
         self._device = device
         self._backend = backend
         self._sequence = 0
+        self._modes = torch.empty(5, device=device, dtype=torch.int64)
 
     @staticmethod
     def is_supported(*, device, num_experts, top_k, hidden_size, dtype, ep_size):
@@ -118,7 +119,8 @@ class FusedMoETransport:
             if _peer_supported(ep_group, current):
                 from . import _sail_ep
 
-                return cls(ep_group, current, _sail_ep)
+                with _sail_ep.initialize(ep_group, current):
+                    return cls(ep_group, current, _sail_ep)
         raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
 
     def try_dispatch(self, tokens, *, routing_map, probs) -> DispatchResult:
@@ -146,12 +148,30 @@ class FusedMoETransport:
         # dispatch sequence. Reject on all ranks before entering a peer barrier.
         grad = valid and torch.is_grad_enabled() and expert_output.requires_grad
         sequence = handle.sequence if valid else 0
-        modes = torch.tensor(
-            [valid and not grad, grad, sequence, -sequence], dtype=torch.int64, device=self._device
-        )
+        # Allocate the reduction output before the collective. Report allocation
+        # failure in the same vote, without allocating another device tensor.
+        out = None
+        modes = self._modes
+        try:
+            if valid:
+                expert_output = expert_output.contiguous()
+                if expert_output.data_ptr() % 16:
+                    expert_output = expert_output.clone()
+                out = expert_output.new_empty((handle.context[1].tokens, 2048))
+            modes.copy_(
+                torch.tensor(
+                    [valid and not grad, grad, sequence, -sequence, 0],
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+            )
+        except torch.OutOfMemoryError:
+            modes.fill_(-1)
         dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
-        inference, training, low, negative_high = modes.tolist()
-        if not (inference or training) or low != -negative_high:
+        inference, training, low, negative_high, failure = modes.tolist()
+        if failure:
+            raise torch.OutOfMemoryError("An EP rank could not allocate the combine output")
+        if out is None or not (inference or training) or low != -negative_high:
             raise ValueError("Expected matching EP8 handles, BF16 expert rows and backward mode")
         context, handle.context = handle.context, None
-        return self._backend.Combine.apply(expert_output, *context)
+        return self._backend.Combine.apply(expert_output, *context, out)

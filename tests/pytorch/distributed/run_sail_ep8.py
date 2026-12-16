@@ -77,7 +77,7 @@ def check_case(t, group, device, sizes, single_owner):
     for values in (outputs, gradients):
         values[:, :, :2] = 0
         values[:, :3, :2] = values.new_tensor([[2**24, 256], [1, 1], [-(2**24), -256]])
-    # Selected padding retains its slot. Only the packed activation is cleared.
+    # The caller applies the expert weight, including any selected zero.
     outputs.masked_fill_((weights.to(device) == 0).unsqueeze(-1), 0)
     dpp = dp.to(device)[src, pos]
 
@@ -89,7 +89,7 @@ def check_case(t, group, device, sizes, single_owner):
     dx, dprobs = torch.autograd.grad((packed, pp), (x, scores), (gradients[src, pos], dpp))
 
     check_bits("counts", actual_counts, counts)
-    check_bits("packed", packed, inputs[src].masked_fill((expected_pp == 0)[:, None], 0))
+    check_bits("packed", packed, inputs[src])
     check_bits("probabilities", pp, expected_pp)
     check_bits("combine", combined, slot_sum(outputs[local]))
     check_bits("combine backward", dy_owner, dy[src])
@@ -117,6 +117,72 @@ def check_score_grad(device):
         check_bits("score VJP", _score_grad(ids, slots), expected)
     if _score_grad(ids[:0], slots[:0]).shape != (0, 256):
         raise AssertionError("Incorrect empty score gradient")
+
+
+def check_weighted_identity(t, group, device):
+    """Differentiate through actual weighting, including signed zero and a dropped slot."""
+    x = torch.full((2048, 2048), 2, dtype=torch.bfloat16, device=device, requires_grad=True)
+    mask = torch.zeros((len(x), 256), device=device, dtype=torch.bool)
+    # The zero and nonzero routes share an owner, exercising the fanout chain.
+    first = 32 * ((group.rank() + 1) % 8)
+    mask[:, first : first + 3] = True
+    probs = torch.zeros_like(mask, dtype=torch.float32)
+    probs[:, first + 1] = -0.0
+    probs[:, first + 2] = 1.0
+    probs.requires_grad_()
+    batch = t.try_dispatch(x, routing_map=mask, probs=probs)
+    weighted = (batch.tokens.float() * batch.probs[:, None]).bfloat16()
+    output = t.combine(weighted, handle=batch.handle)
+    dx, dp = torch.autograd.grad(output, (x, probs), torch.ones_like(output))
+    check_bits("weighted identity", output, x)
+    check_bits("weighted input gradient", dx, torch.ones_like(x))
+    check_bits("selected score gradient", dp, mask.float() * 4096)
+    if group.rank() == 0:
+        print("PASS weighted identity and signed zero gradients", flush=True)
+
+
+def check_allocation_failures(t, group, device):
+    """Inject one local OOM per phase and require recovery on every rank."""
+    x = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
+    mask = torch.zeros((len(x), 256), device=device, dtype=torch.bool)
+    mask[:, ::32] = True
+    kwargs = dict(routing_map=mask, probs=mask.float().requires_grad_())
+
+    def reject(owner, method, fn):
+        original = getattr(owner, method)
+
+        def fail(*args, **kwargs):
+            if method == "new_empty" and args[0].dtype != torch.bfloat16:
+                return original(*args, **kwargs)
+            raise torch.OutOfMemoryError("injected on rank 3")
+
+        replacement = fail if group.rank() == 3 else original
+        with patch.object(owner, method, replacement):
+            try:
+                fn()
+            except torch.OutOfMemoryError:
+                dist.barrier(group)
+                return
+        raise AssertionError(f"Expected a collective OOM from {method}")
+
+    def dispatch():
+        return t.try_dispatch(x, **kwargs)
+
+    reject(t._backend, "_local_routes", dispatch)
+    reject(torch.Tensor, "new_empty", dispatch)
+    batch = dispatch()
+
+    def combine():
+        return t.combine(batch.tokens, handle=batch.handle)
+
+    reject(torch.Tensor, "new_empty", combine)
+    output = combine()
+    reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(output.sum(), batch.tokens))
+    batch = dispatch()
+    reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(batch.tokens.sum(), x))
+    check_bits("recovery", combine(), 8 * x)
+    if group.rank() == 0:
+        print("PASS collective OOM and recovery", flush=True)
 
 
 def check_rejections(t, group, device):
@@ -185,8 +251,21 @@ def main():
         check_case(t, group, device, [2049] * 8, single_owner=True)
         check_case(t, group, device, [0, 65, 257, 513, 1025, 1537, 2047, 2048], single_owner=False)
         check_case(t, group, device, [8192] * 8, single_owner=False)
+        restored = set()
+
+        def unpack(value):
+            if value.ndim == 1 and value.dtype in (torch.int32, torch.int64):
+                restored.add(value.dtype)
+                return torch.stack((value, value), dim=-1)[:, 0]
+            return value
+
+        with torch.autograd.graph.saved_tensors_hooks(lambda x: x.detach(), unpack):
+            check_weighted_identity(t, group, device)
+        if restored != {torch.int32, torch.int64}:
+            raise AssertionError("Expected strided route and link metadata")
         check_score_grad(device)
         check_rejections(t, group, device)
+        check_allocation_failures(t, group, device)
     finally:
         dist.destroy_process_group()
 

@@ -4,29 +4,51 @@
 
 """Compact routing and autograd for the SAIL BF16 EP8 transport."""
 
+from contextlib import contextmanager
+
 import torch
+import torch.distributed as dist
 import transformer_engine_torch as tex
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from ._mega_moe_peer import _workspace
+from ._mega_moe_peer import _collective_allocation, _workspace
 from ._mega_moe_train_route import (
-    _MAX_LOCAL_EXPERTS,
     TrainingRoute,
     _count_blocks,
-    _gather_headers,
     _push,
+    _push_grad,
     _scan_blocks,
     _scratch,
-    return_grad,
     stage_source,
 )
 
 _WORLD, _LOCAL, _TOPK = 8, 32, 8
 _BLOCK = 256
-_BINS = triton.next_power_of_2(_WORLD * _MAX_LOCAL_EXPERTS)
+_BINS = triton.next_power_of_2(_WORLD * _LOCAL)
 _REJECT = "The SAIL route planner rejected fixed EP8."
+
+
+@contextmanager
+def initialize(group, device):
+    """Reserve the failure flag and the fixed-size routing exchange before training."""
+    state = _workspace(group)
+    with state.lock:
+        if state.allocation_status is None:
+            state.allocation_status = torch.empty(1, dtype=torch.int32, device=device)
+        with _collective_allocation(group, state.allocation_status):
+            if not hasattr(state, "sail_planner"):
+                # The last row is the local input. The first eight are the gather output.
+                def reserve(*shape):
+                    return torch.empty(shape, device=device, dtype=torch.int32)
+
+                state.sail_planner = (
+                    reserve(_WORLD + 1, _BINS + 8),
+                    reserve(_WORLD * _LOCAL),
+                    reserve(_WORLD + 4 + _LOCAL),
+                )
+            yield
 
 
 @triton.jit
@@ -54,7 +76,8 @@ def _bases(reports, bases, summary, rank, E: tl.constexpr, WORLD: tl.constexpr, 
         # Check agreement about the backward collective before any peer access.
         low = tl.min(flags, 0)
         rejected = (low == 0) | (low != tl.max(flags, 0)) | (slots + E * 256 >= 2147483648)
-        tl.store(summary + WORLD, tl.where(rejected, 1, tl.where(invalid_id, 2, 0)))
+        status = tl.where(rejected, 1, tl.where(invalid_id, 2, 0))
+        tl.store(summary + WORLD, tl.where(low < 0, 3, status))
         tl.store(summary + WORLD + 1, cap)
         tl.store(summary + WORLD + 2, tl.load(reports + rank * (BINS + 8) + BINS + 1))
         tl.store(summary + WORLD + 3, tl.max(dropped, 0))
@@ -71,68 +94,94 @@ def _unpack_compact(buf, route, prob, links, rows, B: tl.constexpr):
     tl.store(prob + row, payload.to(tl.int32).to(tl.float32, bitcast=True), row < rows)
 
 
-def _prepare(x, ids, probs, group, device, grad, state):
-    """Plan expert-major rows while dispatch holds the workspace lock."""
+def _local_routes(x, scores, mask, grad, header):
+    """Compute local routes without entering a collective."""
+    kwargs = {"device": x.device, "dtype": torch.int32}
+    tokens = x.size(0)
+    route_ids = torch.full((tokens, _TOPK), -1, **kwargs)
+    probs = scores.new_empty((tokens, _TOPK))
+    if tokens:
+        _select[(tokens,)](mask, scores, route_ids, probs, *mask.stride(), *scores.stride())
+    slots = route_ids.numel()
+    blocks = max(1, triton.cdiv(slots, _BLOCK))
+    hist = torch.empty((blocks, _BINS + 2), **kwargs)
+    prefix = torch.empty((blocks, _BINS), **kwargs)
+    _count_blocks[(blocks,)](
+        route_ids, hist, slots, _TOPK, *route_ids.stride(), _LOCAL, _WORLD, _BINS, _BLOCK
+    )
+    scan = blocks if blocks <= 4096 else 1
+    _scan_blocks[(_BINS + 2,)](
+        hist,
+        prefix,
+        header,
+        scan,
+        _LOCAL,
+        2048,
+        0,  # Expert intermediate width is unused for transport.
+        tokens,
+        _TOPK,
+        4 | (int(grad) << 1) | 1,  # BF16, backward participation, eligible.
+        _BINS,
+        triton.next_power_of_2(scan),
+    )
+    if blocks > scan:
+        cumulative = torch.cumsum(hist, dim=0, dtype=torch.int32)
+        torch.sub(cumulative[:, :_BINS], hist[:, :_BINS], out=prefix)
+        header[: _BINS + 2].copy_(cumulative[-1])
+    return route_ids, probs, blocks, prefix
+
+
+def _prepare(x, scores, mask, group, device, grad, valid, state):
+    """Include local allocation failures in the existing header gather."""
     rank = group.rank()
     kwargs = {"device": device, "dtype": torch.int32}
-    header = torch.empty(_BINS + 8, **kwargs)
-    if ids is not None:
-        tokens, slots = x.size(0), ids.numel()
-        blocks = max(1, triton.cdiv(slots, _BLOCK))
-        hist = torch.empty((blocks, _BINS + 2), **kwargs)
-        prefix = torch.empty((blocks, _BINS), **kwargs)
-        _count_blocks[(blocks,)](
-            ids, hist, slots, _TOPK, *ids.stride(), _LOCAL, _WORLD, _BINS, _BLOCK
-        )
-        scan = blocks if blocks <= 4096 else 1
-        _scan_blocks[(_BINS + 2,)](
-            hist,
-            prefix,
-            header,
-            scan,
-            _LOCAL,
-            2048,
-            0,  # Expert intermediate width is unused for transport.
-            tokens,
-            _TOPK,
-            4 | (int(grad) << 1) | 1,  # BF16, backward participation, eligible.
-            _BINS,
-            triton.next_power_of_2(scan),
-        )
-        if blocks > scan:
-            cumulative = torch.cumsum(hist, dim=0, dtype=torch.int32)
-            torch.sub(cumulative[:, :_BINS], hist[:, :_BINS], out=prefix)
-            header[: _BINS + 2].copy_(cumulative[-1])
-    else:
-        header.zero_()
-    reports = _gather_headers(header, group)
-    bases = torch.empty(_WORLD * _LOCAL, **kwargs)
-    summary = torch.empty(_WORLD + 4 + _LOCAL, **kwargs)
+    headers, bases, summary = state.sail_planner
+    header, reports = headers[-1], headers[:-1]
+    routes = None
+    try:
+        if valid:
+            routes = _local_routes(x, scores, mask, grad, header)
+        else:
+            header.zero_()
+    except torch.OutOfMemoryError:
+        header.fill_(-1)
+    dist.all_gather_into_tensor(reports.view(-1), header, group=group)
     _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
+    if status == 3:
+        raise torch.OutOfMemoryError("An EP rank could not allocate the local routes")
     if status == 2:
         raise ValueError("Expected at most eight selected experts per token")
-    if status or ids is None:
+    if status or routes is None:
         raise RuntimeError(_REJECT)
     if cap < 2048:
         raise RuntimeError("Fused MoE transport requires at least 2048 tokens on one EP rank")
 
+    route_ids, probs, blocks, prefix = routes
+    tokens, slots = x.size(0), route_ids.numel()
     rows = host[rank]
-    counts = torch.tensor(host[_WORLD + 4 :], dtype=torch.long, device="cpu")
+    # One vote covers all rank-dependent allocations before any peer barrier.
+    with _collective_allocation(group, state.allocation_status):
+        counts = torch.tensor(host[_WORLD + 4 :], dtype=torch.long, device="cpu")
+        route = torch.empty(rows, device=device, dtype=torch.int64)
+        packed_prob = torch.empty(rows, device=device, dtype=torch.float32)
+        links = torch.empty(rows, **kwargs)
+        packed = x.new_empty((rows, x.shape[1]))
     scratch = _scratch(group, device, max(2 * max(host[:_WORLD]), cap * _TOPK // 2))
     peers = state.buffers(group, ((1 + _TOPK) * cap, 2048), x)
     scratch.handle.barrier(channel=0)
-    stage_source(peers[rank], x, cap, _TOPK, bool(dropped))
+    # Dispatch only pulls source tokens. Clear missing slots just before the push.
+    stage_source(peers[rank], x, cap, _TOPK, False)
     if slots:
         _push[(blocks,)](
-            ids,
+            route_ids,
             probs,
             prefix,
             bases,
             tuple(scratch.peers),
             slots,
-            *ids.stride(),
+            *route_ids.stride(),
             *probs.stride(),
             rank,
             _LOCAL,
@@ -142,26 +191,23 @@ def _prepare(x, ids, probs, group, device, grad, state):
             True,  # Reuse one peer read for all local experts of a token.
         )
     scratch.handle.barrier(channel=1)
-    route = torch.empty(rows, device=device, dtype=torch.int64)
-    packed_prob = torch.empty(rows, device=device, dtype=torch.float32)
-    links = torch.empty(rows, **kwargs)
     if rows:
         _unpack_compact[(triton.cdiv(rows, _BLOCK),)](
             scratch.peers[rank], route, packed_prob, links, rows, _BLOCK
         )
     scratch.done.record(torch.cuda.current_stream(device))
     plan = TrainingRoute(group, cap, tokens, _TOPK, bool(dropped), bool(any_dropped))
-    return plan, route, counts, packed_prob, peers, links
+    transfer(packed, route, peers, plan, True, links)
+    return packed, counts, packed_prob, route, plan, links, route_ids
 
 
-def transfer(data, route, peers, plan, pull, probs=None, links=None):
-    tex.sail_ep8_move(data, route, peers, plan.group.rank(), plan.cap, pull, probs, links)
+def transfer(data, route, peers, plan, pull, links=None):
+    """Move selected rows between source tokens and expert owners."""
+    tex.sail_ep8_move(data, route, peers, plan.group.rank(), plan.cap, pull, links)
 
 
-def owner_to_source(data, route, plan):
-    # A contiguous view may still have an unaligned storage offset.
-    if data.data_ptr() % 16:
-        data = data.clone()
+def owner_to_source(data, route, plan, out, dp=None, ids=None, ds=None):
+    """Return rows to source slots and reduce them in expert order."""
     state = _workspace(plan.group)
     with state.lock:
         peers = state.buffers(plan.group, ((1 + plan.topk) * plan.cap, data.shape[1]), data)
@@ -175,8 +221,18 @@ def owner_to_source(data, route, plan):
                 slots.zero_()
             state.handle.barrier(channel=1)
         transfer(data, route, peers, plan, False)
+        # A push writes only the rows after cap. The source staging area is
+        # idle until the next pull and fits eight FP32 score gradients per
+        # token. Return them in the same exchange, even for a frozen router.
+        if dp is not None and route.numel():
+            _push_grad[(triton.cdiv(route.numel(), _BLOCK),)](
+                route, dp, tuple(peer.view(torch.float32) for peer in peers), route.numel(), _BLOCK
+            )
         state.handle.barrier(channel=2)
-        result = tex.sail_ep8_reduce(slots)
+        result = tex.sail_ep8_reduce(slots, out)
+        if ds is not None:
+            values = local.view(torch.float32).view(-1)[: plan.tokens * plan.topk]
+            _score_grad(ids, values, ds)
         state.done.record(torch.cuda.current_stream(data.device))
     return result
 
@@ -186,16 +242,17 @@ def _write_scores(ids, slots, out, n, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     active = i < n
     expert = tl.load(ids + i, active, 0)
-    bits = tl.load(slots + i, active, 0.0).to(tl.int32, bitcast=True)
+    bits = tl.load(slots + i, active & (expert >= 0), 0.0).to(tl.int32, bitcast=True)
     # Gather backward adds to a fresh +0. Map either sign of zero to +0.
     bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits)
     dest = (i // 8).to(tl.int64) * 256 + expert
-    tl.store(out + dest, bits.to(tl.float32, bitcast=True), active)
+    tl.store(out + dest, bits.to(tl.float32, bitcast=True), active & (expert >= 0))
 
 
-def _score_grad(ids, slots):
-    # topk returns distinct indices per token. TE zeros the dropped slots.
-    out = slots.new_zeros((ids.size(0), 256))
+def _score_grad(ids, slots, out=None):
+    # Selected experts are unique. Skip the -1 sentinel for a missing route.
+    if out is None:
+        out = slots.new_zeros((ids.size(0), 256))
     n = slots.numel()
     if n:
         _write_scores[(triton.cdiv(n, 256),)](ids.contiguous(), slots.contiguous(), out, n, 256)
@@ -203,8 +260,11 @@ def _score_grad(ids, slots):
 
 
 class Dispatch(torch.autograd.Function):
+    """Connect packed rows and weights to the original tokens and router."""
+
     @staticmethod
-    def forward(ctx, x, scores, packed, packed_prob, route, plan, ids):
+    def forward(ctx, _x, _scores, packed, packed_prob, route, plan, ids):
+        """Save the routing metadata without retaining activations."""
         ctx.save_for_backward(route, ids)
         ctx.plan = plan
         return packed, packed_prob
@@ -212,50 +272,71 @@ class Dispatch(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dx, dp):
-        route, ids = ctx.saved_tensors
+        """Return both gradients even when the local router is frozen."""
         plan = ctx.plan
-        dx = owner_to_source(dx.contiguous(), route, plan)
-        # Every rank must return its peers' gradients, even if its own router is frozen.
-        slots = return_grad(dp.contiguous(), route, plan)
-        ds = _score_grad(ids, slots) if ctx.needs_input_grad[1] else None
-        return dx, ds, None, None, None, None, None
+        state = _workspace(plan.group)
+        with state.lock:
+            with _collective_allocation(plan.group, state.allocation_status):
+                route, ids = ctx.saved_tensors
+                route, ids = route.contiguous(), ids.contiguous()
+                dx = dx.contiguous()
+                if dx.data_ptr() % 16:
+                    dx = dx.clone()
+                dp = dp.contiguous()
+                result = dx.new_empty((plan.tokens, 2048))
+                ds = dp.new_zeros((plan.tokens, 256)) if ctx.needs_input_grad[1] else None
+            owner_to_source(dx, route, plan, result, dp, ids, ds)
+        return result, ds, None, None, None, None, None
 
 
 class Combine(torch.autograd.Function):
+    """Combine weighted expert rows and reverse the exchange in backward."""
+
     @staticmethod
-    def forward(ctx, x, route, plan, links):
+    def forward(ctx, x, route, plan, links, out):
+        """Write the reduced tokens to the collectively reserved output."""
         ctx.save_for_backward(route, links)
         ctx.plan = plan
-        return owner_to_source(x.contiguous(), route, plan)
+        ctx.mark_dirty(out)
+        return owner_to_source(x, route, plan, out)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        route, links = ctx.saved_tensors
+        """Send each source gradient to its selected experts."""
         plan = ctx.plan
-        grad = torch.empty((route.numel(), dy.shape[1]), dtype=dy.dtype, device=dy.device)
         state = _workspace(plan.group)
         with state.lock:
+            with _collective_allocation(plan.group, state.allocation_status):
+                route, links = ctx.saved_tensors
+                route, links = route.contiguous(), links.contiguous()
+                grad = dy.new_empty((route.numel(), dy.shape[1]))
             peers = state.buffers(plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy)
             state.handle.barrier(channel=0)
             stage_source(peers[plan.group.rank()], dy, plan.cap, plan.topk, False)
             state.handle.barrier(channel=1)
-            transfer(grad, route, peers, plan, True, links=links)
+            transfer(grad, route, peers, plan, True, links)
             state.done.record(torch.cuda.current_stream(dy.device))
-        return grad, None, None, None
+        return grad, None, None, None, None
 
 
-def select_ids(mask):
-    # TE sums expert contributions in descending global expert order.
-    return (
-        mask.to(torch.int32)
-        .topk(8, dim=-1, sorted=False)
-        .indices.sort(dim=-1, descending=True)
-        .values
-    )
+@triton.jit
+def _select(mask, scores, ids, probs, m0, m1, s0, s1):
+    # One program per token. Slot order controls the BF16 reduction order.
+    token = tl.program_id(0).to(tl.int64)
+    expert = 255 - tl.arange(0, 256)
+    selected = tl.load(mask + token * m0 + expert * m1).to(tl.int32)
+    slot = tl.cumsum(selected, 0) - 1
+    valid = (selected != 0) & (slot < 8)
+    # Send an invalid ID to the collective validator for an overfull mask.
+    index = tl.where(tl.sum(selected, 0) > 8, 256, expert)
+    value = tl.load(scores + token * s0 + expert * s1, valid, 0.0)
+    tl.store(ids + token * 8 + slot, index, valid)
+    tl.store(probs + token * 8 + slot, value, valid)
 
 
 def dispatch(x, scores, mask, group, device):
+    """Collectively validate and dispatch one batch."""
     if group.size() != _WORLD:
         raise RuntimeError(_REJECT)
     valid = (
@@ -273,19 +354,9 @@ def dispatch(x, scores, mask, group, device):
     grad = valid and torch.is_grad_enabled() and (x.requires_grad or scores.requires_grad)
     state = _workspace(group)
     with torch.no_grad(), state.lock:
-        # Invalid ranks send an ineligible header instead of leaving peers in the gather.
-        ids = route_ids = probabilities = None
-        if valid:
-            ids = select_ids(mask)
-            probabilities = scores.gather(-1, ids).contiguous()
-            route_ids = ids.to(torch.int32).masked_fill(~mask.gather(-1, ids), -1)
-            # Use the collective invalid-ID path to reject overfull masks.
-            route_ids.masked_fill_((mask.sum(-1, dtype=torch.int32) > 8)[:, None], 256)
-        plan, route, counts, local_prob, peers, links = _prepare(
-            x, route_ids, probabilities, group, device, grad, state
+        packed, counts, local_prob, route, plan, links, ids = _prepare(
+            x, scores, mask, group, device, grad, valid, state
         )
-        packed = x.new_empty((route.numel(), x.shape[1]))
-        transfer(packed, route, peers, plan, True, local_prob, links)
         state.done.record(torch.cuda.current_stream(device))
     packed, pp = Dispatch.apply(x, scores, packed, local_prob, route, plan, ids)
     return packed, counts, pp, (route, plan, links)

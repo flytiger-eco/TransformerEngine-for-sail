@@ -249,9 +249,11 @@ def _push_grad(
 
 
 class _Scratch:
-    def __init__(self, group, device, count):
+    def __init__(self, group, device, count, failed=None):
         # A rank that fails to allocate must still reach its peers before rendezvous.
-        failed = torch.zeros(1, dtype=torch.int32, device=device)
+        if failed is None:
+            failed = torch.empty(1, dtype=torch.int32, device=device)
+        failed.zero_()
         error = None
         try:
             self.storage = symm.empty(count, device=device, dtype=torch.int64)
@@ -281,7 +283,7 @@ def _scratch(group, device, count):
     if scratch is None or scratch.storage.numel() < count:
         if scratch is not None:
             scratch.done.synchronize()
-        scratch = _Scratch(group, device, triton.next_power_of_2(count))
+        scratch = _Scratch(group, device, triton.next_power_of_2(count), state.allocation_status)
         if not hasattr(state, "training_routes"):
             finalize(group, _finish, state).atexit = False
         state.training_routes = scratch
@@ -295,6 +297,8 @@ def _finish(state):
 
 @dataclass
 class TrainingRoute:
+    """Describe the shared peer layout and the local source slots for one batch."""
+
     group: dist.ProcessGroup
     cap: int
     tokens: int
@@ -304,6 +308,7 @@ class TrainingRoute:
 
 
 def stage_source(local, source, cap, topk, dropped):
+    """Stage the source rows and optionally clear the return slots before a push."""
     tokens, hidden = source.shape
     local[:tokens].copy_(source)
     slots = local[cap : cap + tokens * topk].view(tokens, topk, hidden)
@@ -347,7 +352,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         and aligned
         and slots + experts * 256 < 2**31
     )
-    kwargs = dict(device=x.device, dtype=torch.int32)
+    kwargs = {"device": x.device, "dtype": torch.int32}
     blocks = max(1, triton.cdiv(slots, 256)) if eligible else 1
     hist = torch.empty((blocks, bins + 2), **kwargs)
     prefix = torch.empty((blocks, bins), **kwargs)

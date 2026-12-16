@@ -19,9 +19,9 @@ struct Peers {
 };
 
 template <bool Pull>
-__global__ void move_rows(Peers peers, uint16_t* data, const int64_t* route, const float* probs,
-                          const int* links, int rows, int rank, int cap) {
-  constexpr int width = 2048, segments = width / 256;
+__global__ void move_rows(Peers peers, uint16_t* data, const int64_t* route, const int* links,
+                          int rows, int rank, int cap) {
+  constexpr int width = 2048, kSegments = width / 256;
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   if (row >= rows) return;
   const int first_link = Pull && links ? links[row] : 0;
@@ -33,9 +33,9 @@ __global__ void move_rows(Peers peers, uint16_t* data, const int64_t* route, con
   uint16_t* packed = data + int64_t(row) * width;
   uint16_t* peer = peers.buffers[owner] + int64_t(Pull ? slot / 8 : cap + slot) * width;
   const uint16_t* source = Pull ? peer : packed;
-  uint4 values[segments];
+  uint4 values[kSegments];
 #pragma unroll
-  for (int j = 0; j < segments; ++j) {
+  for (int j = 0; j < kSegments; ++j) {
     if (Pull && owner != rank)
       values[j] = __ppu_remote_load_bulk_b32x4(source + j * 256);
     else
@@ -46,18 +46,16 @@ __global__ void move_rows(Peers peers, uint16_t* data, const int64_t* route, con
     int next = first_link;
     while (true) {
       auto* dest = data + int64_t(target) * width;
-      const bool zero = probs && probs[target] == 0.0f;
 #pragma unroll
-      for (int j = 0; j < segments; ++j)
-        __ppu_global_store_bulk_volatile_b32x4(dest + j * 256,
-                                               zero ? make_uint4(0, 0, 0, 0) : values[j]);
+      for (int j = 0; j < kSegments; ++j)
+        __ppu_global_store_bulk_volatile_b32x4(dest + j * 256, values[j]);
       if (!next) break;
       target = next - 1;
       next = ~links[target];
     }
   } else {
 #pragma unroll
-    for (int j = 0; j < segments; ++j) {
+    for (int j = 0; j < kSegments; ++j) {
       if (owner == rank)
         __ppu_global_store_bulk_volatile_b32x4(peer + j * 256, values[j]);
       else
@@ -102,18 +100,18 @@ __global__ __launch_bounds__(128) void reduce_slots(const Bf16x4* slots, Bf16x4*
 extern "C" int nvte_sail_ep8_available() { return 1; }
 
 extern "C" cudaError_t nvte_sail_ep8_move(void* const* addresses, void* data, const int64_t* route,
-                                          const float* probs, const int32_t* links, int rows,
-                                          int rank, int cap, int pull, cudaStream_t stream) {
+                                          const int32_t* links, int rows, int rank, int cap,
+                                          int pull, cudaStream_t stream) {
   if (rows == 0) return cudaSuccess;
   Peers peers;
   for (int r = 0; r < 8; ++r) peers.buffers[r] = static_cast<uint16_t*>(addresses[r]);
   dim3 block(256), grid((static_cast<unsigned>(rows) + 7) / 8);
   if (pull) {
-    move_rows<true><<<grid, block, 0, stream>>>(peers, static_cast<uint16_t*>(data), route, probs,
-                                                links, rows, rank, cap);
+    move_rows<true><<<grid, block, 0, stream>>>(peers, static_cast<uint16_t*>(data), route, links,
+                                                rows, rank, cap);
   } else {
     move_rows<false><<<grid, block, 0, stream>>>(peers, static_cast<uint16_t*>(data), route,
-                                                 nullptr, nullptr, rows, rank, cap);
+                                                 nullptr, rows, rank, cap);
   }
   return cudaGetLastError();
 }
