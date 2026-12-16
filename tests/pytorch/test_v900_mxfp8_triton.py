@@ -1,14 +1,13 @@
-"""Compare the V900 Triton path with independently decoded MXFP8 operands."""
+"""Compare both V900 dense backends with independently decoded MXFP8 operands."""
 
 from collections import Counter
 
 import pytest
 import torch
 
-import transformer_engine_torch as tex
+from transformer_engine.pytorch import DType, MXFP8Quantizer
 from transformer_engine.pytorch.cpp_extensions import v900_mxfp8
 from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
-from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 from transformer_engine.pytorch.utils import is_ppu_device
 
 
@@ -20,13 +19,23 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def _enable_v900(monkeypatch):
+@pytest.fixture(autouse=True, params=["triton", "rtc"])
+def _enable_v900(monkeypatch, request):
     monkeypatch.setenv("NVTE_V900_TRITON_MXFP8", "1")
+    monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1")
+    monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", "1")
+    monkeypatch.setenv("NVTE_FORCE_RTC_NO_FALLBACK", "1")
+    # Make any accidental dispatch to the other implementation fail the test.
+    if request.param == "rtc":
+        monkeypatch.delenv("NVTE_V900_MXFP8_DENSE_RTC", raising=False)
+        monkeypatch.setattr(v900_mxfp8, "_dot", None)
+    else:
+        monkeypatch.setenv("NVTE_V900_MXFP8_DENSE_RTC", "0")
+        monkeypatch.setattr(v900_mxfp8, "_rtc_gemm", None)
     monkeypatch.setattr(v900_mxfp8, "calls", Counter())
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(401)
-        yield
+        yield request.param
 
 
 def decode(q, col):
@@ -48,9 +57,31 @@ def random_bf16(*shape):
 
 
 def decoded(x, col=False):
-    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
     q.optimize_for_gemm = False
     return decode(q(x.detach().contiguous()), col).cpu()
+
+
+def test_rtc_dispatch_guards(monkeypatch, _enable_v900):
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    x, sx = v900_mxfp8._operand(q(random_bf16(64, 128)), False)
+    out = random_bf16(64 * 64 + 1)
+    args = (x, x, sx, sx, out[:-1].view(64, 64))
+    assert v900_mxfp8._use_rtc(*args) == (_enable_v900 == "rtc")
+    monkeypatch.setenv("NVTE_V900_MXFP8_DENSE_RTC", "1")
+    assert v900_mxfp8._use_rtc(*args)
+    assert not v900_mxfp8._use_rtc(x, x, sx, sx, out[1:].view(64, 64))
+    for flag in (
+        "NVTE_USE_CUTLASS_GROUPED_GEMM",
+        "NVTE_USE_CUTLASS_GROUPED_GEMM_RTC",
+        "NVTE_FORCE_RTC_NO_FALLBACK",
+        "NVTE_V900_MXFP8_DENSE_RTC",
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(flag, "0")
+            assert not v900_mxfp8._use_rtc(*args)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert not v900_mxfp8._use_rtc(*args)
 
 
 def test_dense_forward_dgrad_wgrad():
@@ -58,7 +89,7 @@ def test_dense_forward_dgrad_wgrad():
         x, w, dy = [
             torch.randn(*s, device="cuda", dtype=torch.bfloat16) for s in ((m, k), (n, k), (m, n))
         ]
-        q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
         refx, refw, refdy = map(q, (x, w, dy))
         refs = {
             "TN": decode(refx, False) @ decode(refw, False).T,
@@ -84,6 +115,20 @@ def test_dense_forward_dgrad_wgrad():
                 assert got.data_ptr() == out.data_ptr()
                 assert err < 2e-4, (m, n, k, swizzle, layout, err)
     assert v900_mxfp8.calls == {"TN": 6, "NN": 6, "NT": 6}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_batched_input_scaled_accumulation(dtype):
+    x = random_bf16(2, 64, 128)
+    w = random_bf16(96, 128)
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = False
+    a, b = q(w), q(x)
+    out = torch.full((128, 96), 0.25, dtype=dtype, device="cuda")
+    y = general_gemm(a, b, out=out, out_dtype=dtype, alpha=0.5, beta=-2, accumulate=True)[0]
+    ref = (decoded(x.flatten(0, 1)) @ decoded(w).T) * 0.5 - 0.5
+    assert y.data_ptr() == out.data_ptr()
+    relative("scaled", y, ref.to(dtype))
 
 
 def test_grouped_projection_gradients():
