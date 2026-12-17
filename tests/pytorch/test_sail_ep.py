@@ -4,12 +4,14 @@
 
 """Transport policy and handle checks without a PPU or distributed launch."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from transformer_engine.pytorch import _fused_moe_transport as transport_module
 from transformer_engine.pytorch._fused_moe_transport import (
     DispatchResult,
     FusedMoETransport,
@@ -20,15 +22,22 @@ from transformer_engine.pytorch._fused_moe_transport import (
 @pytest.fixture
 def create(monkeypatch):
     """Emulate one collective at initialization, with no hardware backend."""
-    group = SimpleNamespace(size=lambda: 8)
+    store = Mock()
+    store.add.return_value = 1
+    group = SimpleNamespace(size=lambda: 8, rank=lambda: 0, get_group_store=lambda: store)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(transport_module, "_local_peer", lambda device: ("host", "id", ["id"]))
 
     def try_create(mode=None, *, peer=None):
-        def gather(reports, local, group):
-            reports[:] = [local] * group.size()
+        def gather(keys):
+            payload = store.set.call_args.args[1]
+            reports = [payload] * len(keys)
             if peer is not None:
-                reports[-1] = peer(*local)
+                reports[-1] = json.dumps(peer(*json.loads(payload))).encode()
+            return reports
 
-        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+        store.multi_get.side_effect = gather
         return FusedMoETransport.try_create(
             ep_group=group,
             device="cpu",
@@ -83,8 +92,10 @@ def test_reject_non_sail_sm89(monkeypatch):
 def test_unsupported_peer(create, monkeypatch):
     def unsupported(config, supported):
         assert supported
-        return config, False
+        return config, None
 
+    # Simulate a supported local rank even on hosts without Triton.
+    monkeypatch.setattr("transformer_engine.pytorch._sail_ep", Mock(), raising=False)
     monkeypatch.setattr(FusedMoETransport, "is_supported", staticmethod(lambda **kwargs: True))
     with pytest.raises(RuntimeError, match="intra-node"):
         create(mode="1", peer=unsupported)

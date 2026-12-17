@@ -249,11 +249,13 @@ def _push_grad(
 
 
 class _Scratch:
-    def __init__(self, group, device, count, failed=None):
+    def __init__(self, group, device, count, failed=None, previous=None):
         # A rank that fails to allocate must still reach its peers before rendezvous.
         if failed is None:
             failed = torch.empty(1, dtype=torch.int32, device=device)
         with _collective_allocation(group, failed):
+            if previous is not None:
+                previous.done.synchronize()
             self.storage = symm.empty(count, device=device, dtype=torch.int64)
         self.handle = symm.rendezvous(self.storage, group)
         # Publish the mapping only if every rank obtained all of its views.
@@ -270,9 +272,9 @@ def _scratch(group, device, count):
     state = _workspace(group)
     scratch = getattr(state, "training_routes", None)
     if scratch is None or scratch.storage.numel() < count:
-        if scratch is not None:
-            scratch.done.synchronize()
-        scratch = _Scratch(group, device, triton.next_power_of_2(count), state.allocation_status)
+        scratch = _Scratch(
+            group, device, triton.next_power_of_2(count), state.allocation_status, scratch
+        )
         if not hasattr(state, "training_routes"):
             finalize(group, _finish, state).atexit = False
         state.training_routes = scratch

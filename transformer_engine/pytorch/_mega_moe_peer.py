@@ -29,7 +29,7 @@ def _collective_allocation(group, status, *, stream=None):
     error = None
     try:
         yield
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         error = exc
     # Only the status word participates. The host must see the vote before
     # using the allocations, but the vote need not wait for unrelated kernels.
@@ -76,11 +76,11 @@ class _Workspace:
             # Local and remote kernels may still use the old mapping. Each rank
             # finishes its local stream before the collective new rendezvous.
             # Keep both old storage and handle alive until all peers arrive.
-            self.wait_for_completion()
             if self.allocation_status is None:
                 with torch.inference_mode(False):
                     self.allocation_status = torch.empty(1, device=x.device, dtype=torch.int32)
             with _collective_allocation(group, self.allocation_status):
+                self.wait_for_completion()
                 storage = symm.empty(nbytes, device=x.device, dtype=torch.uint8)
                 done = torch.cuda.Event()
             handle = symm.rendezvous(storage, group)
@@ -112,6 +112,17 @@ class _Workspace:
             self.peer_views = key, views, scores
         return self.peer_views[1]
 
+    def cached_peers(self, shape, dtype, alignment):
+        """Reuse validated views after the caller has ordered prior peer reads."""
+        if self.peer_views is None:
+            return None
+        (capacity, stored_dtype, stored_alignment), views, _ = self.peer_views
+        if (stored_dtype, stored_alignment) != (dtype, alignment):
+            return None
+        if capacity[0] < shape[0] or capacity[1] != shape[1]:
+            return None
+        return views
+
     @property
     def score_views(self):
         """Return the FP32 aliases of the current aligned peer buffers."""
@@ -133,6 +144,48 @@ def _workspace(group):
         return _workspaces[group]
 
 
+def _supports_peer_memory(device):
+    """Check the local requirements for CUDA symmetric memory."""
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_capability(device) == (8, 9)
+        and hasattr(torch.cuda, "can_device_access_peer")
+        and symm is not None
+        and all(hasattr(symm, name) for name in ("empty", "rendezvous", "get_backend"))
+        and all(
+            hasattr(getattr(symm, "_SymmetricMemory", None), name)
+            for name in ("barrier", "get_buffer", "get_backend")
+        )
+        and symm.get_backend(device) == "CUDA"
+    )
+
+
+def _peer_info(device, supported):
+    """Identify peers by UUID even when device ordinals differ between ranks."""
+    properties = torch.cuda.get_device_properties(device) if supported else None
+    uuid = getattr(properties, "uuid", None)
+    uuid = str(uuid) if uuid is not None else None
+    reachable = set()
+    if uuid is not None:
+        for ordinal in range(torch.cuda.device_count()):
+            if ordinal == device.index or torch.cuda.can_device_access_peer(device, ordinal):
+                peer_uuid = getattr(torch.cuda.get_device_properties(ordinal), "uuid", None)
+                if peer_uuid is not None:
+                    reachable.add(str(peer_uuid))
+    return socket.gethostname(), uuid, sorted(reachable)
+
+
+def _all_peers_accessible(peers):
+    """Require one host and direct access in both directions for every pair."""
+    devices = {item[1] for item in peers}
+    return (
+        len({item[0] for item in peers}) == 1
+        and None not in devices
+        and len(devices) == len(peers)
+        and all(devices.issubset(item[2]) for item in peers)
+    )
+
+
 def _peer_supported(group, device):
     """Agree on CUDA symmetric-memory access for every ordered pair in this group."""
     if dist.get_backend(group) != "nccl":
@@ -143,18 +196,7 @@ def _peer_supported(group, device):
     state = _workspace(group)
     with state.lock:
         if state.supported is None:
-            supported = (
-                device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (8, 9)
-                and hasattr(torch.cuda, "can_device_access_peer")
-                and symm is not None
-                and all(hasattr(symm, name) for name in ("empty", "rendezvous", "get_backend"))
-                and all(
-                    hasattr(getattr(symm, "_SymmetricMemory", None), name)
-                    for name in ("barrier", "get_buffer", "get_backend")
-                )
-                and symm.get_backend(device) == "CUDA"
-            )
+            supported = _supports_peer_memory(device)
             if group.size() == 16:
                 # Device ordinals enumerate local devices only. On a fabric, symmetric-memory
                 # rendezvous imports the peers' allocation handles across hosts.
@@ -170,27 +212,13 @@ def _peer_supported(group, device):
                 state.supported = state.training_supported
                 state.device = device
                 return state.supported
-            properties = torch.cuda.get_device_properties(device) if supported else None
-            uuid = getattr(properties, "uuid", None)
-            uuid = str(uuid) if uuid is not None else None
-            reachable = set()
-            if uuid is not None:
-                for ordinal in range(torch.cuda.device_count()):
-                    if ordinal == device.index or torch.cuda.can_device_access_peer(
-                        device, ordinal
-                    ):
-                        peer_uuid = getattr(torch.cuda.get_device_properties(ordinal), "uuid", None)
-                        if peer_uuid is not None:
-                            reachable.add(str(peer_uuid))
             # UUIDs also handle per-rank CUDA_VISIBLE_DEVICES permutations. Each
             # direction must be addressable from the participating device.
             peers = [None] * group.size()
             dist.all_gather_object(
                 peers,
                 (
-                    socket.gethostname(),
-                    uuid,
-                    reachable,
+                    *_peer_info(device, supported),
                     find_spec("triton") is not None,
                     supported
                     and tex.mega_moe_fused_available()
@@ -198,13 +226,7 @@ def _peer_supported(group, device):
                 ),
                 group,
             )
-            devices = {item[1] for item in peers}
-            state.supported = (
-                len({item[0] for item in peers}) == 1
-                and None not in devices
-                and len(devices) == len(peers)
-                and all(devices <= item[2] for item in peers)
-            )
+            state.supported = _all_peers_accessible(peers)
             state.bulk_supported = group.size() == 2 and all(item[3] for item in peers)
             state.fused_supported = group.size() in (2, 8) and all(item[4] for item in peers)
             state.training_supported = state.fused_supported and all(item[3] for item in peers)

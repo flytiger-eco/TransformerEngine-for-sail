@@ -160,48 +160,58 @@ def _prepare(x, scores, mask, group, device, grad, valid, state, stream):
     rank = group.rank()
     kwargs = {"device": device, "dtype": torch.int32}
     header, reports, bases, summary = state.sail_planner
-    routes = None
+    routes = error = None
     try:
         if valid:
+            _record_stream(x, stream)
             routes = _local_routes(x, scores, mask, grad, header)
         else:
             header.zero_()
-    except torch.OutOfMemoryError:
-        header.fill_(-1)
-    except RuntimeError:
-        header.zero_()
+        # Order the gather after the previous peer reads on every rank. Once the
+        # summary is on the host we can reuse the cached source rows in this vote.
+        if state.done is not None:
+            stream.wait_event(state.done)
+    except RuntimeError as exc:
+        error = exc
+        header.fill_(-1 if isinstance(exc, torch.OutOfMemoryError) else 0)
     dist.all_gather_into_tensor(reports, header, group=group)
-    # The previous push may still be reading bases on another stream.
-    if state.done is not None:
-        stream.wait_event(state.done)
-    _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
-    host = summary.cpu().tolist()
-    status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
-    if status == 3:
-        raise torch.OutOfMemoryError("An EP rank could not allocate the local routes")
-    if status == 2:
-        raise ValueError("Expected at most eight selected experts per token")
-    if status or routes is None:
-        raise RuntimeError(_REJECT)
-    if cap < 2048:
-        raise RuntimeError("Fused MoE transport requires at least 2048 tokens on one EP rank")
-
-    route_ids, probs, blocks, prefix = routes
-    tokens, slots = x.size(0), route_ids.numel()
-    rows = host[rank]
-    # One vote covers all rank-dependent allocations before any peer barrier.
+    # The summary copy and row allocations must reach the same vote on failure.
     with _collective_allocation(group, state.allocation_status, stream=state.sail_vote_stream):
+        if error is not None:
+            raise error
+        _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
+        host = summary.cpu().tolist()
+        status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
+        if status == 3:
+            raise torch.OutOfMemoryError("An EP rank could not allocate the local routes")
+        if status == 2:
+            raise ValueError("Expected at most eight selected experts per token")
+        if status or routes is None:
+            raise RuntimeError(_REJECT)
+        if cap < 2048:
+            raise RuntimeError("Fused MoE transport requires at least 2048 tokens on one EP rank")
+
+        route_ids, probs, blocks, prefix = routes
+        tokens, slots = x.size(0), route_ids.numel()
+        rows = host[rank]
         counts = torch.tensor(host[_WORLD + 4 :], dtype=torch.long, device="cpu")
         route = torch.empty(rows, device=device, dtype=torch.int64)
         packed_prob = torch.empty(rows, device=device, dtype=torch.float32)
         links = torch.empty(rows, **kwargs)
         packed = _empty_rows(x, rows)
+        shape = ((1 + _TOPK) * cap, 2048)
+        peers = state.cached_peers(shape, x.dtype, _BULK_ALIGNMENT)
+        if peers is not None:
+            peers[rank][:tokens].copy_(x)
+            state.done.record(stream)
     scratch = _scratch(group, device, max(2 * max(host[:_WORLD]), cap * _TOPK // 2))
-    peers = state.buffers(group, ((1 + _TOPK) * cap, 2048), x, alignment=_BULK_ALIGNMENT)
+    if peers is None:
+        peers = state.buffers(group, shape, x, alignment=_BULK_ALIGNMENT)
+        # A new mapping needs its own vote before any rank enters the barrier.
+        with _collective_allocation(group, state.allocation_status, stream=state.sail_vote_stream):
+            peers[rank][:tokens].copy_(x)
+            state.done.record(stream)
     scratch.handle.barrier(channel=0)
-    # Dispatch only pulls source tokens. Clear missing slots just before the push.
-    _record_stream(x, stream)
-    peers[rank][:tokens].copy_(x)
     if slots:
         _push[(blocks,)](
             route_ids,
@@ -360,6 +370,10 @@ class Combine(torch.autograd.Function):
         plan = ctx.plan
         state = _workspace(plan.group)
         with state.lock:
+            peers = state.buffers(
+                plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy, alignment=_BULK_ALIGNMENT
+            )
+            state.handle.barrier(channel=0)
             with _collective_allocation(
                 plan.group, state.allocation_status, stream=state.sail_vote_stream
             ):
@@ -370,11 +384,8 @@ class Combine(torch.autograd.Function):
                     links, stream, recorded_by_move=True
                 )
                 grad = _empty_rows(dy, route.numel())
-            peers = state.buffers(
-                plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy, alignment=_BULK_ALIGNMENT
-            )
-            state.handle.barrier(channel=0)
-            peers[plan.group.rank()][: plan.tokens].copy_(dy)
+                peers[plan.group.rank()][: plan.tokens].copy_(dy)
+                state.done.record(stream)
             state.handle.barrier(channel=1)
             transfer(grad, route, peers, plan, True, links)
             state.done.record(stream)

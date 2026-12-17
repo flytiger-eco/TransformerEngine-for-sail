@@ -328,6 +328,26 @@ def check_inplace(t, group, device):
         print("PASS in-place dispatch outputs, versions and gradients", flush=True)
 
 
+def check_bootstrap_failure(args, error_type):
+    """A failed topology query must reach the host vote before any CUDA collective."""
+    from transformer_engine.pytorch import _fused_moe_transport as transport
+
+    rank = args["ep_group"].rank()
+    injected = error_type("injected topology failure")
+
+    def fail(device):
+        raise injected
+
+    with patch.object(transport, "_local_peer", fail if rank == 3 else transport._local_peer):
+        try:
+            FusedMoETransport.try_create(**args)
+        except RuntimeError as exc:
+            if exc.__class__ is not error_type or (rank == 3 and exc is not injected):
+                raise
+            return
+    raise AssertionError("Expected all ranks to reject the topology")
+
+
 def check_initial_failure(args, error_type):
     """Fail the first status allocation and require the same error type on all ranks."""
     empty = torch.empty
@@ -358,41 +378,44 @@ def check_initial_failure(args, error_type):
 
 
 def check_allocation_failures(t, group, device):
-    """Inject one local OOM per phase and require recovery on every rank."""
+    """Inject local failures and require recovery on every rank."""
     x = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
     mask = torch.zeros((len(x), 256), device=device, dtype=torch.bool)
     mask[:, ::32] = True
     kwargs = dict(routing_map=mask, probs=mask.float().requires_grad_())
 
-    def reject(owner, method, fn, dtype=None):
+    def reject(owner, method, fn, dtype=None, error_type=torch.OutOfMemoryError):
         original = getattr(owner, method)
-        injected = False
+        injected = None
 
         def fail(*args, **kwargs):
             nonlocal injected
             if method == "new_empty" and args[0].dtype != torch.bfloat16:
                 return original(*args, **kwargs)
-            actual_dtype = args[0].dtype if method == "copy_" else kwargs.get("dtype")
+            actual_dtype = args[0].dtype if method in ("copy_", "cpu") else kwargs.get("dtype")
             if dtype is not None and actual_dtype != dtype:
                 return original(*args, **kwargs)
-            injected = True
-            raise torch.OutOfMemoryError("injected on rank 3")
+            injected = error_type("injected on rank 3")
+            raise injected
 
         replacement = fail if group.rank() == 3 else original
         try:
             with patch.object(owner, method, replacement):
                 fn()
-        except torch.OutOfMemoryError:
-            if injected != (group.rank() == 3):
-                raise AssertionError(f"Unexpected source of OOM from {method}")
+        except RuntimeError as exc:
+            if exc.__class__ is not error_type or (group.rank() == 3 and exc is not injected):
+                raise
             dist.barrier(group)
             return
-        raise AssertionError(f"Expected a collective OOM from {method}")
+        raise AssertionError(f"Expected a collective failure from {method}")
 
     def dispatch():
         return t.try_dispatch(x, **kwargs)
 
     reject(t._backend, "_local_routes", dispatch)
+    reject(t._backend, "_local_routes", dispatch, error_type=RuntimeError)
+    reject(torch.Tensor, "cpu", dispatch, torch.int32, RuntimeError)
+    reject(torch.Tensor, "copy_", dispatch, torch.bfloat16, RuntimeError)
     reject(torch.Tensor, "new_empty", dispatch)
     batch = dispatch()
 
@@ -401,10 +424,37 @@ def check_allocation_failures(t, group, device):
 
     reject(torch.Tensor, "new_empty", combine)
     reject(torch.Tensor, "copy_", combine)
+    reject(torch, "tensor", combine, torch.int64, RuntimeError)
+    reject(torch.Tensor, "copy_", combine, torch.int64, RuntimeError)
+    reject(torch.Tensor, "new_empty", combine, error_type=RuntimeError)
+    shifted = offset_rows(batch.tokens, 16)
+    reject(
+        torch.Tensor,
+        "copy_",
+        lambda: t.combine(shifted, handle=batch.handle),
+        torch.bfloat16,
+        RuntimeError,
+    )
     output = combine()
     reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(output.sum(), batch.tokens))
     batch = dispatch()
+    output = combine()
+    reject(
+        torch.Tensor,
+        "copy_",
+        lambda: torch.autograd.grad(output.sum(), batch.tokens),
+        torch.bfloat16,
+        RuntimeError,
+    )
+    batch = dispatch()
     reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(batch.tokens.sum(), x))
+    batch = dispatch()
+    reject(
+        torch.Tensor,
+        "new_empty",
+        lambda: torch.autograd.grad(batch.tokens.sum(), x),
+        error_type=RuntimeError,
+    )
     batch = dispatch()
     reject(torch, "zeros", lambda: torch.autograd.grad(batch.probs.sum(), x), torch.bfloat16)
     batch = dispatch()
@@ -498,10 +548,15 @@ def main():
                     raise
             else:
                 raise AssertionError("Expected collective rejection of an invalid device")
-            check_initial_failure(args, torch.OutOfMemoryError)
-            check_initial_failure(args, RuntimeError)
-            with torch.inference_mode():
-                t = FusedMoETransport.try_create(**args)
+            with patch.object(
+                dist, "all_gather_object", side_effect=AssertionError("CUDA bootstrap")
+            ):
+                check_bootstrap_failure(args, torch.OutOfMemoryError)
+                check_bootstrap_failure(args, RuntimeError)
+                check_initial_failure(args, torch.OutOfMemoryError)
+                check_initial_failure(args, RuntimeError)
+                with torch.inference_mode():
+                    t = FusedMoETransport.try_create(**args)
             if group.rank() == 0:
                 print("PASS status buffer OOM, RuntimeError and retry", flush=True)
         check_case(t, group, device, [2049] * 8, single_owner=True)

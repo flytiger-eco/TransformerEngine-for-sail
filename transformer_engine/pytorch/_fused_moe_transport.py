@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from enum import Enum
 from typing import NamedTuple
@@ -77,6 +78,15 @@ class _Handle:
         self.context = context
 
 
+def _local_peer(device):
+    """Return the local topology for the host exchange."""
+    from ._mega_moe_peer import _peer_info, _supports_peer_memory
+
+    if _supports_peer_memory(device):
+        return _peer_info(device, True)
+    return None
+
+
 class FusedMoETransport:
     """Transport BF16 tokens and routing weights on an intra-node SAIL EP8 group.
 
@@ -141,35 +151,59 @@ class FusedMoETransport:
         """
         if mode is None:
             mode = os.getenv("NVTE_MOE_FUSED_TRANSPORT", "0")
-        config = (mode, num_experts, top_k, hidden_size, str(dtype), cls.API_VERSION)
-        supported = mode == "1" and cls.is_supported(
-            device=device,
-            num_experts=num_experts,
-            top_k=top_k,
-            hidden_size=hidden_size,
-            dtype=dtype,
-            ep_size=ep_group.size(),
-        )
-        reports = [None] * ep_group.size()
-        dist.all_gather_object(reports, (config, supported), group=ep_group)
-        if any(other != config for other, _ in reports):
+        # NCCL object collectives allocate CUDA tensors before the first vote.
+        # Exchange the configuration and topology together on the host instead.
+        if hasattr(ep_group, "get_group_store"):
+            store = ep_group.get_group_store()
+        else:
+            # Older PyTorch versions can still agree on disabled mode.
+            store = dist.distributed_c10d._get_process_group_store(ep_group)
+        rank = ep_group.rank()
+        attempt = store.add(f"te/sail_ep/config_attempt/{rank}", 1)
+        keys = [f"te/sail_ep/config/{attempt}/{i}" for i in range(ep_group.size())]
+        error = None
+        try:
+            config = [mode, num_experts, top_k, hidden_size, str(dtype), cls.API_VERSION]
+            peer = backend = check_peers = None
+            if mode == "1" and cls.is_supported(
+                device=device,
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                dtype=dtype,
+                ep_size=ep_group.size(),
+            ):
+                from . import _sail_ep as backend
+                from ._mega_moe_peer import _all_peers_accessible as check_peers
+
+                current = torch.device("cuda", torch.cuda.current_device())
+                if dist.get_backend(ep_group) == "nccl":
+                    peer = _local_peer(current)
+            report = json.dumps((config, peer)).encode()
+        except (RuntimeError, OSError, ImportError, TypeError, ValueError) as exc:
+            error = exc
+            report = b"oom" if isinstance(exc, torch.OutOfMemoryError) else b"error"
+        store.set(keys[rank], report)
+        reports = store.multi_get(keys)
+        if error is not None:
+            raise error
+        if b"error" in reports:
+            raise RuntimeError("An EP rank failed to prepare the transport configuration")
+        if b"oom" in reports:
+            raise torch.OutOfMemoryError("An EP rank ran out of memory during transport setup")
+        configs, peers = zip(*(json.loads(item) for item in reports))
+        if any(other != config for other in configs):
             raise ValueError("Inconsistent MoE transport configuration across EP ranks")
         if mode == "0":
             return TransportFallback.DISABLED
         if mode != "1":
             raise ValueError("NVTE_MOE_FUSED_TRANSPORT must be 0 or 1")
-        if all(ready for _, ready in reports):
-            from ._mega_moe_peer import _peer_supported
-
-            current = torch.device("cuda", torch.cuda.current_device())
-            if _peer_supported(ep_group, current):
-                from . import _sail_ep
-
-                with _sail_ep.initialize(ep_group, current) as stream:
-                    transport = cls(ep_group, current, _sail_ep)
-                    transport._vote_stream = stream
-                    return transport
-        raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
+        if None in peers or not check_peers(peers):
+            raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
+        with backend.initialize(ep_group, current) as stream:
+            transport = cls(ep_group, current, backend)
+            transport._vote_stream = stream
+            return transport
 
     def try_dispatch(self, tokens, *, routing_map, probs) -> DispatchResult:
         """Pack [T,2048] tokens using a bool mask and FP32 probabilities [T,256]."""
@@ -199,23 +233,18 @@ class FusedMoETransport:
         sequence = handle.sequence if valid else 0
         # Allocate the reduction output before the collective. Report allocation
         # failure in the same vote, without allocating another device tensor.
+        error = None
         out = None
         modes = self._modes
         try:
             if valid:
                 expert_output = _bulk_rows(expert_output)
                 out = expert_output.new_empty((handle.context[1].tokens, 2048))
-        except torch.OutOfMemoryError:
-            # Report the failure in the same collective.
-            out = None
-        except RuntimeError:
-            valid = grad = False
-        # Only the validation result is needed on the host. Keep the input
-        # and output on the caller stream, independent of this small vote.
+        except RuntimeError as exc:
+            error = exc
+        # MIN propagates a negative failure code without a second collective.
         with torch.cuda.stream(self._vote_stream):
-            if valid and out is None:
-                modes.fill_(-1)
-            else:
+            if error is None:
                 try:
                     modes.copy_(
                         torch.tensor(
@@ -224,12 +253,18 @@ class FusedMoETransport:
                             device="cpu",
                         )
                     )
-                except torch.OutOfMemoryError:
-                    modes.fill_(-1)
+                except RuntimeError as exc:
+                    error = exc
+            if error is not None:
+                modes.fill_(-1 if isinstance(error, torch.OutOfMemoryError) else -2)
             dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
             inference, training, low, negative_high, failure = modes.tolist()
+        if error is not None:
+            raise error
+        if failure == -2:
+            raise RuntimeError("An EP rank failed to prepare the combine operation")
         if failure:
-            raise torch.OutOfMemoryError("An EP rank could not allocate the combine output")
+            raise torch.OutOfMemoryError("An EP rank ran out of memory preparing combine")
         if out is None or not (inference or training) or low != -negative_high:
             raise ValueError("Expected matching EP8 handles, BF16 expert rows and backward mode")
         context, handle.context = handle.context, None
