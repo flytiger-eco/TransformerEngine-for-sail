@@ -28,6 +28,14 @@ class DeepGEMMBackend:
     def gemm(self, *, op: str, dtype: str, a, b, out, accumulate: bool) -> None:
         raise NotImplementedError
 
+    def supports_grouped(self, *, layout: str, dtype: str) -> bool:
+        return False
+
+    def grouped_gemm(
+        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
+    ) -> None:
+        raise NotImplementedError
+
 
 def select(vendor: str, module) -> DeepGEMMBackend:
     if vendor == "upstream":

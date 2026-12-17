@@ -31,3 +31,63 @@ class UpstreamBackend(DeepGEMMBackend):
             )
             return
         raise ValueError(f"Upstream DeepGEMM does not support dtype {dtype!r}")
+
+    def supports_grouped(self, *, layout: str, dtype: str) -> bool:
+        return dtype in ("bf16", "mxfp8") and layout in ("TN", "NN", "NT")
+
+    def grouped_gemm(
+        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
+    ) -> None:
+        if dtype == "bf16":
+            if layout == "TN":
+                self.module.m_grouped_bf16_gemm_nt_contiguous(
+                    a, b, out, grouped_layout, use_psum_layout=True
+                )
+            elif layout == "NN":
+                self.module.m_grouped_bf16_gemm_nn_contiguous(
+                    a, b, out, grouped_layout, use_psum_layout=True
+                )
+            else:
+                self.module.k_grouped_bf16_gemm_tn_contiguous(
+                    a,
+                    b,
+                    out,
+                    None,
+                    grouped_layout,
+                    out if accumulate else None,
+                    use_psum_layout=True,
+                )
+            return
+        if dtype == "mxfp8":
+            (a_data, a_scale), (b_data, b_scale) = a, b
+            if layout == "TN":
+                self.module.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                    (a_data, a_scale),
+                    (b_data, b_scale),
+                    out,
+                    grouped_layout,
+                    recipe=(1, 1, 32),
+                    use_psum_layout=True,
+                )
+            elif layout == "NN":
+                self.module.m_grouped_fp8_fp4_gemm_nn_contiguous(
+                    (a_data, a_scale),
+                    (b_data, b_scale),
+                    out,
+                    grouped_layout,
+                    recipe=(1, 1, 32),
+                    use_psum_layout=True,
+                )
+            else:
+                self.module.k_grouped_fp8_gemm_tn_contiguous(
+                    (a_data, a_scale),
+                    (b_data, b_scale),
+                    out,
+                    None,
+                    grouped_layout,
+                    out if accumulate else None,
+                    recipe=(1, 1, 32),
+                    use_psum_layout=True,
+                )
+            return
+        raise ValueError(f"Upstream DeepGEMM does not support grouped dtype {dtype!r}")

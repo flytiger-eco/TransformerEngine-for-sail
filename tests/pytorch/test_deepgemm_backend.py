@@ -12,7 +12,10 @@ import torch
 
 from transformer_engine.pytorch import deepgemm_backend
 from transformer_engine.pytorch.deepgemm_backend import availability, dispatch, env, scale_layout
-from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+from transformer_engine.pytorch.cpp_extensions.gemm import (
+    general_gemm,
+    general_grouped_gemm_for_grouped_tensor,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -260,6 +263,226 @@ def test_backend_support_matrix():
     assert not sail.supports(op="nt", dtype="bf16", grad=True)
     assert not sail.supports(op="tn", dtype="bf16", grad=True)
     assert not sail.supports(op="nt", dtype="mxfp8", grad=False)
+
+
+def _grouped_rows(rows):
+    return torch.tensor(rows, dtype=torch.int64, device="cuda")
+
+
+def _make_grouped(rows, last, init=None):
+    from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import (  # pylint: disable=import-outside-toplevel
+        GroupedTensorStorage,
+    )
+
+    total = sum(rows)
+    buf = torch.zeros((total, last), dtype=torch.bfloat16, device="cuda") if init is None else init.contiguous()
+    fd = _grouped_rows(rows)
+    offsets = torch.cat(
+        [torch.zeros(1, dtype=torch.int64, device="cuda"),
+         torch.cumsum(fd * last, 0, dtype=torch.int64)]
+    )
+    return GroupedTensorStorage(
+        shape=(total, last),
+        dtype=torch.bfloat16,
+        num_tensors=len(rows),
+        quantizer=None,
+        data=buf.reshape(-1),
+        first_dims=fd,
+        tensor_offsets=offsets,
+    )
+
+
+def _rel(out, ref):
+    return (out.float() - ref.float()).norm().item() / max(ref.float().norm().item(), 1e-6)
+
+
+@_nvidia_only
+@pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_grouped_bf16_layouts(monkeypatch, layout, accumulate):
+    if accumulate and layout != "NT":
+        pytest.skip("accumulate only applies to wgrad")
+    _enable(monkeypatch)
+    rows = [256, 512, 256, 768]
+    n_out, n_in = 512, 1024
+    g = len(rows)
+    x = torch.randn(sum(rows), n_in, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(sum(rows), n_out, device="cuda", dtype=torch.bfloat16)
+    x_list = list(x.split(rows, 0))
+    dy_list = list(dy.split(rows, 0))
+    weights = [torch.randn(n_out, n_in, device="cuda", dtype=torch.bfloat16) for _ in range(g)]
+
+    if layout == "TN":
+        out = _make_grouped(rows, n_out)
+        general_grouped_gemm_for_grouped_tensor(weights, _make_grouped(rows, n_in, x), out, layout="TN")
+        ref = [x_list[i] @ weights[i].T for i in range(g)]
+        got = out.split_into_quantized_tensors()
+    elif layout == "NN":
+        out = _make_grouped(rows, n_in)
+        general_grouped_gemm_for_grouped_tensor(weights, _make_grouped(rows, n_out, dy), out, layout="NN")
+        ref = [dy_list[i] @ weights[i] for i in range(g)]
+        got = out.split_into_quantized_tensors()
+    else:
+        init = torch.randn(g, n_out, n_in, device="cuda", dtype=torch.bfloat16) * 0.1
+        init_ref = init.clone()
+        buf = init.contiguous()
+        out = [buf[i] for i in range(g)]
+        general_grouped_gemm_for_grouped_tensor(
+            _make_grouped(rows, n_in, x), _make_grouped(rows, n_out, dy), out,
+            layout="NT", accumulate=accumulate,
+        )
+        ref = [dy_list[i].T @ x_list[i] for i in range(g)]
+        if accumulate:
+            ref = [ref[i] + init_ref[i] for i in range(g)]
+        got = out
+
+    assert dispatch.STATS.get("grouped_bf16", 0) >= 1
+    assert max(_rel(o, r) for o, r in zip(got, ref)) < 2e-2
+
+
+@_nvidia_only
+@pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+def test_grouped_mxfp8_layouts(monkeypatch, layout):
+    import transformer_engine.pytorch.cpp_extensions as tex  # pylint: disable=import-outside-toplevel
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import (  # pylint: disable=import-outside-toplevel
+        MXFP8Quantizer,
+    )
+
+    _enable(monkeypatch)
+    rows = [256, 512, 256, 768]
+    n_out, n_in = 512, 1024
+    g = len(rows)
+    x = torch.randn(sum(rows), n_in, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(sum(rows), n_out, device="cuda", dtype=torch.bfloat16)
+    x_list = list(x.split(rows, 0))
+    dy_list = list(dy.split(rows, 0))
+    weights = [torch.randn(n_out, n_in, device="cuda", dtype=torch.bfloat16) for _ in range(g)]
+
+    def grouped(tensors, rowwise, columnwise, is_weight):
+        q = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
+        q.optimize_for_gemm = not is_weight
+        fd = None if is_weight else _grouped_rows([t.shape[0] for t in tensors])
+        return tex.group_quantize(torch.cat(tensors, 0).contiguous(), q, len(tensors), fd)
+
+    if layout == "TN":
+        out = _make_grouped(rows, n_out)
+        general_grouped_gemm_for_grouped_tensor(
+            grouped(weights, True, False, True), grouped(x_list, True, False, False),
+            out, layout="TN",
+        )
+        ref = [x_list[i] @ weights[i].T for i in range(g)]
+        got = out.split_into_quantized_tensors()
+    elif layout == "NN":
+        out = _make_grouped(rows, n_in)
+        general_grouped_gemm_for_grouped_tensor(
+            grouped(weights, False, True, True), grouped(dy_list, True, False, False),
+            out, layout="NN",
+        )
+        ref = [dy_list[i] @ weights[i] for i in range(g)]
+        got = out.split_into_quantized_tensors()
+    else:
+        buf = torch.zeros(g, n_out, n_in, device="cuda", dtype=torch.bfloat16)
+        out = [buf[i] for i in range(g)]
+        general_grouped_gemm_for_grouped_tensor(
+            grouped(x_list, False, True, False), grouped(dy_list, False, True, False),
+            out, layout="NT",
+        )
+        ref = [dy_list[i].T @ x_list[i] for i in range(g)]
+        got = out
+
+    assert dispatch.STATS.get("grouped_mxfp8", 0) >= 1
+    assert max(_rel(o, r) for o, r in zip(got, ref)) < 0.08
+
+
+@_nvidia_only
+def test_dense_wgrad_accumulate_bf16(monkeypatch):
+    _enable(monkeypatch)
+    a = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+    out = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    ref = (b.T @ a) + out
+    got, *_ = general_gemm(
+        a, b, out=out, layout="NT", grad=True, accumulate=True, beta=1.0
+    )
+    assert got.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(got.float(), ref.float(), rtol=3e-2, atol=3e-2)
+
+
+@_nvidia_only
+def test_dense_wgrad_accumulate_mxfp8(monkeypatch):
+    import transformer_engine.pytorch.cpp_extensions as tex  # pylint: disable=import-outside-toplevel
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import (  # pylint: disable=import-outside-toplevel
+        MXFP8Quantizer,
+    )
+
+    _enable(monkeypatch)
+    a = torch.randn(64, 512, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+    qa = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+    qb = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+    a_q, b_q = qa(a), qb(b)
+    out = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    ref = (b_q.dequantize(dtype=torch.float32).T @ a_q.dequantize(dtype=torch.float32)) + out
+    got, *_ = general_gemm(
+        a_q, b_q, out=out, layout="NT", grad=True, accumulate=True, beta=1.0
+    )
+    assert got.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(got.float(), ref.float(), rtol=1e-1, atol=1e-1)
+
+
+@_nvidia_only
+def test_grouped_force_path_override(monkeypatch):
+    from transformer_engine.pytorch.module.grouped_linear import (  # pylint: disable=import-outside-toplevel
+        is_module_grouped_tensor_path_supported,
+    )
+
+    _enable(monkeypatch)
+    monkeypatch.setenv("NVTE_DEEPGEMM_GROUPED", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_GROUPED_FORCE_PATH", "1")
+    assert is_module_grouped_tensor_path_supported(None, torch.bfloat16)
+    assert not is_module_grouped_tensor_path_supported(None, torch.float16)
+
+
+def test_grouped_scale_bytes_are_pack_safe():
+    from transformer_engine.pytorch.deepgemm_backend.grouped import (  # pylint: disable=import-outside-toplevel
+        _to_fp32_pow2,
+    )
+
+    u8 = torch.tensor([0, 1, 127, 255], dtype=torch.uint8, device="cuda")
+    out = _to_fp32_pow2(u8)
+    assert torch.isfinite(out).all()
+    assert out[0].item() == 2.0 ** -126
+    assert out[1].item() == 2.0 ** -126
+    assert out[2].item() == 1.0
+    assert out[3].item() == 1.0
+
+
+def test_grouped_backend_support_matrix():
+    from transformer_engine.pytorch.deepgemm_backend.backends.sail import (  # pylint: disable=import-outside-toplevel
+        SailBackend,
+    )
+    from transformer_engine.pytorch.deepgemm_backend.backends.upstream import (  # pylint: disable=import-outside-toplevel
+        UpstreamBackend,
+    )
+
+    upstream = UpstreamBackend(None)
+    sail = SailBackend(None)
+    for layout in ("TN", "NN", "NT"):
+        for dtype in ("bf16", "mxfp8"):
+            assert upstream.supports_grouped(layout=layout, dtype=dtype)
+            assert not sail.supports_grouped(layout=layout, dtype=dtype)
+
+
+def test_grouped_rejects_bias(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend import grouped  # pylint: disable=import-outside-toplevel
+
+    _enable(monkeypatch)
+    rows = [256, 256]
+    a = _make_grouped([512, 512], 512)
+    b = _make_grouped(rows, 512)
+    out = _make_grouped(rows, 512)
+    assert grouped.try_grouped_gemm(a, b, out, layout="TN", bias=_make_grouped([1, 1], 512)) is None
+    assert any("grouped: bias" in e["reason"] for e in dispatch.MISSING.values())
 
 
 def test_strict_mode_raises_and_reports(monkeypatch, tmp_path):

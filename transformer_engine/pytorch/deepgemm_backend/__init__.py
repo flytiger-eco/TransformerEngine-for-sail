@@ -8,5 +8,6 @@ back to the native TE path, so enabling the backend is always safe.
 """
 
 from .dispatch import try_gemm
+from .grouped import try_grouped_gemm
 
-__all__ = ["try_gemm"]
+__all__ = ["try_gemm", "try_grouped_gemm"]

@@ -124,6 +124,16 @@ def is_module_grouped_tensor_path_supported(
 
     If device is omitted, the current CUDA device is used.
     """
+    try:
+        from ..deepgemm_backend.grouped import (  # pylint: disable=import-outside-toplevel
+            grouped_path_supported,
+        )
+
+        if grouped_path_supported(recipe, dtype):
+            return True
+    except Exception:  # pragma: no cover - DeepGEMM is optional
+        pass
+
     # Recipe objects are not hashable. Resolve the device before the cached call so
     # support results from different GPUs cannot share a cache entry.
     device_index = device.index if device is not None else None

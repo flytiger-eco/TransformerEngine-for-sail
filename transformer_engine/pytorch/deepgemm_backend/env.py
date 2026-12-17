@@ -27,6 +27,15 @@ def mxfp8_enabled() -> bool:
     return _flag("NVTE_DEEPGEMM_MXFP8", "1")
 
 
+def grouped_enabled() -> bool:
+    return _flag("NVTE_DEEPGEMM_GROUPED", "1")
+
+
+def grouped_force_path() -> bool:
+    """Let TE take the grouped-tensor path when DeepGEMM can serve every call."""
+    return _flag("NVTE_DEEPGEMM_GROUPED_FORCE_PATH")
+
+
 def debug() -> bool:
     return _flag("NVTE_DEEPGEMM_DEBUG")
 
