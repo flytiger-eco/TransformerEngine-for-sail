@@ -13,6 +13,7 @@
 
 #include "common/rtc/mega_moe.h"
 #include "common/rtc/mega_moe_fused_args.h"
+#include "common/rtc/mega_moe_grad_args.h"
 
 namespace transformer_engine::pytorch {
 namespace {
@@ -261,6 +262,17 @@ static rtc::MegaMoETrainArgs train_args(const Tensor &a, const Weights &w, const
   return p;
 }
 
+static Tensor launch_linear(rtc::MegaMoETrainArgs &p, const Tensor &a, bool pull, bool transpose,
+                            bool scatter_only, const rtc::MegaMoEGradArgs *wgrad = nullptr) {
+  auto d = scatter_only ? Tensor() : at::empty({a.size(0), p.n}, a.options());
+  const int words = wgrad ? p.kWgradWords : (pull ? 2 : 0);
+  auto flags = at::zeros({words}, a.options().dtype(at::kInt));
+  p.d = scatter_only ? nullptr : d.data_ptr();
+  p.ready = flags.data_ptr<int>();
+  rtc::mega_moe_train_linear(p, pull, transpose, at::cuda::getCurrentCUDAStream(), wgrad);
+  return d;
+}
+
 static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &route,
                            const Tensor &expert, const Weights &peers, int rank, int capacity,
                            bool pull, bool transpose, bool scatter_only, int topk,
@@ -268,12 +280,50 @@ static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &rout
   auto p = train_args(a, w, route, expert, peers, rank, capacity, pull, transpose, scatter_only,
                       topk, links);
   c10::cuda::CUDAGuard guard(a.device());
-  auto d = scatter_only ? Tensor() : at::empty({a.size(0), p.n}, a.options());
-  auto flags = at::zeros({pull ? 2 : 0}, expert.options());
-  p.d = scatter_only ? nullptr : d.data_ptr();
-  p.ready = flags.data_ptr<int>();
-  rtc::mega_moe_train_linear(p, pull, transpose, at::cuda::getCurrentCUDAStream());
-  return d;
+  return launch_linear(p, a, pull, transpose, scatter_only);
+}
+
+// An empty gradient list leaves FC2 wgrad on the ordinary grouped path.
+static std::tuple<Tensor, Weights> train_dgrad(const Tensor &a, const Weights &w,
+                                               const Tensor &route, const Tensor &expert,
+                                               const Weights &peers, int rank, int capacity,
+                                               int topk, const std::optional<Tensor> &links,
+                                               const Tensor &y, const Tensor &offsets,
+                                               const Tensor &reduction_rows) {
+  auto p = train_args(a, w, route, expert, peers, rank, capacity, true, false, false, topk, links);
+  c10::cuda::CUDAGuard guard(a.device());
+  // The Wgrad distribution assumes one full Dgrad wave plus at most one more.
+  constexpr int sms = rtc::MegaMoETrainArgs::kDgradWorkers;
+  const int tasks = 2 * (p.tiles - p.kDgradSuffix);
+  const bool fuse = peers.size() == 8 && topk == 8 && capacity == 4096 && p.links && p.k == 2048 &&
+                    p.n == 512 && w.size() == p.kWgradExperts && tasks >= sms && tasks <= 2 * sms &&
+                    at::cuda::getCurrentDeviceProperties()->multiProcessorCount == sms;
+  if (!fuse) return {launch_linear(p, a, true, false, false), Weights{}};
+
+  TORCH_CHECK(y.device() == a.device() && y.scalar_type() == a.scalar_type() && y.is_contiguous() &&
+                  y.dim() == 2 && y.size(0) == a.size(0) && y.size(1) == p.n &&
+                  reinterpret_cast<uintptr_t>(y.data_ptr()) % 16 == 0,
+              "Invalid packed FC2 activation");
+  for (const auto *t : {&offsets, &reduction_rows}) {
+    TORCH_CHECK(t->device() == a.device() && t->scalar_type() == at::kInt && t->is_contiguous() &&
+                    t->dim() == 1,
+                "Expected contiguous FC2 routing vectors on the input device");
+  }
+  rtc::MegaMoEGradArgs grad{};
+  static_assert(rtc::MegaMoEGradArgs::kMaxExperts == rtc::MegaMoETrainArgs::kWgradExperts);
+  TORCH_CHECK(offsets.numel() == grad.kMaxExperts + 1 && reduction_rows.numel() == grad.kMaxExperts,
+              "Invalid FC2 expert counts");
+  grad.offsets = offsets.data_ptr<int>();
+  grad.reduction_rows = reduction_rows.data_ptr<int>();
+  grad.b = y.data_ptr();
+  Weights dw;
+  dw.reserve(w.size());
+  for (size_t i = 0; i < w.size(); ++i) {
+    dw.emplace_back(at::empty_like(w[i]));
+    grad.expert[i] = dw.back().data_ptr();
+  }
+  auto dh = launch_linear(p, a, true, false, false, &grad);
+  return {dh, std::move(dw)};
 }
 
 // FC1 pull with the activation computed inside the paired-B epilogue.
@@ -314,6 +364,11 @@ void init_mega_moe_fused_bindings(pybind11::module &m) {
         pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
         pybind11::arg("mask_padding") = false, pybind11::arg("save_raw") = false,
         pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("_mega_moe_train_dgrad", &train_dgrad, pybind11::arg("a"), pybind11::arg("w"),
+        pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
+        pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("topk"),
+        pybind11::arg("links"), pybind11::arg("y"), pybind11::arg("offsets"),
+        pybind11::arg("reduction_rows"), pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_mega_moe_train_linear", &train_linear, pybind11::arg("a"), pybind11::arg("w"),
         pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("pull"),

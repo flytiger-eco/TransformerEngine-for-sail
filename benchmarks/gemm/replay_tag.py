@@ -22,8 +22,8 @@ Behavior:
   * the tag's tile (RTC arm) is pinned via NVTE_GG_FORCE_TILE by default;
     --no-force-tile lets the adaptive path re-select (same shape selects the
     same tile deterministically).
-  * accumulate=1 is not reproducible through GroupedLinear (warned, replayed
-    as accumulate=0).
+  * --ci-output uses the GEMM APIs directly and supports accumulating TN
+    weight gradients with out_dtype:fp32. GroupedLinear replays with beta=0.
 """
 import argparse
 import json
@@ -89,8 +89,13 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
     op, fields = parse_tag(tag)
     if op != "GroupedGemmRtc" or fields["data_type"] != "bf16":
         raise ValueError("CI only supports BF16 RTC cases")
-    if fields.get("accumulate") != "0":
-        raise ValueError("CI cases must set accumulate:0")
+    if fields.get("accumulate") not in ("0", "1"):
+        raise ValueError("CI cases require accumulate:0 or accumulate:1")
+    accumulate = fields["accumulate"] == "1"
+    if accumulate and (fields["layout"] != "TN" or fields.get("out_dtype") != "fp32"):
+        raise ValueError("CI accumulation requires TN Wgrad with out_dtype:fp32")
+    if not accumulate and fields.get("out_dtype", "bf16") != "bf16":
+        raise ValueError("CI overwrite cases require BF16 output")
     tile = re.fullmatch(r"(\d+)x(\d+)x(\d+)s(\d+)", fields["tile"])
     if tile is None or min(map(int, tile.groups())) <= 0:
         raise ValueError("The tile dimensions and stage count must be explicit")
@@ -135,9 +140,20 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
     torch.backends.cuda.matmul.allow_tf32 = False
     device = f"cuda:{gpu}"
     dtype = torch.bfloat16
+    out_dtype = torch.float32 if accumulate else dtype
+    initial = 3.0 if accumulate else float("nan")
 
     def operand(shapes):
+        if accumulate:
+            # Small integers make both the product and the nonzero FP32 seed exact.
+            return [
+                torch.randint(-2, 3, shape, device=device, dtype=torch.int8).to(dtype)
+                for shape in shapes
+            ]
         return [torch.randn(shape, device=device, dtype=dtype) for shape in shapes]
+
+    def destination(shape):
+        return torch.full(shape, initial, device=device, dtype=out_dtype)
 
     a, b = operand(a_shapes), operand(b_shapes)
     if api == "grouped_tensor":
@@ -155,7 +171,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             data = torch.cat([t.flatten() for t in tensors])
             return GroupedTensorStorage(
                 shape=(sum(shape[0] for shape in shapes), shapes[0][1]),
-                dtype=dtype, num_tensors=len(shapes), shapes=shapes, data=data,
+                dtype=data.dtype, num_tensors=len(shapes), shapes=shapes, data=data,
                 first_dims=None if uniform else torch.tensor([shape[0] for shape in shapes],
                                         device=device, dtype=torch.int64),
                 tensor_offsets=None if uniform else torch.tensor(offsets, device=device, dtype=torch.int64),
@@ -163,30 +179,27 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             )
 
         grouped_a, grouped_b = grouped(a), grouped(b)
-        out = grouped([torch.full(shape, float("nan"), device=device, dtype=dtype)
-                       for shape in out_shapes])
+        out = grouped([destination(shape) for shape in out_shapes])
         views = [part.view(shape) for part, shape in zip(
             out.rowwise_data.split([math.prod(shape) for shape in out_shapes]), out_shapes
         )]
     elif single:
-        out = [
-            torch.full((sum(splits), out_shapes[0][1]), float("nan"), device=device, dtype=dtype)
-        ]
+        out = [destination((sum(splits), out_shapes[0][1]))]
         views = list(torch.split(out[0], splits))
     else:
-        out = [torch.full(shape, float("nan"), device=device, dtype=dtype) for shape in out_shapes]
+        out = [destination(shape) for shape in out_shapes]
         views = out
 
     def run():
         if api == "grouped_tensor":
             gemm.general_grouped_gemm_for_grouped_tensor(
-                grouped_a, grouped_b, out, layout=public_layout,
+                grouped_a, grouped_b, out, layout=public_layout, accumulate=accumulate,
             )
         else:
             gemm.general_grouped_gemm(
-                a, b, out, [None] * len(a), dtype, layout=public_layout,
+                a, b, out, [None] * len(a), out_dtype, layout=public_layout,
                 m_splits=splits, grad=fields["layout"] != "NT",
-                accumulate=False, single_output=single,
+                accumulate=accumulate, single_output=single,
             )
 
     run()
@@ -197,13 +210,16 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         lhs = y.float().t() if public_layout == "NT" else y.float()
         rhs = x.float().t() if public_layout == "TN" else x.float()
         reference = lhs @ rhs
+        if accumulate:
+            reference.add_(initial)
         error = float(
             torch.linalg.vector_norm(actual.float() - reference)
             / torch.linalg.vector_norm(reference)
         )
         if not math.isfinite(error) or error >= 4e-3:
             raise AssertionError(f"group={group} FP32 relative error={error}")
-        torch.testing.assert_close(actual.float(), reference, rtol=0.05, atol=0.05)
+        tolerance = 0.0 if accumulate else 0.05
+        torch.testing.assert_close(actual.float(), reference, rtol=tolerance, atol=tolerance)
         max_relative_error = max(max_relative_error, error)
         del lhs, rhs, reference
     for _ in range(warmup):
@@ -224,6 +240,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         fields["layout"]
     ]
     expected_tile = f"_tb{tile[1]}x{tile[2]}x{tile[3]}_s{tile[4]}_"
+    expected_types = "bf16_bf16_fp32_acc_fp32" if accumulate else "bf16_bf16_bf16_acc_fp32"
     for _ in range(samples):
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
@@ -241,7 +258,7 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
             raise AssertionError(f"{api}: unexpected RTC GEMM/setup count {len(kernels)}/{len(setups)}")
         for event in kernels:
             if (expected_layout not in event.name or expected_tile not in event.name
-                    or "bf16_bf16_bf16_acc_fp32" not in event.name
+                    or expected_types not in event.name
                     or ("_grouped_tensor" in event.name) != grouped_api):
                 raise AssertionError(f"{api}: unexpected RTC kernel {event.name}")
             names.add(event.name)

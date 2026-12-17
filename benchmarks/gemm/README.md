@@ -245,8 +245,13 @@ done < tags.txt
   replay an uneven-m case (see section 3.2).
 - `column=` args with bracketed names (e.g. `Avg (ns)`) fail to parse in
   `hgtx_*` reports; slice columns via sqlite instead.
-- Replay does not support `fp8` data_type or `accumulate=1` (GroupedLinear
-  does not expose them; the tool warns).
+- GroupedLinear replay does not support `fp8` or `accumulate=1`. For BF16
+  Wgrad with `layout:TN,accumulate:1,out_dtype:fp32`, use `--ci-output result.json`
+  to call the GEMM API directly. The check uses a nonzero FP32 destination
+  and exactly representable products. On SM89 the ordinary list API indexes
+  tiles directly for at least eight active experts with equal positive M and N.
+  Each expert keeps its own K. The CI tag `indexed_wgrad:1` checks this selection
+  on the candidate build only.
 - `TFLOPS=1` and acu capture are mutually exclusive (section 2).
 
 ## 7. Local Reference Artifacts (not committed)
@@ -419,6 +424,15 @@ the EP ranks onto the new workers, checks completeness, and compares outputs
 and requested gradients against TE's all-to-all transport. Timing JSON reports
 rank-max forward, backward and total CUDA-event samples and medians. The
 reader also accepts previously captured v1 manifests and their original shards.
+
+On SM89 with 39 SMs, the Qwen EP8 BF16 training path can reuse the pulled
+output gradient for both FC2 gradients. With 32 local experts, top-8 routing,
+capacity 4096, H=2048 and I=512, every rank must have 130–149 packed tiles
+of 256 rows. If any rank falls outside that range, the group runs separate
+Dgrad and Wgrad kernels. In the fused path each CTA starts computing weight
+gradients after its own input-gradient tiles finish. `--profile-stages`
+counts `nvte_mega_moe_dgrad_wgrad_pull` once in `dgrad_l2` and attributes
+the remaining weight-gradient kernel to `wgrad_l1`.
 
 For the Qwen EP16 training capture, start one torchrun agent on each of two
 eight-PPU hosts in the same ICN fabric. Use the same PyTorch build on both

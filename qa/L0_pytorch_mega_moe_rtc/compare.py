@@ -118,6 +118,7 @@ for line in (out / "cases.txt").read_text().splitlines():
     spacing = 0.82 / len(profiles)
     for index, (arm, profile) in enumerate(profiles.items()):
         column = []
+        joint_fc2 = "nvte_mega_moe_dgrad_wgrad_pull" in profile["kernels"]["dgrad_l2"]
         for row, key in enumerate(keys):
             names = profile["kernels"][key]
             has_gemm = any(
@@ -140,6 +141,9 @@ for line in (out / "cases.txt").read_text().splitlines():
                 )
                 ax.bar_label(bar, fmt="%.2f", padding=3, fontsize=8)
                 column.append(f"{value:.3f}")
+            elif joint_fc2 and key == "wgrad_l2":
+                ax.text(0, y, "in Dgrad L2", va="center", fontsize=8)
+                column.append("included in Dgrad L2")
             else:
                 if world == 16 and arm != "base":
                     raise ValueError(

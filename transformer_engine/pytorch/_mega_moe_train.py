@@ -216,9 +216,15 @@ class _Train(torch.autograd.Function):
         with state.lock:
             peers, slots = _stage(state, group, dy, cap, plan.topk, plan.dropped)
             args = (route, tiles, peers, group.rank(), cap)
-            dh = tex._mega_moe_train_linear(
-                routed_dy, w2, *args, True, False, topk=plan.topk, links=links
-            )
+            if plan.fuse_fc2_grads:
+                dh, dw2 = tex._mega_moe_train_dgrad(
+                    routed_dy, w2, *args, plan.topk, links, y, offsets, reduction_rows
+                )
+            else:
+                dh = tex._mega_moe_train_linear(
+                    routed_dy, w2, *args, True, False, topk=plan.topk, links=links
+                )
+                dw2 = []
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
             if x.size(0):
                 width = y.size(1)
@@ -242,8 +248,9 @@ class _Train(torch.autograd.Function):
             dx = tex.mega_moe_combine(slots)
             state.done.record(torch.cuda.current_stream(x.device))
         dw1 = [torch.empty_like(w) for w in w1]
-        dw2 = [torch.empty_like(w) for w in w2]
-        tex.mega_moe_wgrad(routed_dy, y, offsets, dw2, False, reduction_rows)
+        if not dw2:
+            dw2 = [torch.empty_like(w) for w in w2]
+            tex.mega_moe_wgrad(routed_dy, y, offsets, dw2, False, reduction_rows)
         tex.mega_moe_wgrad(dz, x, offsets, dw1, False, reduction_rows)
         return (
             dx,

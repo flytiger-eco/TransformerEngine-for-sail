@@ -10,12 +10,15 @@
 #include "../util/rtc.h"
 #include "mega_moe.h"
 #include "mega_moe_fused_args.h"
+#include "mega_moe_grad_args.h"
 #include "string_code_mega_moe_fused_args_h.h"
 #include "string_code_mega_moe_fused_l1_cuh.h"
 #include "string_code_mega_moe_fused_l2_cuh.h"
 #include "string_code_mega_moe_fused_protocol_cuh.h"
 #include "string_code_mega_moe_fused_route_cuh.h"
+#include "string_code_mega_moe_grad_args_h.h"
 #include "string_code_mega_moe_train_cuh.h"
+#include "string_code_mega_moe_wgrad_cuh.h"
 
 namespace transformer_engine::rtc {
 namespace {
@@ -94,17 +97,17 @@ void mega_moe_fused_layers(const MegaMoEFusedArgs &p, cudaStream_t stream) {
 }
 
 void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, const MegaMoEGradArgs *wgrad) {
   const bool activation = p.y != nullptr;
   NVTE_CHECK((p.prob != nullptr) == activation, "FC1 activation needs prob and y together");
   NVTE_CHECK(!activation || (pull && transpose && p.d != nullptr && p.n % 512 == 0),
              "FC1 activation needs a pulled transposed projection with paired columns");
   if (!p.tiles) return;
   auto &manager = KernelManager::instance();
-  // Keep the upstream symbol so stage matching and EP16 verification still see
-  // nvte_mega_moe_fwd_pull; only the RTC cache label differs for the fused variant.
-  const auto name =
-      concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_", pull ? "pull" : "scatter");
+  // Give the joint FC2 backward kernel its own symbol for replay attribution.
+  const auto name = wgrad ? "nvte_mega_moe_dgrad_wgrad_pull"
+                          : concat_strings("nvte_mega_moe_", transpose ? "fwd_" : "dgrad_",
+                                           pull ? "pull" : "scatter");
   const bool scatter_only = !pull && p.d == nullptr;
   // The table indexes rounded BF16 gates, independent of FC1 dimensions and EP size.
   // Only the general epilogue also saves the unweighted FP32 activation.
@@ -116,16 +119,18 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   const bool qwen_scatter = scatter_only && p.peer[8] == nullptr && p.topk == 8 && p.n == 2048 &&
                             p.k == (transpose ? 512 : 1024) && p.capacity == 4096 &&
                             p.tiles >= 3 * sms;
+  const bool full_suffix = wgrad && p.tiles - p.kDgradSuffix == sms;
   const bool split_scatter = qwen_scatter && sms == 39 && p.tiles <= 4 * sms;
   const bool half_scatter = split_scatter && transpose;
   const bool narrow_scatter = split_scatter && !transpose;
   // Dgrad uses 144 KiB of GEMM scratch alongside the previous 68 KiB result.
   const int smem = narrow_scatter ? 217088 : 196608 + (fast_fc1 ? 8192 * sizeof(float) : 0);
-  const auto label = concat_strings(
-      name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
-      p.links ? "_fanout" : "", activation ? "_activation" : "", fast_fc1 ? "_fast_table" : "",
-      fast_fc1 && p.mask_padding ? "_mask" : "", vector_fc1 ? "_vec8" : "",
-      half_scatter ? "_m128" : "", narrow_scatter ? "_n128" : "");
+  const auto label =
+      concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
+                     p.links ? "_fanout" : "", activation ? "_activation" : "",
+                     fast_fc1 ? "_fast_table" : "", fast_fc1 && p.mask_padding ? "_mask" : "",
+                     vector_fc1 ? "_vec8" : "", half_scatter ? "_m128" : "",
+                     narrow_scatter ? "_n128" : "", full_suffix ? "_full_suffix" : "");
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -148,14 +153,23 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            concat_strings("-DTRAIN_N=", p.n)});
       if (half_scatter) opts.emplace_back("-DTRAIN_HALF_SCATTER=1");
       if (narrow_scatter) opts.emplace_back("-DTRAIN_NARROW_SCATTER=1");
+      auto includes = headers();
+      if (wgrad) {
+        opts.emplace_back("-DTRAIN_WGRAD=1");
+        opts.emplace_back(concat_strings("-DTRAIN_FULL_SUFFIX=", static_cast<int>(full_suffix)));
+        includes.push_back({string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"});
+        includes.push_back({string_code_mega_moe_wgrad_cuh, "mega_moe_wgrad.cuh"});
+      }
       manager.compile(label, name, string_code_mega_moe_train_cuh, "mega_moe_train.cu", opts,
-                      headers());
+                      includes);
       manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                      smem);
       configured.insert({cuda::current_device(), label});
     }
   }
-  if (split_scatter) {
+  if (wgrad) {
+    manager.launch_cooperative(label, sms, 512, smem, stream, p, *wgrad);
+  } else if (split_scatter) {
     // One persistent CTA per SM, with eight projection and eight return warps.
     manager.launch(label, sms, 512, smem, stream, p);
   } else if (qwen_scatter) {
