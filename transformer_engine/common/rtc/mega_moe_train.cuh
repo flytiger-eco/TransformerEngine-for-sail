@@ -120,6 +120,54 @@ __device__ __forceinline__ float *sigmoid_table() {
 constexpr unsigned kSigmoidMin = 0x32c0u;
 constexpr unsigned kSigmoidMax = kSigmoidMin + 4095u;
 
+#if TRAIN_SITU_LUT
+// Rounded BF16 projections give exact indices, with no interpolation.
+// Keep both signs of 4*tanh(g/4)*sigmoid(g) and only positive 25*tanh(u/25).
+// In the tiny linear region, division by 25 and multiplication by 25
+// still round separately. For normal quotients the rounding pattern
+// repeats at every exponent. Keep one full mantissa interval for it.
+// Keep all inputs below 0x0300 verbatim to cover subnormal quotients.
+constexpr unsigned kUpTiny = 0x0300u;
+constexpr unsigned kUpBase = 0x3700u;
+constexpr unsigned kUpOffset = kUpBase - kUpTiny;
+constexpr unsigned kUpMax = kUpOffset + 4095u;
+
+__device__ __forceinline__ void fill_situ_table() {
+  float *table = sigmoid_table();
+  // Persistent CTAs reuse these values across all their tiles.
+#pragma unroll 1
+  for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x) {
+    const float g = __uint_as_float((kSigmoidMin + i) << 16);
+    const unsigned up_bits = i < kUpTiny ? i : kUpOffset + i;
+    const float u = __uint_as_float(up_bits << 16);
+    const float a = 4.f * tanhf(g / 4.f);
+    table[i] = __fmul_rn(a, arithmetic_sigmoid(g));
+    table[4096 + i] = __fmul_rn(-a, arithmetic_sigmoid(-g));
+    table[8192 + i] = 25.f * tanhf(u / 25.f);
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ float situ_gate(float g) {
+  const unsigned bits = __float_as_uint(g) >> 16;
+  const unsigned mag = bits & 0x7fffu;
+  const unsigned slot = min(max(mag, kSigmoidMin), kSigmoidMax) - kSigmoidMin;
+  const float v = sigmoid_table()[slot + ((bits & 0x8000u) >> 3)];
+  // Below this range sigmoid rounds to 0.5 and tanh is linear in FP32.
+  const float y = mag < kSigmoidMin ? __fmul_rn(g, 0.5f) : v;
+  return mag > 0x7f80u ? g : y;
+}
+
+__device__ __forceinline__ float situ_up(float u) {
+  const unsigned bits = __float_as_uint(u);
+  const unsigned mag = (bits >> 16) & 0x7fffu;
+  const unsigned shift = mag >= kUpTiny && mag < kUpBase ? kUpBase - (mag & 0x7f80u) : 0u;
+  const unsigned slot = mag < kUpTiny ? mag : min(mag + shift, kUpMax) - kUpOffset;
+  const unsigned v = __float_as_uint(sigmoid_table()[8192 + slot]) - (shift << 16);
+  return mag > 0x7f80u ? u : __uint_as_float(v | (bits & 0x80000000u));
+}
+#endif
+
 __device__ __forceinline__ void fill_sigmoid_table() {
   // The table covers both signs. Its endpoints already round to 0.5
   // and 0 or 1 in arithmetic_sigmoid, including the scaled reciprocal tail.
@@ -185,9 +233,18 @@ struct ActivationEpilogue {
           gate_out[k] = gate[k];
           up_out[k] = up[k];
           const float g = static_cast<float>(gate[k]), u = static_cast<float>(up[k]);
+#if TRAIN_SITU_LUT
+          const float h = __fmul_rn(situ_gate(g), situ_up(u));
+#elif TRAIN_SITU
+          // SiTU-GLU with the two soft caps from Kimi K3. Round projections first.
+          const float a = 4.f * tanhf(g / 4.f);
+          const float b = 25.f * tanhf(u / 25.f);
+          const float h = __fmul_rn(__fmul_rn(a, training_sigmoid(g)), b);
+#else
           const float h = (TRAIN_FAST_FC1 && !live)
                               ? 0.f
                               : __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+#endif
           // Padding rows stay neutral for FC2/wgrad, matching the masked save path.
           // raw is only stored when requested; backward recomputes h from z otherwise.
           raw_out[k] = live ? h : 0.f;
@@ -890,7 +947,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainAr
 #else
 extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainArgs p) {
   extern __shared__ char smem[];
-#if TRAIN_FAST_FC1
+#if TRAIN_SITU_LUT
+  fill_situ_table();
+#elif TRAIN_FAST_FC1
   fill_sigmoid_table();
 #endif
   if constexpr (TRAIN_PULL) {

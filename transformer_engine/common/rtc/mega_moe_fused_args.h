@@ -9,7 +9,7 @@ namespace transformer_engine::rtc {
 struct MegaMoEGradArgs;
 
 struct MegaMoETrainArgs {
-  static constexpr int kMaxExperts = 48;
+  static constexpr int kMaxExperts = 112;
   static constexpr int kMaxPeers = 16;
   static constexpr int kDgradSuffix = 110;
   static constexpr int kDgradProducers = 9;
@@ -27,7 +27,7 @@ struct MegaMoETrainArgs {
   const float *prob;  // FC1 activation only: one probability per owner row.
   float *raw;         // FC1 activation only: unweighted FP32 activation.
   void *y;            // FC1 activation only: BF16 activation scaled by prob.
-  int tiles, k, n, rank, capacity, topk, mask_padding;
+  int tiles, k, n, rank, capacity, topk, mask_padding, situ;
 };
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.

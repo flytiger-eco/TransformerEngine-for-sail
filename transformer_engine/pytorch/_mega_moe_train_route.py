@@ -19,6 +19,11 @@ from ._mega_moe_peer import _workspace
 _MAX_LOCAL_EXPERTS = 48
 
 
+def _expert_capacity(world):
+    # All ranks must allocate the same histogram, including ineligible ranks.
+    return 112 if world == 8 else _MAX_LOCAL_EXPERTS
+
+
 @triton.jit
 def _count_blocks(
     ids, hist, slots, k, s0, s1, experts, WORLD: tl.constexpr, BINS: tl.constexpr, B: tl.constexpr
@@ -105,6 +110,7 @@ def _bases(
         flags = tl.load(counts + (BINS + 7))
         eligible = flags & 1
         bf16, grad = flags & 4, flags & 2
+        situ = flags & 8
         cap = tl.max(tokens, 0)
         mismatch = (tl.min(experts, 0) != tl.max(experts, 0)) | (
             tl.min(hidden, 0) != tl.max(hidden, 0)
@@ -119,6 +125,7 @@ def _bases(
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
+        status = tl.where(tl.min(situ, 0) != tl.max(situ, 0), 6, status)
         status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
         status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
         tl.store(report + WORLD, status)
@@ -302,6 +309,7 @@ class TrainingRoute:
     dropped: bool
     any_dropped: bool
     fuse_fc2_grads: bool
+    situ: bool = False
 
 
 def stage_source(local, source, cap, topk, dropped):
@@ -319,32 +327,35 @@ def _gather_headers(header, group):
     return reports
 
 
-def agree_fallback_mode(x, group, bf16, grad):
+def agree_fallback_mode(x, group, bf16, grad, situ=False):
     """Match the training histogram gather without accessing routes in non-training modes."""
-    flags = (int(bf16) << 2) | (int(grad) << 1)
-    bins = triton.next_power_of_2(group.size() * _MAX_LOCAL_EXPERTS)
+    flags = (int(situ) << 3) | (int(bf16) << 2) | (int(grad) << 1)
+    bins = triton.next_power_of_2(group.size() * _expert_capacity(group.size()))
     header = torch.full((bins + 8,), flags, dtype=torch.int32, device=x.device)
     modes = _gather_headers(header, group)[:, -1].tolist()
     if any(bool(m & 4) != bf16 for m in modes):
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if any(bool(m & 2) != grad for m in modes):
         raise ValueError("Expert-parallel grad mode must match on every rank")
+    if any(bool(m & 8) != situ for m in modes):
+        raise ValueError("Expert activation must match on every rank")
 
 
-def prepare(x, ids, probs, experts, width, aligned, group):
+def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
-    bins = triton.next_power_of_2(world * _MAX_LOCAL_EXPERTS)
+    bins = triton.next_power_of_2(world * _expert_capacity(world))
     tokens, k = ids.shape
     hidden = x.size(1)
     slots = ids.numel()
+    k3 = (world, experts, hidden, width, k) == (8, 112, 3584, 3072, 16)
     eligible = (
-        k in (6, 8)
+        (k3 or (not situ and k in (6, 8) and experts <= _MAX_LOCAL_EXPERTS))
         and 0 < width <= 16384
         and width % 256 == 0
         and hidden > 0
         and hidden % 256 == 0
-        and 0 < experts <= _MAX_LOCAL_EXPERTS
+        and 0 < experts <= _expert_capacity(world)
         and aligned
         and slots + experts * 256 < 2**31
     )
@@ -375,7 +386,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         width,
         tokens,
         k,
-        4 | 2 | int(eligible),  # BF16, grad enabled, local route eligibility.
+        (int(situ) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -386,7 +397,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     reports = _gather_headers(header, group)
     rank = group.rank()
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
-    e = min(experts, _MAX_LOCAL_EXPERTS)
+    e = min(experts, _expert_capacity(world))
     bases = torch.empty(world * e, **kwargs)
     offsets = torch.empty(e + 1, **kwargs)
     sizes = torch.empty(2 * e, **kwargs)
@@ -396,6 +407,8 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if status == 6:
+        raise ValueError("Expert activation must match on every rank")
     if status == 4:
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if status == 5:
@@ -459,7 +472,9 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     fuse_fc2_grads = (
         world == 8 and width == 512 and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
     )
-    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads)
+    plan = TrainingRoute(
+        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ
+    )
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 

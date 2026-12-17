@@ -498,6 +498,15 @@ GEMM Configuration
    :Default: ``0``
    :Description: Enable multi-atomic mode for AllGather with atomic GEMM using P2P communication. When set to ``1``, uses ``userbuffers_sendrecv_multiatomic`` for communication during atomic GEMM overlap with AllGather operations. This disables copy engine (CE) usage and enables push mode for userbuffers. This is an advanced optimization for tensor-parallel communication-computation overlap.
 
+.. envvar:: NVTE_MOE_SITU_FC1_LUT
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: In the BF16 MegaMoE Kimi K3 EP8 training path, precompute the SiTU-GLU
+      gate and up factors in FP32 shared memory. The fast FC1 kernel uses 240 KiB per
+      block. Set to ``0`` to evaluate both soft caps per element. The arithmetic path
+      also runs when the device cannot opt in to 240 KiB of shared memory per block.
+
 CPU Offloading
 ^^^^^^^^^^^^^^
 

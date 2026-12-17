@@ -144,6 +144,13 @@ def check_admission(rank, device):
         )
     with torch.set_grad_enabled(rank != 0), pytest.raises(ValueError, match="grad mode"):
         te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+    for grad in (False, True):
+        with torch.set_grad_enabled(grad), pytest.raises(ValueError, match="activation must match"):
+            te.bf16_mega_moe(
+                x, ids, probs, w1, w2, ep_group=group, activation="situglu" if rank else "swiglu"
+            )
+    with pytest.raises(NotImplementedError, match="EP8 training"):
+        te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group, activation="situglu")
     with FakeTensorMode() as mode:
         out = te.bf16_mega_moe(
             mode.from_tensor(x),
@@ -378,8 +385,20 @@ def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
     real_fc1, reference_activation = train.tex._mega_moe_train_fc1, train._save_activation
 
     def old_fc1(
-        a, w, route, expert, peers, rank, capacity, prob, topk=8, links=None, mask_padding=False
+        a,
+        w,
+        route,
+        expert,
+        peers,
+        rank,
+        capacity,
+        prob,
+        topk=8,
+        links=None,
+        mask_padding=False,
+        situ=False,
     ):
+        assert not situ
         z = train.tex._mega_moe_train_linear(
             a, w, route, expert, peers, rank, capacity, True, True, topk=topk, links=links
         )
