@@ -7,12 +7,16 @@ on:
   schedule:
     - cron: '0 2 * * 1'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      head_sha: {type: string, required: true}
+      base_sha: {type: string, required: true}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ppu-890-build-${{ inputs.head_sha && format('fork-{0}', github.event.issue.number) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -27,7 +31,7 @@ env:
   ARTIFACT_SUBDIR: "te-ci/${{ github.run_id }}-${{ github.run_attempt }}"
   ARTIFACT_DIR: "/mnt/wl_nas/te-ci/${{ github.run_id }}-${{ github.run_attempt }}"
   TE_REPO: "https://github.com/flytiger-eco/TransformerEngine-for-sail.git"
-  TE_REF: "${{ github.event.pull_request.head.sha || github.sha }}"
+  TE_REF: "${{ inputs.head_sha || github.event.pull_request.head.sha || github.sha }}"
   PCCL_URL: "https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.2.0/nccl-2.27.3-v13_ubuntu2404_sdk-v2.2.0.tar.gz"
 
   TEST_SETUP: |
@@ -119,7 +123,24 @@ env:
     ls -lh "${ARTIFACT_DIR}"
 
 jobs:
+  fork-instructions:
+    name: How to approve fork PPU CI
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf 'A maintainer with write access can review this commit and comment `/approve-ppu-ci %s` on the PR.\n' "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   build:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      (github.event_name == 'issue_comment' && inputs.head_sha != '')
+    outputs:
+      wheel_subdir: ${{ env.ARTIFACT_SUBDIR }}
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -150,6 +171,8 @@ jobs:
   # schedule/workflow_dispatch 触发时也会跑（行为与原 workflow_run 消费链一致）。
   smoke:
     needs: build
+    env:
+      ARTIFACT_DIR: /mnt/wl_nas/${{ needs.build.outputs.wheel_subdir }}
     runs-on: k8s-runner-group-cpu-flytiger
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -172,7 +195,9 @@ jobs:
   qwen-ep16:
     name: Qwen EP16 fused MegaMoE (2 nodes × 8 PPUs)
     needs: build
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      ARTIFACT_SUBDIR: ${{ needs.build.outputs.wheel_subdir }}
+      ARTIFACT_DIR: /mnt/wl_nas/${{ needs.build.outputs.wheel_subdir }}
     runs-on: k8s-runner-group-cpu-flytiger
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
@@ -188,7 +213,7 @@ jobs:
       - name: Select MegaMoE changes
         id: select
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
         run: |
           if [[ -n "$BASE" ]] && git diff --quiet "$BASE...HEAD" -- \
               ':(glob)transformer_engine/**/*mega_moe*' transformer_engine/common/gemm \
@@ -262,12 +287,16 @@ jobs:
   publish-ep16:
     name: Publish Qwen EP16 comparison
     needs: qwen-ep16
-    if: always() && !cancelled() && needs.qwen-ep16.outputs.artifact_id != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      always() && !cancelled() && needs.qwen-ep16.outputs.artifact_id != '' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' && inputs.head_sha != ''))
     permissions:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/publish-mega-moe-report.yml
     with:
       report: ep16
+      head_sha: ${{ inputs.head_sha }}
       artifact_id: ${{ needs.qwen-ep16.outputs.artifact_id }}
       replay_result: ${{ needs.qwen-ep16.result }}

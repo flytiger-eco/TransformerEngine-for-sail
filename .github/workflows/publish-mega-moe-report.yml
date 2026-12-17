@@ -11,9 +11,11 @@ on:
       replay_result:
         required: true
         type: string
+      head_sha:
+        type: string
 jobs:
   publish:
-    runs-on: k8s-runner-group-cpu-flytiger
+    runs-on: ${{ github.event_name == 'issue_comment' && 'ubuntu-24.04' || 'k8s-runner-group-cpu-flytiger' }}
     timeout-minutes: 10
     permissions:
       contents: write
@@ -30,9 +32,9 @@ jobs:
         env:
           REPORT: ${{ inputs.report }}
           REPORT_DIR: ${{ runner.temp }}/mega-moe-report
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
           REPLAY_RESULT: ${{ inputs.replay_result }}
         with:
           script: |
@@ -40,6 +42,13 @@ jobs:
             const dir = process.env.REPORT_DIR;
             const pr = Number(process.env.PR_NUMBER);
             const repo = context.repo;
+            if (context.eventName === 'issue_comment') {
+              const {data: current} = await github.rest.pulls.get({...repo, pull_number: pr});
+              if (current.state !== 'open' || current.head.sha !== process.env.HEAD_SHA) {
+                core.notice('The PR changed after approval. The report is available on the approved run.');
+                return;
+              }
+            }
             const root = `${context.serverUrl}/${repo.owner}/${repo.repo}`;
             const run = `${root}/actions/runs/${context.runId}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`;
             const ep16 = process.env.REPORT === 'ep16';

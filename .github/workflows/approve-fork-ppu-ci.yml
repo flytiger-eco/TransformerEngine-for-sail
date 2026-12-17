@@ -1,0 +1,146 @@
+name: Approved fork PPU CI
+run-name: "PPU CI approval for PR #${{ github.event.issue.number }}"
+
+# issue_comment loads the workflow from the default branch, including for conflicting PRs.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  approve:
+    if: github.event.issue.pull_request && github.event.comment.user.type == 'User' && startsWith(github.event.comment.body, '/approve-ppu-ci ')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      pr_title: ${{ steps.pr.outputs.pr_title }}
+      pr_labels: ${{ steps.pr.outputs.pr_labels }}
+      check_id: ${{ steps.pr.outputs.check_id }}
+      replay: ${{ steps.scope.outputs.mega-moe-replay }}
+      rtc: ${{ steps.scope.outputs.rtc-grouped-gemm-gate }}
+    steps:
+      - name: Verify the approver and the exact fork revision
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const {comment, issue} = context.payload;
+            const match = /^\/approve-ppu-ci +([a-f0-9]{40})$/i.exec(comment.body.trim());
+            if (!match) throw new Error('Use /approve-ppu-ci followed by the full reviewed commit SHA.');
+            const {data: access} = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: comment.user.login
+            });
+            if (!['admin', 'maintain', 'write'].includes(access.permission)) {
+              throw new Error('PPU CI approval requires repository write access.');
+            }
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: issue.number});
+            if (pr.state !== 'open' || pr.base.ref !== 'v2.18-SAIL' ||
+                !pr.head.repo || pr.head.repo.id === pr.base.repo.id) {
+              throw new Error('Expected an open fork PR targeting v2.18-SAIL.');
+            }
+            if (pr.head.sha !== match[1].toLowerCase()) {
+              throw new Error('The approved SHA is no longer the PR head. Review the current revision.');
+            }
+            const {data: check} = await github.rest.checks.create({
+              ...context.repo, name: 'Approved PPU 890 CI', head_sha: pr.head.sha, status: 'in_progress',
+              details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              output: {title: `Approved by @${comment.user.login}`, summary: `[PR #${issue.number} approval](${comment.html_url})`}
+            });
+            core.setOutput('check_id', check.id);
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('pr_title', pr.title);
+            core.setOutput('pr_labels', JSON.stringify(pr.labels.map(label => label.name)));
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Match the approved diff against the PR workflows' path filters
+        id: scope
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          # Read the two Git trees. The checkout and its workflow definitions stay on the default branch.
+          git fetch --no-tags --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
+          for suite in mega-moe-replay rtc-grouped-gemm-gate; do
+            patterns=$(yq -er '.on.pull_request.paths[]' ".github/workflows/ppu-890-$suite.yml")
+            paths=()
+            while IFS= read -r pattern; do paths+=(":(top,glob)$pattern"); done <<< "$patterns"
+            rc=0
+            git diff --quiet --no-ext-diff --no-textconv --no-renames "$BASE_SHA...$HEAD_SHA" -- "${paths[@]}" || rc=$?
+            case "$rc" in
+              0) echo "$suite=false" >> "$GITHUB_OUTPUT" ;;
+              1) echo "$suite=true" >> "$GITHUB_OUTPUT" ;;
+              *) exit "$rc" ;;
+            esac
+          done
+
+  build:
+    needs: approve
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/ppu-build-890.yml
+    with:
+      head_sha: ${{ needs.approve.outputs.head_sha }}
+      base_sha: ${{ needs.approve.outputs.base_sha }}
+
+  replay:
+    needs: approve
+    if: needs.approve.outputs.replay == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/ppu-890-mega-moe-replay.yml
+    with:
+      head_sha: ${{ needs.approve.outputs.head_sha }}
+      base_sha: ${{ needs.approve.outputs.base_sha }}
+      pr_title: ${{ needs.approve.outputs.pr_title }}
+      pr_labels: ${{ needs.approve.outputs.pr_labels }}
+
+  rtc:
+    needs: approve
+    if: needs.approve.outputs.rtc == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    uses: ./.github/workflows/ppu-890-rtc-grouped-gemm-gate.yml
+    with:
+      head_sha: ${{ needs.approve.outputs.head_sha }}
+      base_sha: ${{ needs.approve.outputs.base_sha }}
+      pr_title: ${{ needs.approve.outputs.pr_title }}
+      pr_labels: ${{ needs.approve.outputs.pr_labels }}
+
+  result:
+    needs: [approve, build, replay, rtc]
+    if: always() && needs.approve.outputs.check_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: write
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          CHECK_ID: ${{ needs.approve.outputs.check_id }}
+          RESULTS: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const {approve, build, replay, rtc} = JSON.parse(process.env.RESULTS);
+            const results = [approve.result, build.result];
+            if (approve.outputs.replay === 'true') results.push(replay.result);
+            if (approve.outputs.rtc === 'true') results.push(rtc.result);
+            const conclusion = results.includes('cancelled') ? 'cancelled'
+              : results.every(result => result === 'success') ? 'success' : 'failure';
+            await github.rest.checks.update({
+              ...context.repo, check_run_id: Number(process.env.CHECK_ID), status: 'completed', conclusion
+            });
