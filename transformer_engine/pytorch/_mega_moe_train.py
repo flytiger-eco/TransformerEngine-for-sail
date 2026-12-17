@@ -115,25 +115,33 @@ class _Train(torch.autograd.Function):
         with state.lock:
             peers, slots = staged
             args = (route, tiles, peers, group.rank(), cap)
-            z = tex._mega_moe_train_linear(
-                packed, w1, *args, True, True, topk=plan.topk, links=links
-            )
-            y = x.new_empty((rows, width))
             # Sparse expert owners have significant 256-row GEMM padding.
             ctx.mask_padding = width == 2304 and rows <= 512 * e
-            _save_activation(z, prob, None, y, route if ctx.mask_padding else None)
+            z, raw, y = tex._mega_moe_train_fc1(
+                packed,
+                w1,
+                *args,
+                prob,
+                topk=plan.topk,
+                links=links,
+                mask_padding=ctx.mask_padding,
+            )
+            # Backward recomputes h from z; only save raw when the fused kernel fills it.
+            raw = raw if raw.numel() else None
             tex._mega_moe_train_linear(y, w2, *args, False, True, True, topk=plan.topk)
             state.handle.barrier(channel=2)
             out = tex.mega_moe_combine(slots)
         ctx.save_for_backward(
-            packed, z, y, prob, route, tiles, offsets, reduction_rows, links, *weights
+            packed, z, raw, y, prob, route, tiles, offsets, reduction_rows, links, *weights
         )
         ctx.plan, ctx.cap, ctx.experts = plan, cap, e
         return out
 
     @staticmethod
     def backward(ctx, dy):
-        x, z, y, prob, route, tiles, offsets, reduction_rows, links, *weights = ctx.saved_tensors
+        x, z, raw, y, prob, route, tiles, offsets, reduction_rows, links, *weights = (
+            ctx.saved_tensors
+        )
         # Saved-tensor hooks may restore a strided view of the packed links.
         if links is not None:
             links = links.contiguous()
@@ -155,7 +163,7 @@ class _Train(torch.autograd.Function):
                     dh,
                     z,
                     prob,
-                    None,
+                    raw,
                     dz,
                     dp,
                     width,

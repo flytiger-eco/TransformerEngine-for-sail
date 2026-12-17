@@ -15,7 +15,10 @@ struct MegaMoETrainArgs {
   const int *expert;
   const int *links;
   int *ready;
-  int tiles, k, n, rank, capacity, topk;
+  const float *prob;  // FC1 activation only: one probability per owner row.
+  float *raw;         // FC1 activation only: unweighted FP32 activation.
+  void *y;            // FC1 activation only: BF16 activation scaled by prob.
+  int tiles, k, n, rank, capacity, topk, mask_padding;
 };
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.
