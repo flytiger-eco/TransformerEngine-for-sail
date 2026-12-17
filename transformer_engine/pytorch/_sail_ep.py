@@ -41,12 +41,20 @@ def initialize(group, device):
             store = group.get_group_store()
             attempt = store.add(f"te/sail_ep/attempt/{group.rank()}", 1)
             keys = [f"te/sail_ep/status/{attempt}/{rank}" for rank in range(group.size())]
+            error = None
             try:
                 status = torch.empty(1, dtype=torch.int32, device=device)
-            except torch.OutOfMemoryError:
-                status = None
-            store.set(keys[group.rank()], b"0" if status is None else b"1")
-            if b"0" in store.multi_get(keys):
+                result = b"1"
+            except RuntimeError as exc:
+                error = exc
+                result = b"0" if isinstance(exc, torch.OutOfMemoryError) else b"error"
+            store.set(keys[group.rank()], result)
+            results = store.multi_get(keys)
+            if error is not None:
+                raise error
+            if b"error" in results:
+                raise RuntimeError("An EP rank failed to allocate the status buffer")
+            if b"0" in results:
                 raise torch.OutOfMemoryError("An EP rank could not allocate the status buffer")
             state.allocation_status = status
         with _collective_allocation(group, state.allocation_status):

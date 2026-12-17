@@ -328,28 +328,31 @@ def check_inplace(t, group, device):
         print("PASS in-place dispatch outputs, versions and gradients", flush=True)
 
 
-def check_initial_oom(args):
-    """Fail the first status allocation and disallow a second device allocation to vote."""
+def check_initial_failure(args, error_type):
+    """Fail the first status allocation and require the same error type on all ranks."""
     empty = torch.empty
-    injected = False
+    injected = None
     rank = args["ep_group"].rank()
 
     def fail(*shape, **kwargs):
         nonlocal injected
         if kwargs.get("device") == args["device"]:
-            if injected:
-                raise AssertionError("Allocated another CUDA tensor to report OOM")
+            if injected is not None:
+                raise AssertionError("Allocated another CUDA tensor to report the failure")
             if shape == (1,) and kwargs.get("dtype") == torch.int32:
-                injected = True
-                raise torch.OutOfMemoryError("initial status allocation")
+                injected = error_type("injected status buffer failure")
+                raise injected
         return empty(*shape, **kwargs)
 
     try:
         with patch.object(torch, "empty", fail if rank == 3 else empty):
             FusedMoETransport.try_create(**args)
-    except torch.OutOfMemoryError:
-        if injected != (rank == 3):
-            raise AssertionError("Unexpected source of initialization OOM")
+    except RuntimeError as exc:
+        # OutOfMemoryError is a RuntimeError, so require an exact match.
+        if exc.__class__ is not error_type or "status buffer" not in str(exc):
+            raise
+        if rank == 3 and exc is not injected:
+            raise AssertionError("Lost the original allocation error") from exc
         return
     raise AssertionError("Expected all ranks to reject the first initialization")
 
@@ -495,11 +498,12 @@ def main():
                     raise
             else:
                 raise AssertionError("Expected collective rejection of an invalid device")
-            check_initial_oom(args)
+            check_initial_failure(args, torch.OutOfMemoryError)
+            check_initial_failure(args, RuntimeError)
             with torch.inference_mode():
                 t = FusedMoETransport.try_create(**args)
             if group.rank() == 0:
-                print("PASS first status allocation OOM and retry", flush=True)
+                print("PASS status buffer OOM, RuntimeError and retry", flush=True)
         check_case(t, group, device, [2049] * 8, single_owner=True)
         check_case(t, group, device, [0, 65, 257, 513, 1025, 1537, 2047, 2048], single_owner=False)
         check_case(t, group, device, [8192] * 8, single_owner=False)
