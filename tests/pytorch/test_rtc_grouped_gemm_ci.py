@@ -1305,6 +1305,57 @@ def test_mega_moe_baseline_report(tmp_path, status):
         assert not (tmp_path / "comparison.md").exists()
 
 
+def test_k3_situ_replay_report(tmp_path):
+    """Report both SiTU sweeps without assigning SwiGLU timings to either path."""
+    qa = ROOT / "qa/L0_pytorch_mega_moe_rtc"
+    (case,) = (
+        line.split()
+        for line in (qa / "cases.txt").read_text().splitlines()
+        if line.startswith("8 synthetic ")
+    )
+    _, _, tag, name = case
+    (tmp_path / "cases.txt").write_text(f"{name} 8 {tag} situglu\n")
+    stages = ("fwd_l1", "fwd_l2", "dgrad_l2", "dgrad_l1", "wgrad_l2", "wgrad_l1")
+    rows, remainder = divmod(8 * 8192 * 16, 896)
+    loads = [rows + (i < remainder) for i in range(896)]
+    for arm, total in (("arithmetic", 10.0), ("head", 8.0)):
+        (tmp_path / arm).mkdir()
+        for sweep in (0, 1):
+            result = {
+                "tag": tag,
+                "world": 8,
+                "backend": "megamoe",
+                "activation": "situglu",
+                "lut": arm == "head",
+                "backward": True,
+                "autograd_node": "_TrainBackward",
+                "relative_l2": 0.0001,
+                "rows_per_global_expert": loads,
+                "median_ms": {"forward": total - 5, "backward": 5, "total": total},
+            }
+            if not sweep:
+                result["kernel_profile"] = {
+                    "steps": 3,
+                    "layers_per_step": 4,
+                    "mean_ms": dict.fromkeys(stages, 1.0),
+                    "kernels": dict.fromkeys(stages, ["nvte_mega_moe_fwd_pull"]),
+                }
+            path = tmp_path / arm / f"{name}-{sweep}.json"
+            path.write_text(json.dumps(result))
+    command = [sys.executable, str(qa / "compare.py"), str(tmp_path)]
+    subprocess.run(command, check=True, capture_output=True)
+    report = (tmp_path / "comparison.md").read_text()
+    assert f"| {name} | 8 | total | 10.000 | 8.000 | 1.250× |" in report
+    assert "SiTU arithmetic" in report and "SiTU lookup" in report
+    assert (tmp_path / f"stages-{name}.png").stat().st_size
+    path = tmp_path / "head" / f"{name}-1.json"
+    result = json.loads(path.read_text())
+    result["lut"] = False
+    path.write_text(json.dumps(result))
+    failure = subprocess.run(command, capture_output=True, text=True)
+    assert failure.returncode and "inconsistent SiTU EP8 replay" in failure.stderr
+
+
 def test_nexpand_required_on_designated_head_cases():
     tag = next(case for case in CASES if ",n_expand:4" in case)
     for api in ("ordinary", "grouped_tensor"):

@@ -29,30 +29,42 @@ comparison.add_argument(
 )
 args = parser.parse_args()
 out = args.out
-compatibility = runpy.run_path(str(Path(__file__).resolve().parents[2] / ".github/scripts/rtc_grouped_gemm_gate.py"))
-baseline = compatibility["load_baseline_metadata"](out, args.baseline_commit) if args.baseline_commit else None
-arms = ["head", "deepep"] if args.head_vs_deepep else ["base", "head", "deepep"]
+compatibility = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / ".github/scripts/rtc_grouped_gemm_gate.py")
+)
+baseline = (
+    compatibility["load_baseline_metadata"](out, args.baseline_commit)
+    if args.baseline_commit
+    else None
+)
+standard_arms = ["head", "deepep"] if args.head_vs_deepep else ["base", "head", "deepep"]
 failed = False
 charts = []
 columns = ["Case", "EP", "Stage"]
 titles = {"base": "MegaMoE baseline", "head": "MegaMoE PR", "deepep": "DeepEP + TE RTC GroupGEMM"}
 if baseline and baseline["status"] == "patched":
     titles["base"] += " (patched base)"
-columns.extend(titles[arm] + " (ms)" for arm in arms)
-if "base" in arms:
+columns.extend(titles[arm] + " (ms)" for arm in standard_arms)
+if "base" in standard_arms:
     columns.append("Baseline / PR")
 columns.append("DeepEP / PR")
 summary = ["| " + " | ".join(columns) + " |", "|---|---:|---|" + "---:|" * (len(columns) - 3)]
+situ_summary = []
 for line in (out / "cases.txt").read_text().splitlines():
-    name, world_text, tag = line.split()
+    name, world_text, tag, *mode = line.split()
     world = int(world_text)
+    if mode and (mode != ["situglu"] or world != 8 or tag != "kimi-k3-ep8-random-8192-s73"):
+        raise ValueError(f"Unknown replay mode for {name}")
+    situ = bool(mode)
+    arms = ["arithmetic", "head"] if situ else standard_arms
+    labels_by_arm = {"arithmetic": "SiTU arithmetic", "head": "SiTU lookup"} if situ else titles
     ratios = []
     runs = []
     for sweep in (0, 1):
         sweep_runs = {
             arm: json.loads((out / arm / f"{name}-{sweep}.json").read_text()) for arm in arms
         }
-        head, deepep = sweep_runs["head"], sweep_runs["deepep"]
+        head = sweep_runs["head"]
         for run in sweep_runs.values():
             if run["tag"] != tag or run["world"] != world or run["backward"] != head["backward"]:
                 raise ValueError("incompatible performance reports")
@@ -67,18 +79,53 @@ for line in (out / "cases.txt").read_text().splitlines():
                 raise ValueError(f"{name} {arm}: incompatible replay backend")
             if run.get("rows_per_global_expert") != head.get("rows_per_global_expert"):
                 raise ValueError(f"{name} {arm}: different expert loads")
+            if situ and (
+                run["activation"] != "situglu"
+                or run["lut"] != (arm == "head")
+                or run["autograd_node"] != "_TrainBackward"
+                or not run["backward"]
+                or len(run["rows_per_global_expert"]) != 896
+                or sum(run["rows_per_global_expert"]) != world * 8192 * 16
+                or (
+                    runs
+                    and run["rows_per_global_expert"] != runs[0]["head"]["rows_per_global_expert"]
+                )
+            ):
+                raise ValueError(f"{name} {arm}: inconsistent SiTU EP8 replay")
         runs.append(sweep_runs)
-        if "base" in sweep_runs:
-            ratios.append(head["median_ms"]["total"] / sweep_runs["base"]["median_ms"]["total"])
+        reference = "arithmetic" if situ else "base"
+        if reference in sweep_runs:
+            ratios.append(head["median_ms"]["total"] / sweep_runs[reference]["median_ms"]["total"])
     if ratios:
         ratio = statistics.median(ratios)
-        print(f"{name} (EP{world}) head/base step latency: {ratio:.3f}x (sweeps: {ratios})")
+        print(f"{name} (EP{world}) head/{reference} step latency: {ratio:.3f}x (sweeps: {ratios})")
         failed |= ratio > 1.05
+    if situ and not situ_summary:
+        situ_summary = [
+            "",
+            "#### Kimi K3 · BF16 SiTU-GLU · EP8",
+            "",
+            (
+                "8,192 tokens per rank, 896 experts, top-16, H=3,584, I=3,072, random seed 73. "
+                "Compare SiTU lookup with per-element SiTU on the same PR wheel. "
+                "Both paths are checked against PyTorch autograd. "
+                "The SwiGLU merge-base and DeepEP timings are excluded."
+            ),
+            "",
+            "| Case | EP | Stage | Arithmetic (ms) | Lookup (ms) | Arithmetic / lookup |",
+            "|---|---:|---|---:|---:|---:|",
+        ]
     for stage in ("forward", "backward", "total"):
         if stage == "backward" and not head["backward"]:
             continue
         times = {arm: statistics.median(s[arm]["median_ms"][stage] for s in runs) for arm in arms}
         values = " | ".join(f"{v:.3f}" for v in times.values())
+        if situ:
+            situ_summary.append(
+                f"| {name} | {world} | {stage} | {values} |"
+                f" {times['arithmetic']/times['head']:.3f}× |"
+            )
+            continue
         if "base" in times:
             values += f" | {times['base']/times['head']:.3f}×"
         summary.append(
@@ -89,14 +136,14 @@ for line in (out / "cases.txt").read_text().splitlines():
     profiles = {
         arm: runs[0][arm]["kernel_profile"] for arm in arms if "kernel_profile" in runs[0][arm]
     }
-    required = arms if args.baseline_commit else ("head", "deepep")
+    required = arms if args.baseline_commit or situ else ("head", "deepep")
     if any(arm not in profiles for arm in required):
         raise ValueError(f"{name}: missing stage profile for a required arm")
     if any((p["layers_per_step"], p["steps"]) != (4, 3) for p in profiles.values()):
         raise ValueError("incompatible kernel profiles")
-    deepep = runs[0]["deepep"]
-    expert_rows = deepep.get("rows_per_global_expert")
-    if expert_rows is None or any(expert_rows):
+    deepep = runs[0].get("deepep")
+    expert_rows = deepep.get("rows_per_global_expert") if deepep else None
+    if deepep and (expert_rows is None or any(expert_rows)):
         for key in keys if deepep["backward"] else keys[:2]:
             names = profiles["deepep"]["kernels"][key]
             if any(n.startswith("nvte_mega_moe_") for n in names) or not any(
@@ -109,12 +156,19 @@ for line in (out / "cases.txt").read_text().splitlines():
             "",
             f"#### {name} · EP{world}",
             "",
-            "| Kernel stage | " + " | ".join(titles[arm] + " (ms)" for arm in profiles) + " |",
+            "| Kernel stage | "
+            + " | ".join(labels_by_arm[arm] + " (ms)" for arm in profiles)
+            + " |",
             "|---|" + "---:|" * len(profiles),
         ]
     )
     stage_columns = []
-    colors = {"base": "slategray", "head": "steelblue", "deepep": "darkorange"}
+    colors = {
+        "base": "slategray",
+        "head": "steelblue",
+        "deepep": "darkorange",
+        "arithmetic": "slategray",
+    }
     spacing = 0.82 / len(profiles)
     for index, (arm, profile) in enumerate(profiles.items()):
         column = []
@@ -145,7 +199,7 @@ for line in (out / "cases.txt").read_text().splitlines():
                 ax.text(0, y, "in Dgrad L2", va="center", fontsize=8)
                 column.append("included in Dgrad L2")
             else:
-                if world == 16 and arm != "base":
+                if situ or (world == 16 and arm != "base"):
                     raise ValueError(
                         f"{name} {arm} {key}: missing measurable kernel stage: {names}"
                     )
@@ -164,11 +218,16 @@ for line in (out / "cases.txt").read_text().splitlines():
         ]
         charts += [
             "",
-            f"Baseline all-to-all observed on {counts[0]}/{world} forward ranks and "
-            f"{counts[1]}/{world} backward ranks. Total latency includes these collectives.",
+            (
+                f"Baseline all-to-all observed on {counts[0]}/{world} forward ranks and "
+                f"{counts[1]}/{world} backward ranks. Total latency includes these collectives."
+            ),
         ]
         if any(counts):
-            axis_label += "\nBaseline all-to-all is measured in whole-layer latency and excluded from these bars."
+            axis_label += (
+                "\nBaseline all-to-all is measured in whole-layer latency and excluded from these"
+                " bars."
+            )
     deep_ops = (
         "dispatch + FC1",
         "FC2 + combine",
@@ -183,7 +242,7 @@ for line in (out / "cases.txt").read_text().splitlines():
     ax.set_xlabel(axis_label)
     fig.suptitle(f"{name}  ·  EP{world}")
     ax.legend(
-        handles=[Patch(color=colors[arm], label=titles[arm]) for arm in profiles],
+        handles=[Patch(color=colors[arm], label=labels_by_arm[arm]) for arm in profiles],
         loc="lower center",
         bbox_to_anchor=(0.5, 1.0),
         ncols=len(profiles),
@@ -210,12 +269,14 @@ if args.baseline_commit:
     summary.extend(
         [
             "",
-            f"MegaMoE baseline uses merge-base `{args.baseline_commit}`. "
-            "Ratios divide the named reference latency by the PR latency.",
+            (
+                f"MegaMoE baseline uses merge-base `{args.baseline_commit}`. "
+                "Ratios divide the named reference latency by the PR latency."
+            ),
             compatibility["baseline_description"](baseline),
         ]
     )
-report = "\n".join(summary + charts) + "\n"
+report = "\n".join(summary + situ_summary + charts) + "\n"
 print(report)
 (out / "comparison.md").write_text(report)
 sys.exit(int(failed and os.getenv("MEGA_MOE_CI_POLICY", "enforced") != "advisory"))

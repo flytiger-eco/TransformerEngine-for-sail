@@ -383,6 +383,38 @@ PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" OMP_NUM_THREADS=1 \
   benchmarks/gemm/benchmark_mega_moe_ep8_training.py --include-recompute --profile
 ```
 
+## Kimi K3 random EP8 training replay
+
+The single-node MegaMoE replay workflow includes `Kimi-K3-SiTU-random-8K`.
+Each of eight ranks has 8,192 tokens and 112 of the 896 experts. The layer uses
+H=3,584, I=3,072 and BF16 projections with `activation="situglu"`. Seed 73
+determines the random top-16 routes and normalized FP32 sigmoid weights.
+The replay generates its inputs locally and requires no capture or checkpoint.
+
+With the PR wheel installed on eight M890 PPUs, run from the repository root
+using the same SDK and PCCL environment as the replay workflow.
+
+```bash
+src=$PWD
+out=$(mktemp -d)
+(
+  cd "$out"
+  python -m torch.distributed.run --standalone --nproc-per-node=8 \
+    "$src/qa/L0_pytorch_mega_moe_rtc/replay_k3.py" "$out" \
+    Kimi-K3-SiTU-random-8K kimi-k3-ep8-random-8192-s73
+)
+```
+
+Both runs use the same wheel. The first sweep times per-element SiTU followed
+by the shared-memory lookup, and the second reverses the order. Each run checks
+the output and the gradients of inputs, routing weights and both expert
+projections against PyTorch autograd. After four warmups, each of 12 samples
+uses the maximum latency across ranks. The report takes the median of the two
+sweep medians for each stage and plots the first sweep's kernel profiles.
+The regression check compares the median paired lookup/arithmetic step ratio
+with 1.05. The separate SiTU table keeps the comparison independent of the
+SwiGLU captures and DeepEP.
+
 ## Capturing and replaying a distributed MegaMoE call
 
 Enable `NVTE_MOE_CAPTURE_TAG=routes` for eager capture. Each source rank emits
