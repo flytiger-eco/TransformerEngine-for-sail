@@ -13,7 +13,7 @@ import torch.distributed._symmetric_memory as symm
 import triton
 import triton.language as tl
 
-from ._mega_moe_peer import _workspace
+from ._mega_moe_peer import _collective_allocation, _workspace
 
 
 _MAX_LOCAL_EXPERTS = 48
@@ -30,7 +30,7 @@ def _count_blocks(
     bins = tl.arange(0, BINS)
     counts = tl.histogram(tl.where(valid, value, 0), BINS)
     counts -= tl.where(bins == 0, tl.sum((~valid).to(tl.int32), 0), 0)
-    row = hist + block * (BINS + 2)
+    row = hist + block.to(tl.int64) * (BINS + 2)
     tl.store(row + bins, counts)
     tl.store(row + BINS, tl.sum(((value != -1) & ~valid).to(tl.int32), 0))
     tl.store(row + (BINS + 1), tl.sum(((value == -1) & (slot < slots)).to(tl.int32), 0))
@@ -253,28 +253,17 @@ class _Scratch:
         # A rank that fails to allocate must still reach its peers before rendezvous.
         if failed is None:
             failed = torch.empty(1, dtype=torch.int32, device=device)
-        failed.zero_()
-        error = None
-        try:
+        with _collective_allocation(group, failed):
             self.storage = symm.empty(count, device=device, dtype=torch.int64)
-        except RuntimeError as exc:
-            error = exc
-            failed.fill_(2 if isinstance(exc, torch.OutOfMemoryError) else 1)
-        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
-        status = failed.item()
-        if status:
-            if error is not None:
-                raise error
-            if status == 2:
-                raise torch.OutOfMemoryError("A peer could not allocate the MegaMoE route buffer")
-            raise RuntimeError("A peer could not allocate the MegaMoE route buffer")
         self.handle = symm.rendezvous(self.storage, group)
-        self.peers = [
-            self.handle.get_buffer(rank, self.storage.shape, self.storage.dtype)
-            for rank in range(group.size())
-        ]
-        self.grad_peers = [p.view(torch.float32) for p in self.peers]
-        self.done = torch.cuda.Event()
+        # Publish the mapping only if every rank obtained all of its views.
+        with _collective_allocation(group, failed), torch.inference_mode(False):
+            self.peers = [
+                self.handle.get_buffer(rank, self.storage.shape, self.storage.dtype)
+                for rank in range(group.size())
+            ]
+            self.grad_peers = [p.view(torch.float32) for p in self.peers]
+            self.done = torch.cuda.Event()
 
 
 def _scratch(group, device, count):

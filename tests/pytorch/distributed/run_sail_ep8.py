@@ -181,6 +181,96 @@ def check_streams(t, group, device):
         print("PASS alternating dispatch streams and routes", flush=True)
 
 
+@torch.no_grad()
+def check_cross_stream_combine(t, group, device):
+    """Release the last token and route references while the peer push is in flight."""
+    rank = group.rank()
+    source, consumer = (torch.cuda.Stream(device=device) for _ in range(2))
+    x = torch.arange(2048, device=device).remainder(127).bfloat16()[:, None].repeat(1, 2048)
+    x[:, 0] = rank
+    mask = torch.zeros((len(x), 256), dtype=torch.bool, device=device)
+    mask[:, 32 * ((rank + 1) % 8)] = True
+    scores = mask.float()
+    caller = torch.cuda.current_stream(device)
+    source.wait_stream(caller)
+    with torch.cuda.stream(source):
+        batch = t.try_dispatch(x, routing_map=mask, probs=scores)
+        allocations = [(v.nbytes, v.data_ptr()) for v in (batch.handle.context[0], batch.tokens)]
+    # Keep the push pending long enough to try recycling storage on source.
+    scratch = torch.empty((8192, 2048), dtype=x.dtype, device=device)
+    transfer = t._backend.transfer
+
+    def delayed_push(*args):
+        for _ in range(64):
+            scratch.zero_()
+        return transfer(*args)
+
+    consumer.wait_stream(source)
+    consumer.wait_stream(caller)
+    with torch.cuda.stream(consumer), patch.object(t._backend, "transfer", delayed_push):
+        result = t.combine(batch.tokens, handle=batch.handle)
+    del batch
+    if consumer.query():
+        raise AssertionError("Cross-stream lifetime test did not exercise a pending push")
+    # Raw allocation applies pressure without overwriting a live routing key,
+    # even when deterministic mode initializes empty tensor storage.
+    blocks = []
+    try:
+        for size, ptr in allocations * 4:
+            block = torch.cuda.caching_allocator_alloc(size, device=device, stream=source)
+            blocks.append(block)
+            if block == ptr and not consumer.query():
+                raise AssertionError("Storage reused before cross-stream combine completed")
+    finally:
+        for block in blocks:
+            torch.cuda.caching_allocator_delete(block)
+    caller.wait_stream(consumer)
+    check_bits("cross-stream combine", result, x)
+    if rank == 0:
+        print("PASS cross-stream combine lifetime", flush=True)
+
+
+def offset_rows(x, offset):
+    """Make a contiguous BF16 view with a specified byte offset modulo 512."""
+    storage = x.new_empty(x.numel() + 256)
+    start = (offset - storage.data_ptr()) % 512 // x.element_size()
+    return storage[start : start + x.numel()].view_as(x).copy_(x.detach())
+
+
+def check_bulk_alignment(t, group, device):
+    """Exercise both bulk push inputs and verify the aligned path needs no copy."""
+    rank = group.rank()
+    x = torch.full((2048, 2048), rank + 1, dtype=torch.bfloat16, device=device, requires_grad=True)
+    mask = torch.zeros((len(x), 256), dtype=torch.bool, device=device)
+    mask[:, 32 * ((rank + 1) % 8)] = True
+    expected = torch.full_like(x, (rank + 1) % 8 + 1)
+    move = t._backend.tex.sail_ep8_move
+    pushes = []
+
+    def observe(data, route, peers, owner, cap, pull, links):
+        if any(v.data_ptr() % 512 for v in (data, *peers)):
+            raise AssertionError("Unaligned bulk transfer")
+        if not pull:
+            pushes.append(data.data_ptr())
+        return move(data, route, peers, owner, cap, pull, links)
+
+    with patch.object(t._backend.tex, "sail_ep8_move", observe):
+        for offset in (0, 16, 256, 2):
+            batch = t.try_dispatch(x, routing_map=mask, probs=mask.float())
+            rows = offset_rows(x, offset).requires_grad_()
+            pushes.clear()
+            result = t.combine(rows, handle=batch.handle)
+            (grad,) = torch.autograd.grad(result, rows, x.detach())
+            (dx,) = torch.autograd.grad(batch.tokens, x, rows.detach())
+            if len(pushes) != 2 or (not offset and pushes != [rows.data_ptr()] * 2):
+                raise AssertionError("Expected two pushes and no copy for aligned inputs")
+            check_bits("offset combine", result, expected)
+            check_bits("combine backward", grad, torch.full_like(x, (rank - 1) % 8 + 1))
+            check_bits("offset dispatch backward", dx, expected)
+    if rank == 0:
+        print("PASS aligned and offset bulk transfers", flush=True)
+
+
 def check_missing_grads(t, group, device):
     """A missing gradient must clear its slots, even on ranks with a frozen router."""
     rank = group.rank()
@@ -279,7 +369,8 @@ def check_allocation_failures(t, group, device):
             nonlocal injected
             if method == "new_empty" and args[0].dtype != torch.bfloat16:
                 return original(*args, **kwargs)
-            if dtype is not None and kwargs.get("dtype") != dtype:
+            actual_dtype = args[0].dtype if method == "copy_" else kwargs.get("dtype")
+            if dtype is not None and actual_dtype != dtype:
                 return original(*args, **kwargs)
             injected = True
             raise torch.OutOfMemoryError("injected on rank 3")
@@ -316,7 +407,12 @@ def check_allocation_failures(t, group, device):
     batch = dispatch()
     reject(torch, "zeros", lambda: torch.autograd.grad(batch.tokens.sum(), x), torch.float32)
     batch = dispatch()
-    check_bits("recovery", combine(), 8 * x)
+    shifted = offset_rows(batch.tokens, 16)
+    reject(torch.Tensor, "copy_", lambda: t.combine(shifted, handle=batch.handle), torch.bfloat16)
+    reject(
+        torch.Tensor, "copy_", lambda: torch.autograd.grad(batch.tokens, x, shifted), torch.bfloat16
+    )
+    check_bits("recovery", t.combine(shifted, handle=batch.handle), 8 * x)
     if group.rank() == 0:
         print("PASS collective OOM and recovery", flush=True)
 
@@ -343,6 +439,12 @@ def check_rejections(t, group, device):
     with torch.set_grad_enabled(not bad):
         rejected(RuntimeError, t.try_dispatch, x, **batch)
     rejected(RuntimeError, t.try_dispatch, x.float() if bad else x, **batch)
+    nested = (
+        torch.nested.nested_tensor([[1.0], [1.0, 2.0]], dtype=x.dtype, device=device)
+        if bad
+        else None
+    )
+    rejected(RuntimeError, t.try_dispatch, x, routing_map=mask, probs=nested if bad else scores)
     if bad:
         mask[0, 1] = True
     rejected(ValueError, t.try_dispatch, x, **batch)
@@ -350,6 +452,7 @@ def check_rejections(t, group, device):
     first = t.try_dispatch(x, **batch)
     second = t.try_dispatch(x, **batch)
     packed, plan = first.tokens, first.handle
+    rejected(ValueError, t.combine, nested if bad else packed, handle=plan)
     rejected(ValueError, t.combine, packed.float() if bad else packed, handle=plan)
     rejected(ValueError, t.combine, packed.detach() if bad else packed, handle=plan)
     rejected(ValueError, t.combine, packed, handle=second.handle if bad else plan)
@@ -383,8 +486,18 @@ def main():
         with patch.dict(os.environ, NVTE_MOE_FUSED_TRANSPORT="1"):
             if FusedMoETransport.try_create(**args, mode="0") is not TransportFallback.DISABLED:
                 raise AssertionError("Explicit disable must override the environment")
+            try:
+                FusedMoETransport.try_create(
+                    **{**args, "device": "cuda:invalid" if group.rank() == 3 else device}
+                )
+            except RuntimeError as exc:
+                if "intra-node" not in str(exc):
+                    raise
+            else:
+                raise AssertionError("Expected collective rejection of an invalid device")
             check_initial_oom(args)
-            t = FusedMoETransport.try_create(**args)
+            with torch.inference_mode():
+                t = FusedMoETransport.try_create(**args)
             if group.rank() == 0:
                 print("PASS first status allocation OOM and retry", flush=True)
         check_case(t, group, device, [2049] * 8, single_owner=True)
@@ -393,19 +506,23 @@ def main():
         restored = set()
 
         def unpack(value):
-            if value.ndim == 1 and value.dtype in (torch.int32, torch.int64):
-                restored.add(value.dtype)
-                return torch.stack((value, value), dim=-1)[:, 0]
+            if value.dtype in (torch.int32, torch.int64):
+                restored.add((value.ndim, value.dtype))
+                if group.rank() == 3:
+                    return torch._neg_view(-value)
+                return torch.stack((value, value), dim=-1)[..., 0]
             return value
 
         with torch.autograd.graph.saved_tensors_hooks(lambda x: x.detach(), unpack):
             check_weighted_identity(t, group, device)
-        if restored != {torch.int32, torch.int64}:
-            raise AssertionError("Expected strided route and link metadata")
+        if restored != {(1, torch.int32), (1, torch.int64), (2, torch.int32)}:
+            raise AssertionError("Expected restored routes, links and expert IDs")
         check_score_grad(device)
         check_rejections(t, group, device)
         check_allocation_failures(t, group, device)
         check_streams(t, group, device)
+        check_cross_stream_combine(t, group, device)
+        check_bulk_alignment(t, group, device)
         check_missing_grads(t, group, device)
         check_inplace(t, group, device)
     finally:

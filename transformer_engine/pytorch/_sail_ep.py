@@ -4,7 +4,7 @@
 
 """Compact routing and autograd for the SAIL BF16 EP8 transport."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from ._fused_moe_transport import _BULK_ALIGNMENT, _bulk_rows, _empty_rows, _record_stream
 from ._mega_moe_peer import _collective_allocation, _workspace
 from ._mega_moe_train_route import (
     TrainingRoute,
@@ -21,7 +22,6 @@ from ._mega_moe_train_route import (
     _push_grad,
     _scan_blocks,
     _scratch,
-    stage_source,
 )
 
 _WORLD, _LOCAL, _TOPK = 8, 32, 8
@@ -56,8 +56,10 @@ def initialize(group, device):
                     return torch.empty(shape, device=device, dtype=torch.int32)
 
                 state.sail_vote_stream = torch.cuda.Stream(device=device)
+                headers = reserve(_WORLD + 1, _BINS + 8)
                 state.sail_planner = (
-                    reserve(_WORLD + 1, _BINS + 8),
+                    headers[-1],
+                    headers[:-1].view(-1),
                     reserve(_WORLD * _LOCAL),
                     reserve(_WORLD + 4 + _LOCAL),
                 )
@@ -114,6 +116,7 @@ def _local_routes(x, scores, mask, grad, header):
     route_ids = torch.full((tokens, _TOPK), -1, **kwargs)
     probs = scores.new_empty((tokens, _TOPK))
     if tokens:
+        scores = scores.resolve_neg()
         _select[(tokens,)](mask, scores, route_ids, probs, *mask.stride(), *scores.stride())
     slots = route_ids.numel()
     blocks = max(1, triton.cdiv(slots, _BLOCK))
@@ -144,12 +147,11 @@ def _local_routes(x, scores, mask, grad, header):
     return route_ids, probs, blocks, prefix
 
 
-def _prepare(x, scores, mask, group, device, grad, valid, state):
+def _prepare(x, scores, mask, group, device, grad, valid, state, stream):
     """Include local allocation failures in the existing header gather."""
     rank = group.rank()
     kwargs = {"device": device, "dtype": torch.int32}
-    headers, bases, summary = state.sail_planner
-    header, reports = headers[-1], headers[:-1]
+    header, reports, bases, summary = state.sail_planner
     routes = None
     try:
         if valid:
@@ -158,10 +160,12 @@ def _prepare(x, scores, mask, group, device, grad, valid, state):
             header.zero_()
     except torch.OutOfMemoryError:
         header.fill_(-1)
-    dist.all_gather_into_tensor(reports.view(-1), header, group=group)
+    except RuntimeError:
+        header.zero_()
+    dist.all_gather_into_tensor(reports, header, group=group)
     # The previous push may still be reading bases on another stream.
     if state.done is not None:
-        torch.cuda.current_stream(device).wait_event(state.done)
+        stream.wait_event(state.done)
     _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
@@ -183,12 +187,13 @@ def _prepare(x, scores, mask, group, device, grad, valid, state):
         route = torch.empty(rows, device=device, dtype=torch.int64)
         packed_prob = torch.empty(rows, device=device, dtype=torch.float32)
         links = torch.empty(rows, **kwargs)
-        packed = x.new_empty((rows, x.shape[1]))
+        packed = _empty_rows(x, rows)
     scratch = _scratch(group, device, max(2 * max(host[:_WORLD]), cap * _TOPK // 2))
-    peers = state.buffers(group, ((1 + _TOPK) * cap, 2048), x)
+    peers = state.buffers(group, ((1 + _TOPK) * cap, 2048), x, alignment=_BULK_ALIGNMENT)
     scratch.handle.barrier(channel=0)
     # Dispatch only pulls source tokens. Clear missing slots just before the push.
-    stage_source(peers[rank], x, cap, _TOPK, False)
+    _record_stream(x, stream)
+    peers[rank][:tokens].copy_(x)
     if slots:
         _push[(blocks,)](
             route_ids,
@@ -211,7 +216,7 @@ def _prepare(x, scores, mask, group, device, grad, valid, state):
         _unpack_compact[(triton.cdiv(rows, _BLOCK),)](
             scratch.peers[rank], route, packed_prob, links, rows, _BLOCK
         )
-    scratch.done.record(torch.cuda.current_stream(device))
+    scratch.done.record(stream)
     plan = TrainingRoute(group, cap, tokens, _TOPK, bool(dropped), bool(any_dropped))
     transfer(packed, route, peers, plan, True, links)
     return packed, counts, packed_prob, route, plan, links, route_ids
@@ -226,7 +231,9 @@ def owner_to_source(data, route, plan, out, dp=None, ids=None, ds=None):
     """Return rows to source slots and reduce them in expert order."""
     state = _workspace(plan.group)
     with state.lock:
-        peers = state.buffers(plan.group, ((1 + plan.topk) * plan.cap, data.shape[1]), data)
+        peers = state.buffers(
+            plan.group, ((1 + plan.topk) * plan.cap, data.shape[1]), data, alignment=_BULK_ALIGNMENT
+        )
         state.handle.barrier(channel=0)
         local = peers[plan.group.rank()]
         slots = local[plan.cap : plan.cap + plan.tokens * plan.topk].view(
@@ -242,12 +249,12 @@ def owner_to_source(data, route, plan, out, dp=None, ids=None, ds=None):
         # token. Return them in the same exchange, even for a frozen router.
         if dp is not None and route.numel():
             _push_grad[(triton.cdiv(route.numel(), _BLOCK),)](
-                route, dp, tuple(peer.view(torch.float32) for peer in peers), route.numel(), _BLOCK
+                route, dp, state.score_views, route.numel(), _BLOCK
             )
         state.handle.barrier(channel=2)
         result = tex.sail_ep8_reduce(slots, out)
         if ds is not None:
-            values = local.view(torch.float32).view(-1)[: plan.tokens * plan.topk]
+            values = state.score_views[plan.group.rank()][: plan.tokens * plan.topk]
             _score_grad(ids, values, ds)
         state.done.record(torch.cuda.current_stream(data.device))
     return result
@@ -275,6 +282,17 @@ def _score_grad(ids, slots, out=None):
     return out
 
 
+def _restore(tensor, stream, *, recorded_by_move=False):
+    """Materialize saved metadata before raw pointer access."""
+    if not tensor.is_neg() and tensor.is_contiguous():
+        # move records the original storage for contiguous routes and links.
+        if not recorded_by_move:
+            tensor.record_stream(stream)
+        return tensor
+    _record_stream(tensor, stream)
+    return tensor.resolve_neg().contiguous()
+
+
 class Dispatch(torch.autograd.Function):
     """Connect packed rows and weights to the original tokens and router."""
 
@@ -298,20 +316,18 @@ class Dispatch(torch.autograd.Function):
                 plan.group, state.allocation_status, stream=state.sail_vote_stream
             ):
                 route, ids = ctx.saved_tensors
-                route, ids = route.contiguous(), ids.contiguous()
+                stream = torch.cuda.current_stream(route.device)
+                route, ids = _restore(route, stream, recorded_by_move=True), _restore(ids, stream)
                 # All owners must push both gradients, including unused outputs.
                 if dx is None:
                     dx = torch.zeros(
                         (route.numel(), 2048), dtype=torch.bfloat16, device=route.device
                     )
-                else:
-                    dx = dx.contiguous()
-                    if dx.data_ptr() % 16:
-                        dx = dx.clone()
+                dx = _bulk_rows(dx)
                 if dp is None:
                     dp = torch.zeros(route.numel(), dtype=torch.float32, device=route.device)
                 else:
-                    dp = dp.contiguous()
+                    dp = _restore(dp, stream)
                 result = dx.new_empty((plan.tokens, 2048))
                 ds = dp.new_zeros((plan.tokens, 256)) if ctx.needs_input_grad[1] else None
             owner_to_source(dx, route, plan, result, dp, ids, ds)
@@ -340,14 +356,20 @@ class Combine(torch.autograd.Function):
                 plan.group, state.allocation_status, stream=state.sail_vote_stream
             ):
                 route, links = ctx.saved_tensors
-                route, links = route.contiguous(), links.contiguous()
-                grad = dy.new_empty((route.numel(), dy.shape[1]))
-            peers = state.buffers(plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy)
+                stream = torch.cuda.current_stream(dy.device)
+                _record_stream(dy, stream)
+                route, links = _restore(route, stream, recorded_by_move=True), _restore(
+                    links, stream, recorded_by_move=True
+                )
+                grad = _empty_rows(dy, route.numel())
+            peers = state.buffers(
+                plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy, alignment=_BULK_ALIGNMENT
+            )
             state.handle.barrier(channel=0)
-            stage_source(peers[plan.group.rank()], dy, plan.cap, plan.topk, False)
+            peers[plan.group.rank()][: plan.tokens].copy_(dy)
             state.handle.barrier(channel=1)
             transfer(grad, route, peers, plan, True, links)
-            state.done.record(torch.cuda.current_stream(dy.device))
+            state.done.record(stream)
         return grad, None, None, None, None
 
 
@@ -356,12 +378,14 @@ def _select(mask, scores, ids, probs, m0, m1, s0, s1):
     # One program per token. Slot order controls the BF16 reduction order.
     token = tl.program_id(0).to(tl.int64)
     expert = 255 - tl.arange(0, 256)
-    selected = tl.load(mask + token * m0 + expert * m1).to(tl.int32)
+    # A legal transposed view may have a column stride larger than INT_MAX / 255.
+    column = expert.to(tl.int64)
+    selected = tl.load(mask + token * m0 + column * m1).to(tl.int32)
     slot = tl.cumsum(selected, 0) - 1
     valid = (selected != 0) & (slot < 8)
     # Send an invalid ID to the collective validator for an overfull mask.
     index = tl.where(tl.sum(selected, 0) > 8, 256, expert)
-    value = tl.load(scores + token * s0 + expert * s1, valid, 0.0)
+    value = tl.load(scores + token * s0 + column * s1, valid, 0.0)
     tl.store(ids + token * 8 + slot, index, valid)
     tl.store(probs + token * 8 + slot, value, valid)
 
@@ -371,7 +395,10 @@ def dispatch(x, scores, mask, group, device):
     if group.size() != _WORLD:
         raise RuntimeError(_REJECT)
     valid = (
-        all(isinstance(t, torch.Tensor) and t.layout == torch.strided for t in (x, scores, mask))
+        all(
+            isinstance(t, torch.Tensor) and t.layout == torch.strided and not t.is_nested
+            for t in (x, scores, mask)
+        )
         and x.ndim == 2
         and x.size(1) == 2048
         and x.dtype == torch.bfloat16
@@ -384,10 +411,13 @@ def dispatch(x, scores, mask, group, device):
     )
     grad = valid and torch.is_grad_enabled() and (x.requires_grad or scores.requires_grad)
     state = _workspace(group)
-    with torch.no_grad(), state.lock:
+    # Persistent scratch and handle metadata can outlive an inference-mode call.
+    outer = torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
+    with outer, torch.no_grad(), state.lock:
+        stream = torch.cuda.current_stream(device)
         packed, counts, local_prob, route, plan, links, ids = _prepare(
-            x, scores, mask, group, device, grad, valid, state
+            x, scores, mask, group, device, grad, valid, state, stream
         )
-        state.done.record(torch.cuda.current_stream(device))
+        state.done.record(stream)
     packed, pp = Dispatch.apply(x, scores, packed, local_prob, route, plan, ids)
     return packed, counts, pp, (route, plan, links)

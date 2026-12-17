@@ -156,8 +156,9 @@ The wheel includes the kernels. This API needs no Megatron or NCCL EP bootstrap.
 Set :envvar:`NVTE_MOE_FUSED_TRANSPORT` to ``1`` on all ranks to enable dispatch
 and combine for callers of this API. Existing dispatchers stay unchanged.
 Use one process per SAIL PPU on one host. All eight devices must have peer access.
-Version 2 requires a build with SAIL intrinsics for ``sm_89``, an NCCL group,
-PyTorch CUDA symmetric memory and Triton. Set the current device on each rank.
+Version 2 requires SAIL devices with a ``ZW-`` name, a build with SAIL intrinsics
+for ``sm_89``, an NCCL group with ``get_group_store``, PyTorch CUDA symmetric memory
+and Triton. Set the current device on each rank.
 
 .. code-block:: python
 
@@ -185,6 +186,13 @@ selects rows. A selected row keeps its activation even if its weight is zero,
 so the expert output contributes to the weight gradient. Clear padding bits
 in the routing map before dispatch. This API does not infer padding from
 zero weights or reserve expert rows for padding. Omitted routes contribute zero.
+
+When switching streams, make the consumer stream wait for the producer before
+using its tensors. The transport records stream usage for storage managed by
+the PyTorch CUDA caching allocator. Keep externally owned storage alive until
+the consumer stream finishes. Contiguous BF16 expert rows with 512-byte
+aligned addresses avoid a staging copy. The transport copies other layouts
+as needed.
 
 Apply weights once. Combine sums BF16 rows in descending expert order in FP32,
 then rounds once to BF16. Use each handle once on the same transport.

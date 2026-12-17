@@ -7,7 +7,7 @@
 import socket
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from weakref import WeakKeyDictionary, finalize
 
@@ -70,7 +70,7 @@ class _Workspace:
         if self.done is not None:
             self.done.synchronize()
 
-    def buffers(self, group, shape, x):
+    def buffers(self, group, shape, x, *, alignment=None):
         nbytes = shape[0] * shape[1] * x.element_size()
         if self.storage is None or self.storage.numel() < nbytes:
             # Local and remote kernels may still use the old mapping. Each rank
@@ -78,20 +78,44 @@ class _Workspace:
             # Keep both old storage and handle alive until all peers arrive.
             self.wait_for_completion()
             if self.allocation_status is None:
-                self.allocation_status = torch.empty(1, device=x.device, dtype=torch.int32)
+                with torch.inference_mode(False):
+                    self.allocation_status = torch.empty(1, device=x.device, dtype=torch.int32)
             with _collective_allocation(group, self.allocation_status):
                 storage = symm.empty(nbytes, device=x.device, dtype=torch.uint8)
+                done = torch.cuda.Event()
             handle = symm.rendezvous(storage, group)
             self.storage, self.handle = storage, handle
             self.peer_views = None
-            self.done = torch.cuda.Event()
+            self.done = done
         else:
             torch.cuda.current_stream(x.device).wait_event(self.done)
-        key = (shape, x.dtype)
+        if alignment:
+            # Validate the whole mapping once. Smaller batches use a prefix.
+            shape = (self.storage.numel() // (shape[1] * x.element_size()), shape[1])
+        key = (shape, x.dtype, alignment)
         if self.peer_views is None or self.peer_views[0] != key:
-            views = [self.handle.get_buffer(rank, shape, x.dtype) for rank in range(group.size())]
-            self.peer_views = key, views
+            # Reject a bad mapping on all ranks before any peer barrier. Cache
+            # only validated views. Ordinary peer transport needs no extra vote.
+            guard = (
+                _collective_allocation(group, self.allocation_status)
+                if alignment
+                else nullcontext()
+            )
+            with guard, torch.inference_mode(False):
+                views = [
+                    self.handle.get_buffer(rank, shape, x.dtype) for rank in range(group.size())
+                ]
+                if alignment and any(v.data_ptr() % alignment for v in views):
+                    raise RuntimeError("Misaligned SAIL EP8 peer buffer")
+                # EP8 returns FP32 scores in the staging area of the same mapping.
+                scores = tuple(v.view(torch.float32).view(-1) for v in views) if alignment else None
+            self.peer_views = key, views, scores
         return self.peer_views[1]
+
+    @property
+    def score_views(self):
+        """Return the FP32 aliases of the current aligned peer buffers."""
+        return self.peer_views[2]
 
 
 _workspaces = WeakKeyDictionary()

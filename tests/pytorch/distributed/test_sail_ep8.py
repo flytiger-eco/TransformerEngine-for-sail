@@ -24,6 +24,12 @@ def test_sail_ep8():
     ):
         pytest.skip("SAIL EP8 is unavailable on this build or device")
     if not all(
+        torch.cuda.get_device_capability(i) == (8, 9)
+        and torch.cuda.get_device_name(i).startswith("ZW-")
+        for i in range(8)
+    ):
+        pytest.skip("SAIL EP8 requires eight supported PPUs")
+    if not all(
         torch.cuda.can_device_access_peer(i, j) for i in range(8) for j in range(8) if i != j
     ):
         pytest.skip("SAIL EP8 requires full peer access")

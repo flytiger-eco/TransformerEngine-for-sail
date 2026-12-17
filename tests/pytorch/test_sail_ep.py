@@ -64,6 +64,22 @@ def test_invalid_mode(create, monkeypatch, mode):
         create(mode=mode)
 
 
+def test_reject_non_sail_sm89(monkeypatch):
+    """An sm_89 target alone does not identify a SAIL device."""
+    import transformer_engine_torch as tex
+
+    monkeypatch.setattr(tex, "sail_ep8_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    name = Mock(return_value="NVIDIA Ada")
+    monkeypatch.setattr(torch.cuda, "get_device_name", name)
+    kwargs = dict(num_experts=256, top_k=8, hidden_size=2048, dtype=torch.bfloat16, ep_size=8)
+    assert not FusedMoETransport.is_supported(device="cuda", **kwargs)
+    name.assert_called_once()
+    assert not FusedMoETransport.is_supported(device="cuda:invalid", **kwargs)
+
+
 def test_unsupported_peer(create, monkeypatch):
     def unsupported(config, supported):
         assert supported

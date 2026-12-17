@@ -184,6 +184,7 @@ def main():
         parser.error("Expected nonnegative warmup and positive pair count")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
+    torch.use_deterministic_algorithms(True, warn_only=False)
     dist.init_process_group("nccl")
     try:
         transport = FusedMoETransport.try_create(

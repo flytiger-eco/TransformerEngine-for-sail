@@ -8,6 +8,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 
 #include "transformer_engine/sail_ep.h"
@@ -22,7 +23,7 @@ template <bool Pull>
 __global__ void move_rows(Peers peers, uint16_t* data, const int64_t* route, const int* links,
                           int rows, int rank, int cap) {
   constexpr int width = 2048, kSegments = width / 256;
-  const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const int first_link = Pull && links ? links[row] : 0;
   if (first_link < 0) return;
@@ -103,8 +104,18 @@ extern "C" cudaError_t nvte_sail_ep8_move(void* const* addresses, void* data, co
                                           const int32_t* links, int rows, int rank, int cap,
                                           int pull, cudaStream_t stream) {
   if (rows == 0) return cudaSuccess;
+  if (rows < 0 || rank < 0 || rank >= 8 || cap <= 0 || cap > INT_MAX / 8 ||
+      (pull != 0 && pull != 1) || !addresses || !data || !route ||
+      reinterpret_cast<uintptr_t>(data) % NVTE_SAIL_EP8_ALIGNMENT ||
+      reinterpret_cast<uintptr_t>(route) % alignof(int64_t) ||
+      (pull && reinterpret_cast<uintptr_t>(links) % alignof(int32_t)))
+    return cudaErrorInvalidValue;
   Peers peers;
-  for (int r = 0; r < 8; ++r) peers.buffers[r] = static_cast<uint16_t*>(addresses[r]);
+  for (int r = 0; r < 8; ++r) {
+    if (!addresses[r] || reinterpret_cast<uintptr_t>(addresses[r]) % NVTE_SAIL_EP8_ALIGNMENT)
+      return cudaErrorInvalidValue;
+    peers.buffers[r] = static_cast<uint16_t*>(addresses[r]);
+  }
   dim3 block(256), grid((static_cast<unsigned>(rows) + 7) / 8);
   if (pull) {
     move_rows<true><<<grid, block, 0, stream>>>(peers, static_cast<uint16_t*>(data), route, links,
@@ -119,7 +130,9 @@ extern "C" cudaError_t nvte_sail_ep8_move(void* const* addresses, void* data, co
 extern "C" cudaError_t nvte_sail_ep8_reduce(const void* slots, void* output, int64_t tokens,
                                             cudaStream_t stream) {
   if (tokens == 0) return cudaSuccess;
-  if ((reinterpret_cast<uintptr_t>(slots) | reinterpret_cast<uintptr_t>(output)) & 7)
+  if (tokens < 0 || tokens > INT64_MAX / (kTopK * kHidden * sizeof(uint16_t)) || !slots ||
+      !output || slots == output ||
+      ((reinterpret_cast<uintptr_t>(slots) | reinterpret_cast<uintptr_t>(output)) & 7))
     return cudaErrorInvalidValue;
   constexpr int threads = 128;
   const auto blocks = (tokens * kColumns + threads - 1) / threads;
