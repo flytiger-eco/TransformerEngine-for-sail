@@ -1305,55 +1305,89 @@ def test_mega_moe_baseline_report(tmp_path, status):
         assert not (tmp_path / "comparison.md").exists()
 
 
-def test_k3_situ_replay_report(tmp_path):
-    """Report both SiTU sweeps without assigning SwiGLU timings to either path."""
+@pytest.mark.parametrize("native_situ", [False, True])
+def test_k3_replay_report(tmp_path, native_situ):
+    """Require a real SwiGLU baseline, a SiTU control, and DeepEP for both activations."""
     qa = ROOT / "qa/L0_pytorch_mega_moe_rtc"
-    (case,) = (
+    cases = [
         line.split()
         for line in (qa / "cases.txt").read_text().splitlines()
-        if line.startswith("8 synthetic ")
-    )
-    _, _, tag, name = case
-    (tmp_path / "cases.txt").write_text(f"{name} 8 {tag} situglu\n")
+        if line.startswith("8 synthetic-")
+    ]
+    assert [case[1] for case in cases] == ["synthetic-swiglu", "synthetic-situglu"]
     stages = ("fwd_l1", "fwd_l2", "dgrad_l2", "dgrad_l1", "wgrad_l2", "wgrad_l1")
     rows, remainder = divmod(8 * 8192 * 16, 896)
     loads = [rows + (i < remainder) for i in range(896)]
-    for arm, total in (("arithmetic", 10.0), ("head", 8.0)):
-        (tmp_path / arm).mkdir()
-        for sweep in (0, 1):
-            result = {
-                "tag": tag,
-                "world": 8,
-                "backend": "megamoe",
-                "activation": "situglu",
-                "lut": arm == "head",
-                "backward": True,
-                "autograd_node": "_TrainBackward",
-                "relative_l2": 0.0001,
-                "rows_per_global_expert": loads,
-                "median_ms": {"forward": total - 5, "backward": 5, "total": total},
-            }
-            if not sweep:
-                result["kernel_profile"] = {
-                    "steps": 3,
-                    "layers_per_step": 4,
-                    "mean_ms": dict.fromkeys(stages, 1.0),
-                    "kernels": dict.fromkeys(stages, ["nvte_mega_moe_fwd_pull"]),
+    manifest = []
+    for world, source, tag, name in cases:
+        activation = source.removeprefix("synthetic-")
+        situ = activation == "situglu"
+        control = ("arithmetic", 10.0) if situ and not native_situ else ("base", 20.0)
+        manifest.append(f"{name} {world} {tag} {activation} {control[0]}")
+        for arm, total in (control, ("head", 8.0), ("deepep", 12.0)):
+            (tmp_path / arm).mkdir(exist_ok=True)
+            deep = arm == "deepep"
+            kernels = {key: ["nvte_mega_moe_fwd_pull"] for key in stages}
+            if deep:
+                kernels = {key: ["nvte_grouped_gemm3_ordinary"] for key in stages}
+                for key in stages[:4]:
+                    kernels[key].append("dispatch" if key in ("fwd_l1", "dgrad_l2") else "combine")
+            for sweep in (0, 1):
+                result = {
+                    "tag": tag,
+                    "world": 8,
+                    "backend": "deepep" if deep else "megamoe",
+                    "activation": activation,
+                    "lut": situ and arm == "head",
+                    "backward": True,
+                    "route_sha256": "a" * 64,
+                    "autograd_node": "DeepTrainingBackward" if deep else "_TrainBackward",
+                    "relative_l2": 0.0001,
+                    "rows_per_global_expert": loads,
+                    "median_ms": {"forward": total - 5, "backward": 5, "total": total},
                 }
-            path = tmp_path / arm / f"{name}-{sweep}.json"
-            path.write_text(json.dumps(result))
-    command = [sys.executable, str(qa / "compare.py"), str(tmp_path)]
+                if not sweep:
+                    result["kernel_profile"] = {
+                        "steps": 3,
+                        "layers_per_step": 4,
+                        "mean_ms": dict.fromkeys(stages, 1.0),
+                        "kernels": kernels,
+                    }
+                (tmp_path / arm / f"{name}-{sweep}.json").write_text(json.dumps(result))
+    (tmp_path / "cases.txt").write_text("\n".join(manifest) + "\n")
+    command = [sys.executable, str(qa / "compare.py"), str(tmp_path), "--baseline-commit", "base"]
     subprocess.run(command, check=True, capture_output=True)
     report = (tmp_path / "comparison.md").read_text()
-    assert f"| {name} | 8 | total | 10.000 | 8.000 | 1.250× |" in report
-    assert "SiTU arithmetic" in report and "SiTU lookup" in report
-    assert (tmp_path / f"stages-{name}.png").stat().st_size
-    path = tmp_path / "head" / f"{name}-1.json"
-    result = json.loads(path.read_text())
-    result["lut"] = False
-    path.write_text(json.dumps(result))
-    failure = subprocess.run(command, capture_output=True, text=True)
-    assert failure.returncode and "inconsistent SiTU EP8 replay" in failure.stderr
+    swiglu, situ = (case[-1] for case in cases)
+    assert f"| {swiglu} | 8 | total | 20.000 | 8.000 | 12.000 | 2.500× | 1.500× |" in report
+    if native_situ:
+        assert f"| {situ} | 8 | total | 20.000 | 8.000 | 12.000 | 2.500× | 1.500× |" in report
+        assert "SiTU arithmetic (PR)" not in report
+    else:
+        assert f"| {situ} | 8 | total | 10.000 | 8.000 | 12.000 | 1.250× | 1.500× |" in report
+        assert "SiTU arithmetic (PR)" in report and "SiTU lookup (PR)" in report
+    for name in (swiglu, situ):
+        assert (tmp_path / f"stages-{name}.png").stat().st_size
+
+    def reject(arm, case, sweep, edit, reason):
+        path = tmp_path / arm / f"{case}-{sweep}.json"
+        original = path.read_text()
+        run = json.loads(original)
+        edit(run)
+        path.write_text(json.dumps(run))
+        failure = subprocess.run(command, capture_output=True, text=True)
+        assert failure.returncode and reason in failure.stderr
+        path.write_text(original)
+
+    reject("base", swiglu, 1, lambda r: r.update(route_sha256="b" * 64), "inconsistent K3")
+    reject("head", situ, 1, lambda r: r.update(lut=False), "inconsistent K3")
+    reject(
+        "deepep",
+        situ,
+        0,
+        lambda r: r["kernel_profile"]["kernels"].update(wgrad_l1=["nvte_mega_moe_tensor_wgrad"]),
+        "expected TE RTC GroupGEMM",
+    )
 
 
 def test_nexpand_required_on_designated_head_cases():

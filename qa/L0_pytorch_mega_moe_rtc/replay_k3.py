@@ -2,8 +2,11 @@
 #
 # See LICENSE for license information.
 
-"""Replay one fixed random Kimi K3 EP8 training layer with the two SiTU FC1 paths."""
+"""Replay the same K3 layer on the merge-base, PR and DeepEP + TE RTC paths."""
 
+import argparse
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,7 +40,19 @@ def routes():
     return ids, probs
 
 
-def check_reference(rank, ids, probs, x, dy, w1, w2, actual):
+def shared_routes(out):
+    """Reuse the exact FP32 probabilities across both venvs and all sweeps."""
+    path = out / f"kimi-k3-ep8-random-{TOKENS}-s{SEED}.npz"
+    if dist.get_rank() == 0 and not path.exists():
+        out.mkdir(exist_ok=True, parents=True)
+        ids, probs = routes()
+        np.savez(path, ids=ids, probs=probs)
+    dist.barrier()
+    with np.load(path, allow_pickle=False) as data:
+        return data["ids"], data["probs"]
+
+
+def check_reference(rank, ids, probs, x, dy, w1, w2, actual, situ):
     """Use one native PyTorch graph per local expert, independently of the fused router."""
 
     def gather(t):
@@ -72,7 +87,10 @@ def check_reference(rank, ids, probs, x, dy, w1, w2, actual):
         a.requires_grad_()
         q.requires_grad_()
         g, u = (a @ w1[i].T).float().chunk(2, dim=1)
-        h = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+        if situ:
+            h = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+        else:
+            h = g * torch.sigmoid(g) * u
         y = (h * q[:, None]).bfloat16() @ w2[i].T
         da, dq, dw1, dw2 = torch.autograd.grad(y, (a, q, w1[i], w2[i]), grad)
         output.index_add_(0, idx, y[:n].detach().float())
@@ -89,19 +107,64 @@ def check_reference(rank, ids, probs, x, dy, w1, w2, actual):
     worst = torch.stack(errors).max()
     dist.all_reduce(worst, op=dist.ReduceOp.MAX)
     if not worst.item() < 0.012:
-        raise AssertionError(f"K3 SiTU reference relative L2 error {worst.item()}")
+        raise AssertionError(f"K3 reference relative L2 error {worst.item()}")
     return worst.item()
 
 
-def replay(out, name, tag, device):
+def sweeps(control, base_sweep):
+    if base_sweep is not None:
+        if control != "base":
+            raise ValueError("Only the merge-base wheel runs an isolated sweep")
+        return [(base_sweep, ("base",))]
+    arms = ("arithmetic", "head", "deepep") if control == "arithmetic" else ("head", "deepep")
+    return [(0, arms), (1, arms[::-1])]
+
+
+@contextmanager
+def training_op(arm, situ, x, idx, p, w1, w2):
+    """Keep buffer allocation and backend selection outside the measured steps."""
     import transformer_engine.pytorch as te
+
+    group = dist.group.WORLD
+    with patch.dict(os.environ):
+        os.environ.pop("NVTE_MOE_CAPTURE_TAG", None)
+        if arm == "deepep":
+            os.environ.update(
+                NVTE_USE_CUTLASS_GROUPED_GEMM="1",
+                NVTE_USE_CUTLASS_GROUPED_GEMM_RTC="1",
+                NVTE_FORCE_RTC_NO_FALLBACK="1",
+            )
+            from benchmark_mega_moe_deepep import DeepEPLegacyForward
+            from benchmark_mega_moe_ep8_training import DeepTraining
+
+            base = DeepEPLegacyForward(group, TOKENS, HIDDEN, LOCAL, None, w1, w2, 0, situ=situ)
+            try:
+                yield lambda: DeepTraining.apply(x, idx, p, base, *w1, *w2)
+            finally:
+                base.buffer.destroy()
+        elif situ:
+            if arm != "base":
+                os.environ["NVTE_MOE_SITU_FC1_LUT"] = str(int(arm == "head"))
+            yield lambda: te.bf16_mega_moe(x, idx, p, w1, w2, ep_group=group, activation="situglu")
+        else:
+            # Both wheels expose the same original SwiGLU API.
+            yield lambda: te.bf16_mega_moe(x, idx, p, w1, w2, ep_group=group)
+
+
+def replay(out, name, tag, device, activation, control, base_sweep):
     from mega_moe_kernel_profile import profile_steps
     from replay_mega_moe import measure_steps
 
     if dist.get_world_size() != EP:
         raise ValueError("Kimi K3 random replay requires eight ranks")
+    situ = activation == "situglu"
+    if not situ and control == "arithmetic":
+        raise ValueError("SwiGLU requires the merge-base wheel")
+    if situ and torch.cuda.get_device_properties(device).shared_memory_per_block_optin < 240 * 1024:
+        raise RuntimeError("The SiTU lookup comparison requires 240 KiB opt-in shared memory")
     rank = dist.get_rank()
-    ids, probs = routes()
+    ids, probs = shared_routes(out)
+    route_hash = hashlib.sha256(ids.tobytes() + probs.tobytes()).hexdigest()
     src = slice(rank * TOKENS, (rank + 1) * TOKENS)
     idx = torch.from_numpy(ids[src]).to(device)
     p = torch.from_numpy(probs[src]).to(device).requires_grad_()
@@ -120,29 +183,29 @@ def replay(out, name, tag, device):
     x = torch.randn((TOKENS, HIDDEN), dtype=torch.bfloat16, device=device, requires_grad=True)
     dy = torch.randn_like(x)
 
-    def forward():
-        return te.bf16_mega_moe(x, idx, p, w1, w2, ep_group=dist.group.WORLD, activation="situglu")
-
     def backward(y):
         return torch.autograd.grad(y, (x, p, *w1, *w2), dy)
 
-    for sweep, arms in enumerate((("arithmetic", "head"), ("head", "arithmetic"))):
+    for sweep, arms in sweeps(control, base_sweep):
         for arm in arms:
-            with patch.dict(os.environ, NVTE_MOE_SITU_FC1_LUT=str(int(arm == "head"))):
+            with training_op(arm, situ, x, idx, p, w1, w2) as forward:
                 y = forward()
                 node = type(y.grad_fn).__name__
-                if node != "_TrainBackward":
+                if arm in ("head", "arithmetic") and node != "_TrainBackward":
                     raise AssertionError(f"Expected fused EP8 training, got {node}")
+                if arm == "deepep" and node != "DeepTrainingBackward":
+                    raise AssertionError(f"Expected DeepEP training, got {node}")
                 actual = (y.detach(), *backward(y))
-                drift = check_reference(rank, ids, probs, x, dy, w1, w2, actual)
+                drift = check_reference(rank, ids, probs, x, dy, w1, w2, actual, situ)
                 del y, actual
                 samples = measure_steps(forward, backward, True, device, 4, 12)
                 result = {
                     "tag": tag,
                     "world": EP,
-                    "backend": "megamoe",
-                    "activation": "situglu",
-                    "lut": arm == "head",
+                    "backend": "deepep" if arm == "deepep" else "megamoe",
+                    "activation": activation,
+                    "lut": None if arm == "base" else situ and arm == "head",
+                    "route_sha256": route_hash,
                     "backward": True,
                     "autograd_node": node,
                     "relative_l2": drift,
@@ -165,10 +228,18 @@ def replay(out, name, tag, device):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("name")
+    parser.add_argument("tag")
+    parser.add_argument("--activation", choices=("swiglu", "situglu"), default="situglu")
+    parser.add_argument("--control", choices=("base", "arithmetic"), default="arithmetic")
+    parser.add_argument("--base-sweep", type=int, choices=(0, 1))
+    args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     try:
-        replay(Path(sys.argv[1]), sys.argv[2], sys.argv[3], device)
+        replay(device=device, **vars(args))
     finally:
         dist.destroy_process_group()

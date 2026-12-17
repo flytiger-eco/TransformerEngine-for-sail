@@ -332,6 +332,37 @@ def test_routed_activation_skips_padded_rows():
     assert dp[0] > 0
 
 
+@pytest.mark.parametrize("block", [1024, 4096])
+def test_k3_situ_activation_and_gradients(block):
+    """Check both the fused and DeepEP reductions, including saturated and zero-weight rows."""
+    from transformer_engine.pytorch._mega_moe_train import _activation_grad, _save_activation
+
+    torch.manual_seed(73)
+    rows, width = 32, 3072
+    z = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+    z[:, :width] *= 8
+    z[:, width:] *= 50
+    prob = torch.rand(rows, device=z.device)
+    prob[::4] = 0
+    dy = torch.randn_like(z[:, :width])
+    y = torch.empty_like(dy)
+    raw = torch.empty_like(y, dtype=torch.float32)
+    dz, dp = torch.empty_like(z), torch.empty_like(prob)
+    _save_activation(z, prob, raw, y, situ=True)
+    _activation_grad[(rows,)](
+        dy, z, prob, raw if block == 4096 else None, dz, dp, width, block, SITU=True
+    )
+
+    g, u = z.requires_grad_().float().chunk(2, dim=-1)
+    h = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+    expected = (h * prob.requires_grad_()[:, None]).bfloat16()
+    ref_dz, ref_dp = torch.autograd.grad(expected, (z, prob), dy)
+    _assert_gradient(y, expected, 0.001)
+    _assert_gradient(dz, ref_dz, 0.001)
+    _assert_gradient(dp, ref_dp, 0.0001)
+    _assert_gradient(dp[::4], ref_dp[::4], 0.0001)
+
+
 def test_qwen_swiglu_backward_reduction_order():
     from transformer_engine.pytorch._mega_moe_train import _activation_grad
 

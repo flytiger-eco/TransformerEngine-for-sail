@@ -50,14 +50,27 @@ if "base" in standard_arms:
 columns.append("DeepEP / PR")
 summary = ["| " + " | ".join(columns) + " |", "|---|---:|---|" + "---:|" * (len(columns) - 3)]
 situ_summary = []
+k3_routes = None
 for line in (out / "cases.txt").read_text().splitlines():
     name, world_text, tag, *mode = line.split()
     world = int(world_text)
-    if mode and (mode != ["situglu"] or world != 8 or tag != "kimi-k3-ep8-random-8192-s73"):
+    k3 = tag == "kimi-k3-ep8-random-8192-s73"
+    if k3 != bool(mode) or (
+        k3
+        and (
+            world != 8
+            or mode not in (["swiglu", "base"], ["situglu", "base"], ["situglu", "arithmetic"])
+        )
+    ):
         raise ValueError(f"Unknown replay mode for {name}")
-    situ = bool(mode)
-    arms = ["arithmetic", "head"] if situ else standard_arms
-    labels_by_arm = {"arithmetic": "SiTU arithmetic", "head": "SiTU lookup"} if situ else titles
+    reference = mode[1] if k3 else "base"
+    arithmetic = reference == "arithmetic"
+    arms = ["arithmetic", "head", "deepep"] if arithmetic else standard_arms
+    labels_by_arm = (
+        {**titles, "arithmetic": "SiTU arithmetic (PR)", "head": "SiTU lookup (PR)"}
+        if arithmetic
+        else titles
+    )
     ratios = []
     runs = []
     for sweep in (0, 1):
@@ -79,56 +92,56 @@ for line in (out / "cases.txt").read_text().splitlines():
                 raise ValueError(f"{name} {arm}: incompatible replay backend")
             if run.get("rows_per_global_expert") != head.get("rows_per_global_expert"):
                 raise ValueError(f"{name} {arm}: different expert loads")
-            if situ and (
-                run["activation"] != "situglu"
-                or run["lut"] != (arm == "head")
-                or run["autograd_node"] != "_TrainBackward"
-                or not run["backward"]
-                or len(run["rows_per_global_expert"]) != 896
-                or sum(run["rows_per_global_expert"]) != world * 8192 * 16
-                or (
-                    runs
-                    and run["rows_per_global_expert"] != runs[0]["head"]["rows_per_global_expert"]
-                )
-            ):
-                raise ValueError(f"{name} {arm}: inconsistent SiTU EP8 replay")
+            if k3:
+                loads = run["rows_per_global_expert"]
+                routes = (run["route_sha256"], loads)
+                if k3_routes is None:
+                    k3_routes = routes
+                if (
+                    run["activation"] != mode[0]
+                    or (arm != "base" and run["lut"] != (mode[0] == "situglu" and arm == "head"))
+                    or (arm in ("head", "arithmetic") and run["autograd_node"] != "_TrainBackward")
+                    or (arm == "deepep" and run["autograd_node"] != "DeepTrainingBackward")
+                    or not run["backward"]
+                    or len(loads) != 896
+                    or sum(loads) != world * 8192 * 16
+                    or routes != k3_routes
+                ):
+                    raise ValueError(f"{name} {arm}: inconsistent K3 EP8 replay")
         runs.append(sweep_runs)
-        reference = "arithmetic" if situ else "base"
         if reference in sweep_runs:
             ratios.append(head["median_ms"]["total"] / sweep_runs[reference]["median_ms"]["total"])
     if ratios:
         ratio = statistics.median(ratios)
         print(f"{name} (EP{world}) head/{reference} step latency: {ratio:.3f}x (sweeps: {ratios})")
         failed |= ratio > 1.05
-    if situ and not situ_summary:
+    if arithmetic and not situ_summary:
         situ_summary = [
             "",
             "#### Kimi K3 · BF16 SiTU-GLU · EP8",
             "",
             (
-                "8,192 tokens per rank, 896 experts, top-16, H=3,584, I=3,072, random seed 73. "
-                "Compare SiTU lookup with per-element SiTU on the same PR wheel. "
-                "Both paths are checked against PyTorch autograd. "
-                "The SwiGLU merge-base and DeepEP timings are excluded."
+                "8,192 tokens per rank, 896 experts, top-16, H=3,584, I=3,072, random seed 73. The"
+                " main table compares both wheels and DeepEP on K3 with SwiGLU. SiTU uses the PR"
+                " wheel for all three paths, with the same routes and weights. Arithmetic disables"
+                " the FC1 lookup. All paths are checked against PyTorch autograd."
             ),
             "",
-            "| Case | EP | Stage | Arithmetic (ms) | Lookup (ms) | Arithmetic / lookup |",
-            "|---|---:|---|---:|---:|---:|",
+            (
+                "| Case | EP | Stage | Arithmetic (ms) | MegaMoE PR lookup (ms) | "
+                "DeepEP + TE RTC GroupGEMM (ms) | Arithmetic / PR | DeepEP / PR |"
+            ),
+            "|---|---:|---|---:|---:|---:|---:|---:|",
         ]
     for stage in ("forward", "backward", "total"):
         if stage == "backward" and not head["backward"]:
             continue
         times = {arm: statistics.median(s[arm]["median_ms"][stage] for s in runs) for arm in arms}
         values = " | ".join(f"{v:.3f}" for v in times.values())
-        if situ:
-            situ_summary.append(
-                f"| {name} | {world} | {stage} | {values} |"
-                f" {times['arithmetic']/times['head']:.3f}× |"
-            )
-            continue
-        if "base" in times:
-            values += f" | {times['base']/times['head']:.3f}×"
-        summary.append(
+        if reference in times:
+            values += f" | {times[reference]/times['head']:.3f}×"
+        table = situ_summary if arithmetic else summary
+        table.append(
             f"| {name} | {world} | {stage} | {values} | {times['deepep']/times['head']:.3f}× |"
         )
     labels = ("Forward L1", "Forward L2", "Dgrad L2", "Dgrad L1", "Wgrad L2", "Wgrad L1")
@@ -136,14 +149,14 @@ for line in (out / "cases.txt").read_text().splitlines():
     profiles = {
         arm: runs[0][arm]["kernel_profile"] for arm in arms if "kernel_profile" in runs[0][arm]
     }
-    required = arms if args.baseline_commit or situ else ("head", "deepep")
+    required = arms if args.baseline_commit or k3 else ("head", "deepep")
     if any(arm not in profiles for arm in required):
         raise ValueError(f"{name}: missing stage profile for a required arm")
     if any((p["layers_per_step"], p["steps"]) != (4, 3) for p in profiles.values()):
         raise ValueError("incompatible kernel profiles")
-    deepep = runs[0].get("deepep")
-    expert_rows = deepep.get("rows_per_global_expert") if deepep else None
-    if deepep and (expert_rows is None or any(expert_rows)):
+    deepep = runs[0]["deepep"]
+    expert_rows = deepep.get("rows_per_global_expert")
+    if expert_rows is None or any(expert_rows):
         for key in keys if deepep["backward"] else keys[:2]:
             names = profiles["deepep"]["kernels"][key]
             if any(n.startswith("nvte_mega_moe_") for n in names) or not any(
@@ -199,7 +212,7 @@ for line in (out / "cases.txt").read_text().splitlines():
                 ax.text(0, y, "in Dgrad L2", va="center", fontsize=8)
                 column.append("included in Dgrad L2")
             else:
-                if situ or (world == 16 and arm != "base"):
+                if k3 or (world == 16 and arm != "base"):
                     raise ValueError(
                         f"{name} {arm} {key}: missing measurable kernel stage: {names}"
                     )

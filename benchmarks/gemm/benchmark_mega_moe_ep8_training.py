@@ -120,7 +120,7 @@ class DeepTraining(torch.autograd.Function):
         z = base.linear(owner_x, w1, counts)
         y = x.new_empty((len(rows), w2[0].size(1)))
         raw = p.new_empty(y.shape)
-        _save_activation(z, p, raw, y)
+        _save_activation(z, p, raw, y, situ=base.situ)
         partial = base.linear(y, w2, counts)
         reduced = torch.empty_like(rx)
         if len(rx):
@@ -147,7 +147,7 @@ class DeepTraining(torch.autograd.Function):
         dz, dp = torch.empty_like(z), torch.empty_like(p)
         if len(rows):
             _activation_grad[(len(rows),)](
-                dh, z, p, raw, dz, dp, y.size(1), triton.next_power_of_2(y.size(1))
+                dh, z, p, raw, dz, dp, y.size(1), triton.next_power_of_2(y.size(1)), SITU=base.situ
             )
         partial, dw1 = _linear_backward(dz, x, w1, ctx.counts)
         reduced = torch.empty_like(recv)

@@ -14,13 +14,16 @@ from ._mega_moe_train_route import prepare, return_grad, stage_source
 
 
 @triton.jit
-def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr):
+def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr, SITU: tl.constexpr = False):
     r = tl.program_id(0)
     j = tl.program_id(1) * B + tl.arange(0, B)
     base = r.to(tl.int64) * I
     g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
     u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
-    h = g * tl.sigmoid(g) * u
+    if SITU:
+        h = (4.0 * libdevice.tanh(g / 4.0) * tl.sigmoid(g)) * (25.0 * libdevice.tanh(u / 25.0))
+    else:
+        h = g * tl.sigmoid(g) * u
     if raw is not None:
         tl.store(raw + base + j, h, j < I)
     tl.store(y + base + j, h * tl.load(prob + r), j < I)
@@ -56,18 +59,18 @@ def _activation_flat(z, prob, raw, y, count, I: tl.constexpr, B: tl.constexpr, r
     tl.store(y + index, activation * scale, valid)
 
 
-def _save_activation(z, prob, raw, y, route=None):
+def _save_activation(z, prob, raw, y, route=None, *, situ=False):
     rows, width = y.shape
     if not y.numel():
         return
-    if width in (512, 2304):
+    if width in (512, 2304) and not situ:
         block = 2048
         _activation_flat[(triton.cdiv(y.numel(), block),)](
             z, prob, raw, y, y.numel(), width, block, route, num_warps=8
         )
     else:
         block = 1024 if width == 3072 else 256
-        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block)
+        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block, SITU=situ)
 
 
 @triton.jit
