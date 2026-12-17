@@ -55,6 +55,35 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
   return {row, col, sr, sc};
 }
 
+std::tuple<Tensor, Tensor, Tensor, Tensor> multi_quantize(const Weights &weights) {
+  TORCH_CHECK(!weights.empty() && weights.size() <= 32, "Expected 1..32 expert weights");
+  const auto &x = weights.front();
+  TORCH_CHECK(x.dim() == 2 && x.is_cuda() && x.scalar_type() == at::kBFloat16 &&
+                  x.size(0) % 128 == 0 && x.size(1) % 128 == 0 && x.size(0) / 32 <= 65535 &&
+                  x.numel() > 0 && x.numel() <= INT_MAX / static_cast<int>(weights.size()),
+              "Expected 128-aligned BF16 matrices");
+  const void *ptrs[32];
+  for (size_t i = 0; i < weights.size(); i++) {
+    const auto &w = weights[i];
+    TORCH_CHECK(w.sizes() == x.sizes() && w.device() == x.device() &&
+                    w.scalar_type() == x.scalar_type() && w.is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+                "Expected equally shaped contiguous BF16 expert weights on the same device");
+    ptrs[i] = w.data_ptr();
+  }
+  c10::cuda::CUDAGuard guard(x.device());
+  auto options = x.options().dtype(at::kByte);
+  const int64_t size = x.numel() * weights.size();
+  auto row = at::empty({size}, options);
+  auto col = at::empty_like(row);
+  auto sr = at::empty({size / 32}, options);
+  auto sc = at::empty_like(sr);
+  rtc::v900_mxfp8_multi_quantize(ptrs, weights.size(), x.size(0), x.size(1), row.data_ptr(),
+                                 col.data_ptr(), sr.data_ptr(), sc.data_ptr(),
+                                 at::cuda::getCurrentCUDAStream());
+  return {row, col, sr, sc};
+}
+
 struct LocalExperts {
   rtc::MegaMoEProblem problem{};
   Tensor table;
@@ -532,6 +561,8 @@ Tensor combine(const Tensor &slots) {
 }  // namespace
 
 void init_mega_moe_bindings(pybind11::module &m) {
+  m.def("_v900_mxfp8_multi_quantize", &multi_quantize,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_v900_mxfp8_quantize_transpose", &quantize_transpose, pybind11::arg("x"),
         pybind11::arg("splits") = pybind11::none(),
         pybind11::call_guard<pybind11::gil_scoped_release>());

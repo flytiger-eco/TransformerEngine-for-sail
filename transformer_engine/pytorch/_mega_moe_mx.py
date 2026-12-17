@@ -64,15 +64,64 @@ def _weights(weights, save_columns):
     return q.multi_quantize(weights)
 
 
+def _use_weight_list(weights):
+    # A single dense operand already has its own optimized quantizer.
+    return (
+        os.getenv("NVTE_MOE_MX_MULTI_WEIGHT", "1") != "0"
+        and hasattr(tex, "_v900_mxfp8_multi_quantize")
+        and 1 < len(weights) <= 32
+        and weights[0].numel() * len(weights) <= 2147483647
+        and weights[0].size(0) <= 65535 * 32
+        and all(
+            w.is_contiguous()
+            and w.data_ptr() % 16 == 0
+            and w.dtype == torch.bfloat16
+            and w.shape == weights[0].shape
+            and w.device == weights[0].device
+            for w in weights
+        )
+    )
+
+
 def _linear(x, weights, splits, *, backward=False):
-    width = weights[0].size(int(backward))
-    rows = x.rowwise_data.numel() // weights[0].size(int(not backward))
+    if isinstance(weights, GroupedTensorStorage):
+        # Both orientations have contiguous K. The dgrad weight is already transposed.
+        width = weights.logical_shape[0] // weights.num_tensors
+        rows = x.logical_shape[0]
+        layout = "TN"
+    else:
+        width = weights[0].size(int(backward))
+        rows = x.rowwise_data.numel() // weights[0].size(int(not backward))
+        weights = list(weights)
+        layout = "NN" if backward else "TN"
     out = torch.empty((rows, width), dtype=torch.bfloat16, device=splits.device)
     storage = GroupedTensorStorage(
-        out.shape, out.dtype, num_tensors=len(weights), data=out.flatten(), first_dims=splits
+        out.shape, out.dtype, num_tensors=splits.numel(), data=out.flatten(), first_dims=splits
     )
-    grouped_gemm(list(weights), x, storage, layout="NN" if backward else "TN")
+    grouped_gemm(weights, x, storage, layout=layout)
     return out
+
+
+def _weight_storage(weights, data, scales, *, transposed=False):
+    n, k = weights[0].shape
+    if transposed:
+        n, k = k, n
+    return v900_gemm.mx_storage(data, scales, len(weights), (len(weights) * n, k))
+
+
+def _forward_project(x, weights, splits, training, fused, batch_weights, saved):
+    if batch_weights:
+        data, col, scales, col_scales = tex._v900_mxfp8_multi_quantize(weights)
+        saved.extend((col, col_scales))
+        q = _weight_storage(weights, data, scales)
+        return _project(x, q, splits, fused)
+    q = _weights(weights, training)
+    result = _project(x, q, splits, fused)
+    if training:
+        for weight in q:
+            weight.update_usage(rowwise_usage=False)
+        saved.extend(q)
+    return result
 
 
 def _use_fused_mx(x, width, splits):
@@ -167,25 +216,19 @@ class _MXTrain(torch.autograd.Function):
 
         cached = []
         xs = ys = None
+        ctx.batch_weights = False
         if packed.size(0):
             training = any(ctx.needs_input_grad)
-            qw1 = _weights(w1, training)
             fused = training and _use_fused_mx(packed, width, splits)
-            z, packed, xs = _project(packed, qw1, splits, fused)
-            if training:
-                for q in qw1:
-                    q.update_usage(rowwise_usage=False)
-                cached.extend(qw1)
-            del qw1
+            ctx.batch_weights = fused and _use_weight_list(w1) and _use_weight_list(w2)
+            z, packed, xs = _forward_project(
+                packed, w1, splits, training, fused, ctx.batch_weights, cached
+            )
             y = x.new_empty((z.size(0), width))
             _save_activation(z, prob, None, y, clamp_value=clamp_value)
-            qw2 = _weights(w2, training)
-            result, y, ys = _project(y, qw2, splits, fused)
-            if training:
-                for q in qw2:
-                    q.update_usage(rowwise_usage=False)
-                cached.extend(qw2)
-            del qw2
+            result, y, ys = _forward_project(
+                y, w2, splits, training, fused, ctx.batch_weights, cached
+            )
         else:
             z, y, result = x.new_empty((0, 2 * width)), x.new_empty((0, width)), packed
         ctx.plan, ctx.experts, ctx.peer = plan, experts, peer_route is not None
@@ -203,7 +246,12 @@ class _MXTrain(torch.autograd.Function):
         fused = xs is not None
         plan, e = ctx.plan, ctx.experts
         w1, w2 = weights[:e], weights[e : 2 * e]
-        qw1, qw2 = weights[2 * e : 3 * e], weights[3 * e :]
+        if ctx.batch_weights:
+            t1, s1, t2, s2 = weights[2 * e :]
+            qw1 = _weight_storage(w1, t1, s1, transposed=True)
+            qw2 = _weight_storage(w2, t2, s2, transposed=True)
+        else:
+            qw1, qw2 = weights[2 * e : 3 * e], weights[3 * e :]
         state = _workspace(plan.group) if ctx.peer else None
         routed = z.new_empty((z.size(0), w1[0].size(1)))
         with state.lock if ctx.peer else nullcontext():

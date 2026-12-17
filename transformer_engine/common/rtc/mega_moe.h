@@ -44,6 +44,10 @@ void v900_mxfp8_quantize_transpose(const void *input, const int64_t *splits, int
                                    int cols, int group_stride, int row_stride, void *row, void *col,
                                    void *sr, void *sc, cudaStream_t stream);
 
+// Same output layout for a host list of equal-sized, discrete expert weights.
+void v900_mxfp8_multi_quantize(const void *const *inputs, int groups, int rows, int cols, void *row,
+                               void *col, void *sr, void *sc, cudaStream_t stream);
+
 struct MegaMoEGradArgs;
 enum class MegaMoEGradGemm { kRecompute, kDgrad, kWgrad };
 void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16, bool fp32_out,

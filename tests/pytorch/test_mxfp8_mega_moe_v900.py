@@ -230,3 +230,32 @@ def test_mx_training_quantize_transpose_toggle(monkeypatch):
 
     for actual, expected in zip(run(True), run(False)):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("groups,m,n", [(2, 128, 512), (6, 512, 256), (32, 128, 128)])
+def test_v900_mx_weight_list(groups, m, n):
+    """Discrete, non-adjacent input tensors must keep their individual scale boundaries."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    weights = [torch.randn(m, n, dtype=torch.bfloat16, device="cuda") for _ in range(groups)]
+    weights.reverse()
+    weights[0][0, :5] = torch.tensor([0.0, -0.0, 448, -450, float("inf")], device="cuda")
+    row, col, sr, sc = tex._v900_mxfp8_multi_quantize(weights)
+    ref = mx._weights(weights, True)
+    for i, w in enumerate(ref):
+        assert torch.equal(row.view(groups, m, n)[i], w._rowwise_data)
+        assert torch.equal(col.view(groups, n, m)[i], w._columnwise_data.T)
+        assert torch.equal(sr.view(groups, -1)[i], w._rowwise_scale_inv.flatten())
+        assert torch.equal(sc.view(groups, -1)[i], w._columnwise_scale_inv.flatten())
+
+
+def test_v900_mx_weight_list_guards():
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    x = torch.empty((128, 256), dtype=torch.bfloat16, device="cuda")
+    for invalid in ([x, x.T], [x, x.float()], [x] * 33, [x, x[:, :128]]):
+        assert not mx._use_weight_list(invalid)
+        with pytest.raises(RuntimeError):
+            tex._v900_mxfp8_multi_quantize(invalid)

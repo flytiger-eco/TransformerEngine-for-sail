@@ -4,6 +4,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 #include "../../common.h"
 #include "../../rtc/mega_moe.h"
 #include "../../util/cuda_runtime.h"
@@ -14,6 +16,12 @@ namespace transformer_engine::rtc {
 namespace {
 using dispatch::mxfp8::swizzle::gemm_swizzled_scale_idx;
 using Byte = unsigned char;
+
+// One pointer per expert fits in the kernel arguments. No device-side
+// pointer upload or temporary concatenation of the BF16 weights.
+struct WeightList {
+  const unsigned short* data[32];
+};
 
 // Absolute BF16 magnitudes are ordered as unsigned integers. Ignore NaNs
 // like maxNum(x, 0). Adding 127 sets the high bit iff a lane exceeds
@@ -42,8 +50,16 @@ __device__ __forceinline__ float inv(Byte e) {
   return __uint_as_float(e == 255 ? 0x7fffffffu : e == 254 ? 0x400000u : (254u - e) << 23);
 }
 
+template <bool Weight>
 __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
   unsigned short out;
+  if constexpr (Weight) {
+    // The dense weight quantizer uses FP32 multiply (preserves negative zero).
+    float x = __uint_as_float(v << 16) * s0;
+    float y = __uint_as_float(v & 0xffff0000u) * s1;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(x), "f"(y));
+    return out;
+  }
   unsigned f = (__float_as_uint(s0) >> 16) | (__float_as_uint(s1) & 0xffff0000u);
   asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
       "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
@@ -57,8 +73,9 @@ __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
 
 // Four source rows by eight columns per lane. One warp owns a complete
 // 32x32 square, so neither scale reduction crosses a warp boundary.
+template <typename Input>
 __global__ void __launch_bounds__(128)
-    v900_quantize_mxfp8(const unsigned short* __restrict__ input, Byte* __restrict__ row,
+    v900_quantize_mxfp8(const __grid_constant__ Input src, Byte* __restrict__ row,
                         Byte* __restrict__ col, Byte* __restrict__ sr, Byte* __restrict__ sc,
                         int rows, int cols, const int64_t* splits, int groups, int group_stride,
                         int row_stride) {
@@ -68,7 +85,13 @@ __global__ void __launch_bounds__(128)
   const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
   // Uniform groups may be views of [tokens, groups, width]. Gather
   // directly while loading BF16, and return two group-major buffers.
-  input += blockIdx.z * group_stride;
+  constexpr bool weights = std::is_same_v<Input, WeightList>;
+  const unsigned short* input;
+  if constexpr (weights) {
+    input = src.data[blockIdx.z];
+  } else {
+    input = src + blockIdx.z * group_stride;
+  }
   const int out = blockIdx.z * rows * cols;
   row += out;
   col += out;
@@ -125,8 +148,8 @@ __global__ void __launch_bounds__(128)
       const int idx = gemm_swizzled_scale_idx(y + i, x / 32, cols / 128);
       sr[idx] = e;
     }
-    uint2 packed = make_uint2(convert(v.x, f, f) | (convert(v.y, f, f) << 16),
-                              convert(v.z, f, f) | (convert(v.w, f, f) << 16));
+    uint2 packed = make_uint2(convert<weights>(v.x, f, f) | (convert<weights>(v.y, f, f) << 16),
+                              convert<weights>(v.z, f, f) | (convert<weights>(v.w, f, f) << 16));
     *reinterpret_cast<uint2*>(row + start + i * cols) = packed;
   }
 
@@ -152,7 +175,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int i = 0; i < 4; i++)
       reinterpret_cast<unsigned*>(&result[i])[j / 2] |=
-          convert(reinterpret_cast<unsigned*>(&in[i])[j], s0, s1) << (16 * (j % 2));
+          convert<weights>(reinterpret_cast<unsigned*>(&in[i])[j], s0, s1) << (16 * (j % 2));
   }
 
   // Transpose each 4x4 quadrant in registers. Padding the shared
@@ -197,6 +220,22 @@ void v900_mxfp8_quantize_transpose(const void* input, const int64_t* splits, int
   NVTE_CHECK_CUDA(cudaGetLastError());
 #else
   NVTE_ERROR("MXFP8 expert transpose requires the PPU compiler");
+#endif
+}
+
+void v900_mxfp8_multi_quantize(const void* const* inputs, int groups, int rows, int cols, void* row,
+                               void* col, void* sr, void* sc, cudaStream_t stream) {
+#if defined(__HGGCCC__)
+  NVTE_CHECK(cuda::sm_arch() == 90 && groups > 0 && groups <= 32,
+             "MXFP8 weight list requires V900 and 1..32 tensors");
+  WeightList list{};
+  for (int i = 0; i < groups; ++i) list.data[i] = static_cast<const unsigned short*>(inputs[i]);
+  v900_quantize_mxfp8<<<dim3(cols / 128, rows / 32, groups), 128, 0, stream>>>(
+      list, static_cast<Byte*>(row), static_cast<Byte*>(col), static_cast<Byte*>(sr),
+      static_cast<Byte*>(sc), rows, cols, nullptr, groups, 0, cols);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+#else
+  NVTE_ERROR("MXFP8 weight list requires the PPU compiler");
 #endif
 }
 
