@@ -199,6 +199,10 @@ struct ListGemm {
         kernel.sm_arch == 89 && kernel.input_dtype == DType::kBFloat16 && !accumulate;
     bool ne4 = overwrite_bf16 && !kernel.trans_a;
     bool shared_weights_shape = overwrite_bf16 && kernel.output_dtype == DType::kBFloat16;
+    // Small lists showed little benefit from replacing the ordinary scheduler.
+    bool uniform_wgrad = groups >= 8 && accumulate && kernel.sm_arch == 89 && kernel.trans_a &&
+                         !kernel.trans_b && kernel.input_dtype == DType::kBFloat16 &&
+                         kernel.output_dtype == DType::kFloat32;
     uint64_t expanded = 0;
     for (int i = 0; i < groups; ++i) {
       const auto& a = convertNVTETensorCheck(A[i])->data;
@@ -221,6 +225,8 @@ struct ListGemm {
       sum_k += k;
       shared_weights_shape = shared_weights_shape && n == cute::get<1>(h.shapes[0]) &&
                              k == cute::get<2>(h.shapes[0]);
+      uniform_wgrad = uniform_wgrad && m > 0 && n > 0 && k > 0 &&
+                      m == cute::get<0>(h.shapes[0]) && n == cute::get<1>(h.shapes[0]);
       if (ne4) {
         ne4 = ne4_shape(m, n, k) &&
               ((reinterpret_cast<uintptr_t>(a.dptr) | reinterpret_cast<uintptr_t>(b.dptr) |
@@ -233,6 +239,7 @@ struct ListGemm {
     // The tuning table uses TE layout order, which swaps the CUTLASS operands.
     tile = select_grouped_tile(sum_m / groups, sum_n / groups, sum_k / groups, groups,
                                kernel.trans_b, kernel.trans_a, kernel.sm_arch, sms);
+    kernel.uniform_wgrad = uniform_wgrad;
     if (ne4) select_n_expand(tile, expanded, sms);
 
     const int n = cute::get<1>(h.shapes[0]), k = cute::get<2>(h.shapes[0]);
