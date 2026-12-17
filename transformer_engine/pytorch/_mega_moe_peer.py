@@ -24,16 +24,19 @@ except ImportError:
 
 
 @contextmanager
-def _collective_allocation(group, status):
+def _collective_allocation(group, status, *, stream=None):
     """Report allocation failures before any peer enters the next rendezvous."""
     error = None
     try:
         yield
     except RuntimeError as exc:
         error = exc
-    status.fill_(2 if isinstance(error, torch.OutOfMemoryError) else int(error is not None))
-    dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
-    failure = status.item()
+    # Only the status word participates. The host must see the vote before
+    # using the allocations, but the vote need not wait for unrelated kernels.
+    with torch.cuda.stream(stream):
+        status.fill_(2 if isinstance(error, torch.OutOfMemoryError) else int(error is not None))
+        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
+        failure = status.item()
     if failure:
         if error is not None:
             raise error

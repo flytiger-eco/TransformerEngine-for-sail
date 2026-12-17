@@ -35,20 +35,33 @@ def initialize(group, device):
     """Reserve the failure flag and the fixed-size routing exchange before training."""
     state = _workspace(group)
     with state.lock:
+        # NCCL object collectives need device memory too. Bootstrap the first
+        # allocation vote on the host, with fresh keys for retries.
         if state.allocation_status is None:
-            state.allocation_status = torch.empty(1, dtype=torch.int32, device=device)
+            store = group.get_group_store()
+            attempt = store.add(f"te/sail_ep/attempt/{group.rank()}", 1)
+            keys = [f"te/sail_ep/status/{attempt}/{rank}" for rank in range(group.size())]
+            try:
+                status = torch.empty(1, dtype=torch.int32, device=device)
+            except torch.OutOfMemoryError:
+                status = None
+            store.set(keys[group.rank()], b"0" if status is None else b"1")
+            if b"0" in store.multi_get(keys):
+                raise torch.OutOfMemoryError("An EP rank could not allocate the status buffer")
+            state.allocation_status = status
         with _collective_allocation(group, state.allocation_status):
             if not hasattr(state, "sail_planner"):
                 # The last row is the local input. The first eight are the gather output.
                 def reserve(*shape):
                     return torch.empty(shape, device=device, dtype=torch.int32)
 
+                state.sail_vote_stream = torch.cuda.Stream(device=device)
                 state.sail_planner = (
                     reserve(_WORLD + 1, _BINS + 8),
                     reserve(_WORLD * _LOCAL),
                     reserve(_WORLD + 4 + _LOCAL),
                 )
-            yield
+            yield state.sail_vote_stream
 
 
 @triton.jit
@@ -146,6 +159,9 @@ def _prepare(x, scores, mask, group, device, grad, valid, state):
     except torch.OutOfMemoryError:
         header.fill_(-1)
     dist.all_gather_into_tensor(reports.view(-1), header, group=group)
+    # The previous push may still be reading bases on another stream.
+    if state.done is not None:
+        torch.cuda.current_stream(device).wait_event(state.done)
     _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
@@ -162,7 +178,7 @@ def _prepare(x, scores, mask, group, device, grad, valid, state):
     tokens, slots = x.size(0), route_ids.numel()
     rows = host[rank]
     # One vote covers all rank-dependent allocations before any peer barrier.
-    with _collective_allocation(group, state.allocation_status):
+    with _collective_allocation(group, state.allocation_status, stream=state.sail_vote_stream):
         counts = torch.tensor(host[_WORLD + 4 :], dtype=torch.long, device="cpu")
         route = torch.empty(rows, device=device, dtype=torch.int64)
         packed_prob = torch.empty(rows, device=device, dtype=torch.float32)
@@ -265,9 +281,11 @@ class Dispatch(torch.autograd.Function):
     @staticmethod
     def forward(ctx, _x, _scores, packed, packed_prob, route, plan, ids):
         """Save the routing metadata without retaining activations."""
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(route, ids)
         ctx.plan = plan
-        return packed, packed_prob
+        # Avoid returning input views that forbid in-place operations after apply.
+        return packed.detach(), packed_prob.detach()
 
     @staticmethod
     @once_differentiable
@@ -276,13 +294,24 @@ class Dispatch(torch.autograd.Function):
         plan = ctx.plan
         state = _workspace(plan.group)
         with state.lock:
-            with _collective_allocation(plan.group, state.allocation_status):
+            with _collective_allocation(
+                plan.group, state.allocation_status, stream=state.sail_vote_stream
+            ):
                 route, ids = ctx.saved_tensors
                 route, ids = route.contiguous(), ids.contiguous()
-                dx = dx.contiguous()
-                if dx.data_ptr() % 16:
-                    dx = dx.clone()
-                dp = dp.contiguous()
+                # All owners must push both gradients, including unused outputs.
+                if dx is None:
+                    dx = torch.zeros(
+                        (route.numel(), 2048), dtype=torch.bfloat16, device=route.device
+                    )
+                else:
+                    dx = dx.contiguous()
+                    if dx.data_ptr() % 16:
+                        dx = dx.clone()
+                if dp is None:
+                    dp = torch.zeros(route.numel(), dtype=torch.float32, device=route.device)
+                else:
+                    dp = dp.contiguous()
                 result = dx.new_empty((plan.tokens, 2048))
                 ds = dp.new_zeros((plan.tokens, 256)) if ctx.needs_input_grad[1] else None
             owner_to_source(dx, route, plan, result, dp, ids, ds)
@@ -307,7 +336,9 @@ class Combine(torch.autograd.Function):
         plan = ctx.plan
         state = _workspace(plan.group)
         with state.lock:
-            with _collective_allocation(plan.group, state.allocation_status):
+            with _collective_allocation(
+                plan.group, state.allocation_status, stream=state.sail_vote_stream
+            ):
                 route, links = ctx.saved_tensors
                 route, links = route.contiguous(), links.contiguous()
                 grad = dy.new_empty((route.numel(), dy.shape[1]))

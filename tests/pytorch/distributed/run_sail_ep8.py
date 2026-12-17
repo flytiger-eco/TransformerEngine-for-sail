@@ -141,6 +141,129 @@ def check_weighted_identity(t, group, device):
         print("PASS weighted identity and signed zero gradients", flush=True)
 
 
+def check_streams(t, group, device):
+    """Alternate two layouts without waiting for the previous dispatch on the host."""
+    rank = group.rank()
+    x = torch.arange(2048, device=device).remainder(127).bfloat16()[:, None].repeat(1, 2048)
+    x[:, 0] = rank
+    expected = x.repeat(3, 1)
+    expected[:, 0] = (rank - 1) % 8
+    scores = torch.arange(256, dtype=torch.float32, device=device).expand(len(x), -1)
+    masks = []
+    first = 32 * ((rank + 1) % 8)
+    # Expert 1 moves between offsets 2048 and 0 while the peer buffers stay the same size.
+    for start in (0, 1):
+        mask = torch.zeros_like(scores, dtype=torch.bool)
+        mask[:, first + start : first + start + 2] = True
+        mask[:, first + 3] = True
+        masks.append(mask)
+
+    caller = torch.cuda.current_stream(device)
+    streams = [torch.cuda.Stream(device=device) for _ in masks]
+    for stream in streams:
+        stream.wait_stream(caller)
+    pending = []
+    for _ in range(4):
+        for stream, mask in zip(streams, masks):
+            with torch.cuda.stream(stream):
+                pending.append(t.try_dispatch(x, routing_map=mask, probs=scores))
+    for stream in streams:
+        caller.wait_stream(stream)
+    for i, batch in enumerate(pending):
+        counts = torch.zeros(32, dtype=torch.long)
+        counts[i % 2 : i % 2 + 2] = len(x)
+        counts[3] = len(x)
+        pp = (32 * rank + torch.arange(32)).repeat_interleave(counts).float()
+        check_bits("stream counts", batch.tokens_per_expert, counts)
+        check_bits("stream tokens", batch.tokens, expected)
+        check_bits("stream scores", batch.probs, pp.to(device))
+    if rank == 0:
+        print("PASS alternating dispatch streams and routes", flush=True)
+
+
+def check_missing_grads(t, group, device):
+    """A missing gradient must clear its slots, even on ranks with a frozen router."""
+    rank = group.rank()
+    owner = (rank + 1) % 8
+    # Rank 0 has no input tokens. Rank 1 receives no rows.
+    x = torch.ones((2048 if rank else 0, 2048), dtype=torch.bfloat16, device=device)
+    x.requires_grad_()
+    mask = torch.zeros((len(x), 256), dtype=torch.bool, device=device)
+    mask[:, 32 * owner] = True
+    for mode in ("probs", "tokens", "mixed"):
+        # In mixed mode odd ranks must return score gradients to even sources.
+        frozen = mode == "mixed" and rank % 2 == 1
+        scores = mask.float().requires_grad_(not frozen)
+        batch = t.try_dispatch(x, routing_map=mask, probs=scores)
+        use_tokens = mode == "tokens" or (mode == "mixed" and rank % 2 == 0)
+        loss = (batch.tokens if use_tokens else batch.probs).sum()
+        dx, *ds = torch.autograd.grad(loss, (x,) if frozen else (x, scores))
+        owner_used_tokens = mode == "tokens" or (mode == "mixed" and owner % 2 == 0)
+        check_bits("partial token gradient", dx, torch.full_like(x, int(owner_used_tokens)))
+        if not frozen:
+            expected = torch.zeros_like(scores) if owner_used_tokens else mask.float()
+            check_bits("partial score gradient", ds[0], expected)
+    if rank == 0:
+        print("PASS partial gradients, frozen routers and empty ranks", flush=True)
+
+
+def check_inplace(t, group, device):
+    """Compare in-place activation and score reshaping with out-of-place autograd."""
+    x = torch.ones((2048, 2048), dtype=torch.bfloat16, device=device)
+    x[:, 1::2] = -1
+    x.requires_grad_()
+    mask = torch.zeros((len(x), 256), device=device, dtype=torch.bool)
+    mask[:, 32 * ((group.rank() + 1) % 8)] = True
+    scores = mask.float().requires_grad_()
+
+    def run(inplace):
+        batch = t.try_dispatch(x, routing_map=mask, probs=scores)
+        a, b = batch.tokens, batch.probs
+        before = (a._version, b._version)
+        tokens = a.relu_() if inplace else a.relu()
+        weights = b.unsqueeze_(1) if inplace else b.unsqueeze(1)
+        if (a._version, b._version) != tuple(v + int(inplace) for v in before):
+            raise AssertionError("Incorrect dispatch output version counters")
+        y = t.combine((tokens.float() * weights).bfloat16(), handle=batch.handle)
+        return y, *torch.autograd.grad(y, (x, scores), torch.ones_like(y))
+
+    reference = run(False)
+    check_bits("ReLU output", reference[0], x.relu())
+    check_bits("ReLU backward", reference[1], x.relu())
+    check_bits("weight backward", reference[2], mask.float() * 1024)
+    actual = run(True)
+    for name, value, expected in zip(("output", "dx", "ds"), actual, reference):
+        check_bits(f"in-place {name}", value, expected)
+    if group.rank() == 0:
+        print("PASS in-place dispatch outputs, versions and gradients", flush=True)
+
+
+def check_initial_oom(args):
+    """Fail the first status allocation and disallow a second device allocation to vote."""
+    empty = torch.empty
+    injected = False
+    rank = args["ep_group"].rank()
+
+    def fail(*shape, **kwargs):
+        nonlocal injected
+        if kwargs.get("device") == args["device"]:
+            if injected:
+                raise AssertionError("Allocated another CUDA tensor to report OOM")
+            if shape == (1,) and kwargs.get("dtype") == torch.int32:
+                injected = True
+                raise torch.OutOfMemoryError("initial status allocation")
+        return empty(*shape, **kwargs)
+
+    try:
+        with patch.object(torch, "empty", fail if rank == 3 else empty):
+            FusedMoETransport.try_create(**args)
+    except torch.OutOfMemoryError:
+        if injected != (rank == 3):
+            raise AssertionError("Unexpected source of initialization OOM")
+        return
+    raise AssertionError("Expected all ranks to reject the first initialization")
+
+
 def check_allocation_failures(t, group, device):
     """Inject one local OOM per phase and require recovery on every rank."""
     x = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -148,21 +271,28 @@ def check_allocation_failures(t, group, device):
     mask[:, ::32] = True
     kwargs = dict(routing_map=mask, probs=mask.float().requires_grad_())
 
-    def reject(owner, method, fn):
+    def reject(owner, method, fn, dtype=None):
         original = getattr(owner, method)
+        injected = False
 
         def fail(*args, **kwargs):
+            nonlocal injected
             if method == "new_empty" and args[0].dtype != torch.bfloat16:
                 return original(*args, **kwargs)
+            if dtype is not None and kwargs.get("dtype") != dtype:
+                return original(*args, **kwargs)
+            injected = True
             raise torch.OutOfMemoryError("injected on rank 3")
 
         replacement = fail if group.rank() == 3 else original
-        with patch.object(owner, method, replacement):
-            try:
+        try:
+            with patch.object(owner, method, replacement):
                 fn()
-            except torch.OutOfMemoryError:
-                dist.barrier(group)
-                return
+        except torch.OutOfMemoryError:
+            if injected != (group.rank() == 3):
+                raise AssertionError(f"Unexpected source of OOM from {method}")
+            dist.barrier(group)
+            return
         raise AssertionError(f"Expected a collective OOM from {method}")
 
     def dispatch():
@@ -176,10 +306,16 @@ def check_allocation_failures(t, group, device):
         return t.combine(batch.tokens, handle=batch.handle)
 
     reject(torch.Tensor, "new_empty", combine)
+    reject(torch.Tensor, "copy_", combine)
     output = combine()
     reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(output.sum(), batch.tokens))
     batch = dispatch()
     reject(torch.Tensor, "new_empty", lambda: torch.autograd.grad(batch.tokens.sum(), x))
+    batch = dispatch()
+    reject(torch, "zeros", lambda: torch.autograd.grad(batch.probs.sum(), x), torch.bfloat16)
+    batch = dispatch()
+    reject(torch, "zeros", lambda: torch.autograd.grad(batch.tokens.sum(), x), torch.float32)
+    batch = dispatch()
     check_bits("recovery", combine(), 8 * x)
     if group.rank() == 0:
         print("PASS collective OOM and recovery", flush=True)
@@ -247,7 +383,10 @@ def main():
         with patch.dict(os.environ, NVTE_MOE_FUSED_TRANSPORT="1"):
             if FusedMoETransport.try_create(**args, mode="0") is not TransportFallback.DISABLED:
                 raise AssertionError("Explicit disable must override the environment")
+            check_initial_oom(args)
             t = FusedMoETransport.try_create(**args)
+            if group.rank() == 0:
+                print("PASS first status allocation OOM and retry", flush=True)
         check_case(t, group, device, [2049] * 8, single_owner=True)
         check_case(t, group, device, [0, 65, 257, 513, 1025, 1537, 2047, 2048], single_owner=False)
         check_case(t, group, device, [8192] * 8, single_owner=False)
@@ -266,6 +405,9 @@ def main():
         check_score_grad(device)
         check_rejections(t, group, device)
         check_allocation_failures(t, group, device)
+        check_streams(t, group, device)
+        check_missing_grads(t, group, device)
+        check_inplace(t, group, device)
     finally:
         dist.destroy_process_group()
 

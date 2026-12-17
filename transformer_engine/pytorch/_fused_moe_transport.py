@@ -55,6 +55,7 @@ class FusedMoETransport:
         self._device = device
         self._backend = backend
         self._sequence = 0
+        self._vote_stream = None
         self._modes = torch.empty(5, device=device, dtype=torch.int64)
 
     @staticmethod
@@ -119,8 +120,10 @@ class FusedMoETransport:
             if _peer_supported(ep_group, current):
                 from . import _sail_ep
 
-                with _sail_ep.initialize(ep_group, current):
-                    return cls(ep_group, current, _sail_ep)
+                with _sail_ep.initialize(ep_group, current) as stream:
+                    transport = cls(ep_group, current, _sail_ep)
+                    transport._vote_stream = stream
+                    return transport
         raise RuntimeError("Fused MoE transport requires a supported intra-node SAIL EP8 group")
 
     def try_dispatch(self, tokens, *, routing_map, probs) -> DispatchResult:
@@ -158,17 +161,27 @@ class FusedMoETransport:
                 if expert_output.data_ptr() % 16:
                     expert_output = expert_output.clone()
                 out = expert_output.new_empty((handle.context[1].tokens, 2048))
-            modes.copy_(
-                torch.tensor(
-                    [valid and not grad, grad, sequence, -sequence, 0],
-                    dtype=torch.int64,
-                    device="cpu",
-                )
-            )
         except torch.OutOfMemoryError:
-            modes.fill_(-1)
-        dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
-        inference, training, low, negative_high, failure = modes.tolist()
+            # No output was allocated. Report the failure in the same collective.
+            out = None
+        # Only the validation result is needed on the host. Keep the input
+        # and output on the caller stream, independent of this small vote.
+        with torch.cuda.stream(self._vote_stream):
+            if valid and out is None:
+                modes.fill_(-1)
+            else:
+                try:
+                    modes.copy_(
+                        torch.tensor(
+                            [valid and not grad, grad, sequence, -sequence, 0],
+                            dtype=torch.int64,
+                            device="cpu",
+                        )
+                    )
+                except torch.OutOfMemoryError:
+                    modes.fill_(-1)
+            dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
+            inference, training, low, negative_high, failure = modes.tolist()
         if failure:
             raise torch.OutOfMemoryError("An EP rank could not allocate the combine output")
         if out is None or not (inference or training) or low != -negative_high:
