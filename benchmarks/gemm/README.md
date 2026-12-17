@@ -217,6 +217,14 @@ Layout vs replay form:
 | `NN` | dgrad | `backward()` | 2: dgrad(NN) + wgrad(TN) |
 | `TN` | wgrad | same (compare the 2nd line) | 2 |
 
+For SM89 small-K replays, the `_ne4` suffix records the host's four-column
+configuration. The device can distribute individual 256×256 output tiles
+when all experts have the same power-of-two M of at least 256, N is 2048,
+and K is 256, 512 or 1024. Each CTA prefetches the first two K blocks of
+its next tile while completing the current tile. Use cases 01, 11 and 12
+in `grouped_gemm_rtc_ci_cases.txt` to compare the two layouts and different
+expert counts. Compare device time with the same tag and API across builds.
+
 ### Case 4: production capture -> batch replay loop
 
 ```bash

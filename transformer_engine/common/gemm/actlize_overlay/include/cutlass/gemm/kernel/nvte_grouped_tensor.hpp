@@ -89,6 +89,91 @@ struct NvteNativeGrouped {
     __syncthreads();
   }
 
+  // Only dispatch the measured row-major A cases. For nonuniform M or
+  // device scalars that require accumulation, keep the original scheduler.
+  static constexpr bool StreamShape =
+      CommonN == 2048 && (CommonK == 256 || CommonK == 512 || CommonK == 1024);
+
+  // At a tile boundary the next job can belong to another expert. Keep
+  // the full K descriptors so that its AIU bounds and strides remain valid.
+  struct OutputTile {
+    uint64_t a, b, d;
+    int ni;
+    int mi = 0;
+    int k = CommonK;
+  };
+
+  template <int M, int N, class Fetch>
+  CUTLASS_DEVICE static void run_stream(int id, int stride, int work, Fetch fetch, char* smem) {
+    using namespace cute;
+    static_assert(BM == 256 && BN == 256 && BK == 64 && Mainloop::DispatchPolicy::Stages == 3);
+    static_assert(M % BM == 0 && N % BN == 0);
+    if (id >= work) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    auto operands = [&](OutputTile t) {
+      const int k = CommonK ? CommonK : t.k;
+      auto da = packed_stride<typename Mainloop::InternalStrideA>(M, k);
+      auto db = packed_stride<typename Mainloop::InternalStrideB>(N, k);
+      auto a =
+          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(t.a)), make_shape(M, k), da);
+      auto b =
+          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(t.b)), make_shape(N, k), db);
+      auto pos = make_coord(t.mi, t.ni, _);
+      auto ga = local_tile(make_mix_tensor_like(a), TileShape{}, pos, Step<_1, Underscore, _1>{});
+      auto gb = local_tile(make_mix_tensor_like(b), TileShape{}, pos, Step<Underscore, _1, _1>{});
+      struct Inputs {
+        Mainloop loop;
+        decltype(ga) a;
+        decltype(gb) b;
+      };
+      return Inputs{Mainloop(make_shape(M, N, k), da, db), ga, gb};
+    };
+    auto can_prefetch = [](int k) { return k >= 3 * BK && k % BK == 0; };
+    TiledMma mma;
+    int read = 0;
+    bool loaded = false;
+    OutputTile cur = fetch(id);
+    while (true) {
+      id += stride;
+      const bool more = id < work;
+      OutputTile after = more ? fetch(id) : cur;
+      const int k = CommonK ? CommonK : cur.k;
+      if (can_prefetch(k)) {
+        const bool link = more && can_prefetch(CommonK ? CommonK : after.k);
+        auto data = operands(cur);
+        auto next = operands(link ? after : cur);
+        auto acc = partition_fragment_C(mma, take<0, 2>(TileShape{}));
+        clear(acc);
+        data.loop.template operator()<0, true>(
+            acc, data.a, data.b, acc, make_coord_iterator(shape<2>(data.a)), k / BK,
+            make_coord(BM, BN, 0), tid, smem, next, &read, loaded, link);
+        // Only the register-to-global store can run over a live input ring.
+        Epilogue::store_full_tile(reinterpret_cast<ElementD*>(cur.d), M, N, TileShape{},
+                                  make_coord(cur.mi, cur.ni, _, 0), acc, mma, tid);
+        loaded = link;
+        if (!link) {
+          cp_async_wait<0>();
+          __syncthreads();
+          read = 0;
+        }
+      } else {
+        // A short or empty reduction breaks the stream on both sides.
+        NativeExpert e{};
+        e.a = cur.a;
+        e.b = cur.b;
+        e.d = cur.d;
+        e.m = M;
+        e.n = N;
+        e.k = k;
+        e.alpha = 1.f;
+        run_tile<true, true>(e, cur.mi, cur.ni, smem);
+        loaded = false;
+      }
+      if (!more) break;
+      cur = after;
+    }
+  }
+
   template <bool FullOutput = false, bool IssueEarly = false>
   CUTLASS_DEVICE static void run_tile(const NativeExpert& expert, int mi, int ni, char* smem) {
     NativeExpert e = expert;
@@ -155,6 +240,39 @@ struct NvteNativeGrouped {
 
   CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
     if (p.experts == nullptr) {
+#if NVTE_GG_ARCH == 89 && !NVTE_GG_TRANS_A
+      if constexpr (StreamShape) {
+        constexpr int cols = CommonN / BN;
+        const int m = p.uniform.m;
+        const int tiles = (m / BM) * cols;
+        // The host may have counted four-column tasks. Recover the full
+        // output grid before distributing single tiles to the resident CTAs.
+        const uint64_t work = p.uniform.end * (EnableNExpand ? 4 : 1);
+        if (m >= BM && !(m & (m - 1)) && work >= 4 * gridDim.x && work + gridDim.x <= INT_MAX) {
+          const int shift = __ffs(tiles) - 1;
+          const int scalars = p.scalar_stride ? static_cast<int>(work) >> shift : 1;
+          bool overwrite = true;
+          for (int g = static_cast<int>(threadIdx.x) % 32; g < scalars; g += 32)
+            overwrite &= p.alpha[g] == 1 && p.beta[g] == 0;
+          if (__all_sync(0xffffffff, overwrite)) {
+            run_stream<BM, CommonN>(
+                static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), static_cast<int>(work),
+                [&](int i) {
+                  const uint64_t group = i >> shift;
+                  const uint64_t row = static_cast<uint64_t>(i / cols) * BM;
+                  const int ni = i % cols;
+                  return OutputTile{p.uniform.a + row * CommonK * sizeof(ElementA),
+                                    p.uniform.b + group * CommonN * CommonK * sizeof(ElementB),
+                                    p.uniform.d + row * CommonN * sizeof(ElementD),
+                                    ((i & (tiles - 1)) / cols) & 1 ? cols - 1 - ni : ni};
+                },
+                smem);
+            return;
+          }
+        }
+      }
+#endif
+
       // Uniform packed storage has fixed strides and needs no setup kernel.
       for (uint64_t id = blockIdx.x; id < p.uniform.end; id += gridDim.x) {
         int group, local, mi, ni;
@@ -247,6 +365,62 @@ struct NvteListGrouped {
     using namespace cute;
     uint64_t id = blockIdx.x + uint64_t(gridDim.x) * blockIdx.y;
     uint64_t stride = uint64_t(gridDim.x) * gridDim.y;
+#if NVTE_GG_ARCH == 89 && !NVTE_GG_TRANS_A
+    using Gemm = NvteNativeGrouped<Mainloop, Epilogue, Expand, CommonN, CommonK>;
+    if constexpr (Gemm::StreamShape) {
+      constexpr int cols = CommonN / 256;
+      const int groups = p.problem_shape.num_groups;
+      const int m = groups > 0 ? get<0>(p.problem_shape.get_problem_shape(0)) : 0;
+      const int tiles = (m / 256) * cols;
+      const uint64_t work = static_cast<uint64_t>(groups) * tiles;
+      if (m >= 256 && !(m & (m - 1)) && work > stride && work + stride <= INT_MAX) {
+        // A warp checks the entire list before it enters the fast path.
+        // Every warp sees the same immutable descriptor table.
+        bool uniform = true;
+        for (int g = static_cast<int>(threadIdx.x) % 32; g < groups; g += 32) {
+          uniform &= get<0>(p.problem_shape.get_problem_shape(g)) == m;
+          if constexpr (!Expand) {
+            uniform &= ((reinterpret_cast<uint64_t>(p.mainloop.ptr_A[g]) |
+                         reinterpret_cast<uint64_t>(p.mainloop.ptr_B[g]) |
+                         reinterpret_cast<uint64_t>(p.epilogue.ptr_D[g])) &
+                        15) == 0;
+          }
+        }
+        if (__all_sync(0xffffffff, uniform)) {
+          const int shift = __ffs(tiles) - 1;
+          int turn = 0;
+          typename Gemm::OutputTile lane{};
+          // Each lane resolves one task. Broadcast its pointers to the warp
+          // when the CTA reaches it, then refill after 32 iterations.
+          Gemm::template run_stream<256, CommonN>(
+              static_cast<int>(id), static_cast<int>(stride), static_cast<int>(work),
+              [&](int i) {
+                const int lane_id = turn++ & 31;
+                if (lane_id == 0) {
+                  const uint64_t task = i + stride * (threadIdx.x % 32);
+                  i = task < work ? static_cast<int>(task) : i;
+                  const int group = i >> shift;
+                  const int mi = (i & (tiles - 1)) / cols;
+                  const int ni = i % cols;
+                  const uint64_t row = static_cast<uint64_t>(mi) * 256;
+                  lane = typename Gemm::OutputTile{
+                      reinterpret_cast<uint64_t>(p.mainloop.ptr_A[group]) + row * CommonK * 2,
+                      reinterpret_cast<uint64_t>(p.mainloop.ptr_B[group]),
+                      reinterpret_cast<uint64_t>(p.epilogue.ptr_D[group]) + row * CommonN * 2,
+                      mi & 1 ? cols - 1 - ni : ni};
+                }
+                return typename Gemm::OutputTile{__shfl_sync(0xffffffff, lane.a, lane_id),
+                                                 __shfl_sync(0xffffffff, lane.b, lane_id),
+                                                 __shfl_sync(0xffffffff, lane.d, lane_id),
+                                                 __shfl_sync(0xffffffff, lane.ni, lane_id)};
+              },
+              smem);
+          return;
+        }
+      }
+    }
+#endif
+
     for (int g = 0; g < p.problem_shape.num_groups; ++g) {
       auto shape = p.problem_shape.get_problem_shape(g);
       const int m = get<0>(shape);

@@ -207,31 +207,19 @@ struct CollectiveMma<
     return cutlass::Status::kSuccess;
   }
 
+  struct NoPrefetch {};
+
   /// Perform a collective-scoped matrix multiply-accumulate.
   // A split CTA may reserve some warps for the previous tile's epilogue.
   // A zero count retains the CTA-wide barriers of a regular collective.
-  template <
-    int MmaThreads = 0,
-    bool IssueEarly = false,
-    bool SingleIssuer = false,
-    class FrgTensorD,
-    class TensorA,
-    class TensorB,
-    class FrgTensorC,
-    class KTileIterator,
-    class ResidueMNK
-  >
-  CUTLASS_DEVICE void
-  operator() (
-      FrgTensorD &accum,
-      TensorA gA,
-      TensorB gB,
-      FrgTensorC const &src_accum,
-      KTileIterator k_tile_iter, int k_tile_count,
-      ResidueMNK residue_mnk,
-      int thread_idx,
-      char *smem_buf)
-  {
+  template <int MmaThreads = 0, bool IssueEarly = false, bool SingleIssuer = false,
+            class FrgTensorD, class TensorA, class TensorB, class FrgTensorC, class KTileIterator,
+            class ResidueMNK, class Next = NoPrefetch>
+  CUTLASS_DEVICE void operator()(FrgTensorD& accum, TensorA gA, TensorB gB,
+                                 FrgTensorC const& src_accum, KTileIterator k_tile_iter,
+                                 int k_tile_count, ResidueMNK residue_mnk, int thread_idx,
+                                 char* smem_buf, Next successor = {}, int* ring = nullptr,
+                                 bool preloaded = false, bool has_next = false) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -294,19 +282,27 @@ struct CollectiveMma<
     // A ragged reduction may explicitly opt in when a spare stage is available.
     constexpr bool early_issue = IssueEarly;
 #endif
+    constexpr bool linked = !cute::is_same_v<Next, NoPrefetch>;
     constexpr int prefill = early_issue ? DispatchPolicy::Stages - 1 : DispatchPolicy::Stages;
-    CUTLASS_PRAGMA_UNROLL
-    for (int k_pipe = 0; k_pipe < prefill; ++k_pipe) {
-      if (k_tile_count > 0) {
-        copy_aiu<SplitAIU>(
-          gmem_tiled_copy_A, tAgA(_,_,_,k_tile), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,k_tile), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
+    // A linked CTA inherits a rotated ring. Its previous tile already
+    // issued the prologue and waited for the first stage at the last MMA.
+    static_assert(!linked || (early_issue && DispatchPolicy::Stages == 3));
+    const int base = linked ? *ring : 0;
+    if (linked && preloaded) {
+      k_tile = prefill;
+      k_tile_count -= prefill;
+    } else {
+      CUTLASS_PRAGMA_UNROLL
+      for (int k_pipe = 0; k_pipe < prefill; ++k_pipe) {
+        if (k_tile_count > 0) {
+          copy_aiu<SplitAIU>(gmem_tiled_copy_A, tAgA(_, _, _, k_tile), tAsA(_, _, _, k_pipe),
+                             gmem_tiled_copy_B, tBgB(_, _, _, k_tile), tBsB(_, _, _, k_pipe),
+                             warp_idx);
+        }
+        cp_async_fence();
+        --k_tile_count;
+        ++k_tile;
       }
-      cp_async_fence();
-      --k_tile_count;
-      ++k_tile;
     }
 
     //
@@ -348,9 +344,9 @@ struct CollectiveMma<
     //
 
     // Current pipe index in smem to read from
-    int smem_pipe_read  = 0;
+    int smem_pipe_read = base;
     // Current pipe index in smem to write to
-    int smem_pipe_write = early_issue ? prefill : 0;
+    int smem_pipe_write = early_issue ? (base == 0 ? prefill : base - 1) : base;
 
     Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
     Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
@@ -360,8 +356,10 @@ struct CollectiveMma<
     auto K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
 
     // Only the first tile must be ready for the initial register load.
-    cp_async_wait<prefill - 1>();
-    sync_mma();
+    if (!linked || !preloaded) {
+      cp_async_wait<prefill - 1>();
+      sync_mma();
+    }
 
     // Prefetch the first rmem from the first k-tile
     copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
@@ -380,6 +378,15 @@ struct CollectiveMma<
           gmem_tiled_copy_B, tBgB(_,_,_,k_tile), tBsB(_,_,_,smem_pipe_write),
           warp_idx
         );
+      } else if constexpr (linked) {
+        // The final two issues belong to the next independent output tile.
+        if (has_next) {
+          auto sa = gmem_thr_copy_A.partition_S(successor.a);
+          auto sb = gmem_thr_copy_B.partition_S(successor.b);
+          copy_aiu<SplitAIU>(successor.loop.gmem_tiled_copy_A, sa(_, _, _, -k_tile_count),
+                             tAsA(_, _, _, smem_pipe_write), successor.loop.gmem_tiled_copy_B,
+                             sb(_, _, _, -k_tile_count), tBsB(_, _, _, smem_pipe_write), warp_idx);
+        }
       }
       cp_async_fence();
     };
@@ -465,6 +472,7 @@ struct CollectiveMma<
       }); // for_each
     }
 
+    if constexpr (linked) *ring = smem_pipe_read;
     // no need sync after remove useless AIU load
     // cp_async_wait<0>();
     // __syncthreads();

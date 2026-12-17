@@ -151,7 +151,9 @@ def test_indexed_wgrad_uses_each_experts_reduction_length(m, n):
     torch.manual_seed(613)
     stride = 1216
     counts = [0, 512, 959, 960, 1024, 1088, 1152, 1153] * 4
-    counts[8] = 1025
+    # W1 crosses expert boundaries in a single CTA. Exercise all ring rotations,
+    # then interrupt prefetch with short, empty and unaligned reductions.
+    counts[8:16] = [192, 256, 320, 64, 128, 0, 1025, 512]
     lengths = torch.tensor(counts, dtype=torch.int32, device="cuda")
     offsets = torch.arange(len(counts) + 1, dtype=torch.int32, device="cuda") * stride
     x = torch.full((len(counts) * stride, n), 7, dtype=torch.bfloat16, device="cuda")
@@ -162,7 +164,7 @@ def test_indexed_wgrad_uses_each_experts_reduction_length(m, n):
         x[active].random_(-1, 2)
         dy[active].random_(-1, 2)
     tex.mega_moe_wgrad(dy, x, offsets, grads, False, lengths)
-    # Check both sides of every output tile, including the two four-column W1 groups.
+    # Check both sides of every output tile, including expert transitions.
     rows = torch.arange(0, m, 256, device=x.device)
     rows = torch.cat((rows, rows + 255))
     cols = torch.arange(0, n, 256, device=x.device)

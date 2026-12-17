@@ -941,12 +941,17 @@ def test_grouped_tensor_reuses_list_workspace(monkeypatch, offset):
 
 
 @pytest.mark.parametrize("api", ["ordinary", "grouped_tensor"])
-@pytest.mark.parametrize("layout,m,n,k,expand", [
-    ("NN", 2048, 2048, 512, True),
-    ("TN", 2048, 2048, 1024, True),
-    ("TN", 259, 1536, 256, False),
-    ("NN", 256, 1024, 2304, False),
-])
+@pytest.mark.parametrize(
+    "layout,m,n,k,expand",
+    [
+        # 2048 tiles on 39 CUs force the list scheduler to refill its 32-lane pointer batch.
+        ("NN", 4096, 2048, 256, True),
+        ("NN", 2048, 2048, 512, True),
+        ("TN", 2048, 2048, 1024, True),
+        ("TN", 259, 1536, 256, False),
+        ("NN", 256, 1024, 2304, False),
+    ],
+)
 def test_rtc_nexpand(api, layout, m, n, k, expand):
     if torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("N_expand requires PPU sm89")

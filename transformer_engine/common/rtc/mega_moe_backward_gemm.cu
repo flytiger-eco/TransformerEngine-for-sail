@@ -147,34 +147,37 @@ __device__ __forceinline__ void dense_wgrad(const Args &p, char *smem) {
 __device__ void direct_wgrad(const Args &p, char *smem) {
   constexpr int m = NVTE_MOE_WEIGHT_ROWS, n = NVTE_MOE_COMMON_N;
   static_assert((m == 1024 && n == 2048) || (m == 2048 && n == 512));
-  constexpr int columns = n == 2048 ? 4 : 1;
-  constexpr int tasks_per_row = n / (256 * columns);
-  constexpr int tasks_per_expert = (m / 256) * tasks_per_row;
-  for (int task = blockIdx.x; task < Args::kMaxExperts * tasks_per_expert; task += gridDim.x) {
-    const int g = task / tasks_per_expert;
-    const int row = (task % tasks_per_expert) / tasks_per_row;
-    const int col = (task % tasks_per_row) * columns;
+  // Both projections have complete output tiles. K is the live reduction
+  // length and can differ between successive tasks on the same CTA.
+  constexpr int cols = n / 256;
+  constexpr int tiles = (m / 256) * cols;
+  auto fetch = [&](int task) {
+    const int g = task / tiles;
     const int begin = min(max(0, p.offsets[g]), p.rows);
     const int end = min(max(begin, p.offsets[g + 1]), p.rows);
-    cutlass::gemm::kernel::NativeExpert e{};
-    e.m = m;
-    e.n = n;
-    e.k = min(end - begin, max(0, p.reduction_rows[g]));
-    e.alpha = 1.f;
-    e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(begin) * m * sizeof(Element);
-    e.b = reinterpret_cast<uint64_t>(p.b) + int64_t(begin) * n * sizeof(Element);
-    e.d = reinterpret_cast<uint64_t>(p.expert[g]);
-    e.c = e.d;
-    if constexpr (columns == 4) {
-      if (e.k % 64 == 0 && ((e.k > 0 && e.k <= 512) || (e.k >= 960 && e.k <= 1152))) {
-        RaggedGemm::run_nexpand(e, row, col, smem);
-        continue;
-      }
-      for (int i = 0; i < columns; ++i) RaggedGemm::run_tile(e, row, col + i, smem);
-    } else {
-      // W2 has complete 256x256 output tiles and aligned BF16 destinations.
-      // Only K varies. Prefill two stages and issue the third alongside MMA.
-      RaggedGemm::run_tile<true, true>(e, row, col, smem);
+    const int k = min(end - begin, max(0, p.reduction_rows[g]));
+    const auto a =
+        reinterpret_cast<uint64_t>(p.a) + static_cast<int64_t>(begin) * m * sizeof(Element);
+    const auto b =
+        reinterpret_cast<uint64_t>(p.b) + static_cast<int64_t>(begin) * n * sizeof(Element);
+    return RaggedGemm::OutputTile{
+        a, b, reinterpret_cast<uint64_t>(p.expert[g]), task % cols, task % tiles / cols, k};
+  };
+  if constexpr (n == 2048) {
+    RaggedGemm::run_stream<m, n>(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x),
+                                 Args::kMaxExperts * tiles, fetch, smem);
+  } else {
+    for (int task = blockIdx.x; task < Args::kMaxExperts * tiles; task += gridDim.x) {
+      const auto t = fetch(task);
+      cutlass::gemm::kernel::NativeExpert e{};
+      e.m = m;
+      e.n = n;
+      e.k = t.k;
+      e.a = t.a;
+      e.b = t.b;
+      e.d = t.d;
+      e.alpha = 1.f;
+      RaggedGemm::run_tile<true, true>(e, t.mi, t.ni, smem);
     }
   }
 }
