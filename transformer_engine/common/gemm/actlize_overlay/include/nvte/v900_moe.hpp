@@ -214,6 +214,12 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
       int m = j / (N / 128) * 256, n = j % (N / 128) * 128;
       if constexpr (Remote) {
         m = physical(m, e.m);
+      } else if constexpr (M == 2 * I && N == H) {
+        // dW1 has 18 x 40 output tiles. Traverse two N columns at a
+        // time so neighboring CTAs reuse the same long X panels.
+        constexpr int kRowTiles = M / 256;
+        m = (j / 2 % kRowTiles) * 256;
+        n = (j / (2 * kRowTiles) * 2 + j % 2) * 128;
       }
       PG::tma_tile<false, Remote ? PG::PeerStore : 3, true>(e, m, n, smem, cursor, maps.map[0],
                                                             maps.map[1], 0, sf);
