@@ -139,16 +139,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_SOURCE_DIR}/gemm/rtc/cutlass_grouped_gemm.cu")
 file(COPY "${ACTLIZE_INCLUDE_DIR}/"
      DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/")
-file(COPY "${ACTLIZE_OVERLAY_INCLUDE_DIR}/cutlass/"
-     DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/cutlass/")
 # cudafy.py locates tools headers as <include_dir>/../tools/util/include, so
 # the effective tree must mirror the actlize repo layout.
 file(COPY "${ACTLIZE_TOOLS_INCLUDE_DIR}/"
      DESTINATION "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}/")
 
-# Run cudafy on the effective tree (hggc -> cuda mechanical conversion).
-# Idempotent; the overlay files are already in CUDA form and pass through
-# unchanged, and the submodule working tree is left pristine.
+# Convert the base headers in the build tree, leaving the submodule untouched.
 execute_process(
   COMMAND python3 ${NVTE_ROOT_DIR}/3rdparty/cudafy-for-sail/cudafy.py
           actlize --version=1.0.0 ${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}
@@ -162,11 +158,41 @@ if(NOT CUDAFY_RESULT EQUAL 0)
 endif()
 message(STATUS "cudafy.py actlize (effective tree) done")
 
-# The RTC grouped-GEMM path compiles against the effective tree: pristine
-# actlize + TE overlay files, cudafy-converted. Runtime NVRTC resolves this
+# Overlay headers are already in CUDA form. Copy them by content so a base
+# header with the same timestamp cannot shadow the maintained version.
+foreach(overlay IN LISTS NVTE_GG_OVERLAY_HEADERS)
+  file(RELATIVE_PATH rel "${ACTLIZE_OVERLAY_INCLUDE_DIR}" "${overlay}")
+  configure_file("${overlay}" "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}/${rel}" COPYONLY)
+endforeach()
+
+# The RTC grouped-GEMM path compiles against the effective tree:
+# cudafy-converted actlize + the CUDA-ready TE overlay. Runtime NVRTC resolves this
 # same directory via the build-time baked path (string_path_cutlass3_include).
 set(CUTLASS3_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}")
 set(CUTLASS3_TOOLS_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}")
+
+# The 1.7 CuTe headers and ACTLIZE 1.0 both define cute:: and cutlass::.
+# Keep the former out of the host include path and select it only for V900 RTC.
+set(NVTE_V900_CUTLASS_DIR "$ENV{NVTE_V900_CUTLASS_DIR}" CACHE PATH
+    "Override the pinned 3rdparty/cutlass3 checkout for PPU V900 RTC")
+set(V900_CUTLASS_INCLUDE "")
+if(NOT NVTE_V900_CUTLASS_DIR AND "90" IN_LIST NVTE_STANDARD_ARCHS
+   AND IS_DIRECTORY "${NVTE_ROOT_DIR}/3rdparty/cutlass3/include")
+  get_filename_component(NVTE_V900_CUTLASS_DIR "${NVTE_ROOT_DIR}/3rdparty/cutlass3" ABSOLUTE)
+endif()
+if(NVTE_V900_CUTLASS_DIR)
+  set(V900_CUTLASS_INCLUDE "${NVTE_V900_CUTLASS_DIR}/include")
+  if(NOT EXISTS "${V900_CUTLASS_INCLUDE}/ppu/cute/arch/mma_acompute10700.hpp")
+    message(FATAL_ERROR "NVTE_V900_CUTLASS_DIR must point to the 1.7 cutlass3 checkout")
+  endif()
+  install(DIRECTORY "${V900_CUTLASS_INCLUDE}/" DESTINATION include/cutlass3_v900
+          FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl" PATTERN "*.cuh")
+elseif("90" IN_LIST NVTE_STANDARD_ARCHS AND (DEFINED ENV{PPU_SDK} OR DEFINED ENV{PPU_HOME}))
+  message(FATAL_ERROR
+    "V900 RTC requires the pinned CUTLASS 1.7 headers. Run "
+    "`git submodule update --init --checkout -- 3rdparty/cutlass3` from the repo root "
+    "or set NVTE_V900_CUTLASS_DIR to a CUTLASS 1.7 checkout.")
+endif()
 
 # Python
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
@@ -701,6 +727,7 @@ make_string_header("${cuda_include_path}"
                    string_path_cuda_include)
 make_string_header("${CUTLASS3_INCLUDE_DIR}"
                    string_path_cutlass3_include)
+make_string_header("${V900_CUTLASS_INCLUDE}" string_path_v900_cutlass_include)
 make_string_header_from_file(transpose/rtc/cast_transpose_fusion.cu
                              string_code_transpose_rtc_cast_transpose_fusion_cu)
 make_string_header_from_file(transpose/rtc/cast_transpose.cu
@@ -868,6 +895,7 @@ install(TARGETS transformer_engine DESTINATION .)
 # Install CUTLASS 3.x + PPU headers for runtime NVRTC compilation.
 # Wheels resolve this directory relative to the installed shared library.
 install(DIRECTORY "${CUTLASS3_INCLUDE_DIR}/cutlass"
+                  "${CUTLASS3_INCLUDE_DIR}/nvte"
                   "${CUTLASS3_INCLUDE_DIR}/cute"
                   "${CUTLASS3_INCLUDE_DIR}/ppu"
         DESTINATION include/cutlass3

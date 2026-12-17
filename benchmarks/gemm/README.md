@@ -14,6 +14,112 @@ Components:
 | Replay tool | `benchmarks/gemm/replay_tag.py` | tag line -> runnable harness |
 | Sample | `benchmarks/gemm/uneven_m_demo.py` | generates an uneven-m tag |
 
+## V900 replay
+
+Use a PPU SDK that supports NVRTC `sm_90a` and set `NVTE_CUDA_ARCHS=90`.
+With `PPU_SDK` or `PPU_HOME` set, the Python build initializes the pinned
+`3rdparty/cutlass3` submodule for V900. This requires SSH access to
+`btv1.7-libs/cutlass3`. Normal recursive checkouts skip this private dependency.
+For a direct CMake build, initialize it explicitly from the repository root.
+
+```bash
+git submodule update --init --checkout -- 3rdparty/cutlass3
+```
+
+V900 RTC uses the pinned CUTLASS 1.7 headers together with the TE overlay.
+Keep the ACTLIZE submodule in place for the overlay and SM80/SM89 builds.
+To use a separate checkout, set `NVTE_V900_CUTLASS_DIR` to its root before
+configuring CMake. Clear an earlier override with `-UNVTE_V900_CUTLASS_DIR`
+and unset the environment variable to return to the pinned version.
+
+On a V900 PPU, run these commands from the TE checkout. Each invocation uses
+a fresh process so that backend selection and RTC caches are independent.
+
+```bash
+python benchmarks/gemm/benchmark_v900_rtc.py check checks
+python benchmarks/gemm/benchmark_v900_rtc.py rtc bf16.csv
+python benchmarks/gemm/benchmark_v900_rtc.py cublas cublas.csv
+python benchmarks/gemm/benchmark_v900_rtc.py mxfp8 mxfp8.csv
+```
+
+The first 12 cases come from `grouped_gemm_rtc_ci_cases.txt`. The last four
+use the token counts of cases 1, 4, 7 and 10 as the wgrad reduction lengths.
+The CSV reports TE layouts (TN forward, NN dgrad, NT wgrad). Check mode
+verifies BF16 list and GroupedTensor launches with the profiler. The timed
+modes exercise the list API, including scale swizzling but excluding MXFP8
+quantization, JIT and reference computation. Each expert is checked against
+FP32. MXFP8 E4M3 uses 32-aligned token counts, reported next to the original
+counts. Compare MXFP8 runs with the same padding.
+
+The V900 RTC path uses pipelined TMA for BF16, FP16 and aligned E4M3
+MXFP8 operands. Dgrad and wgrad reuse a stream-local K-major packing of
+columnwise MXFP8 data across output tiles. Mixed formats and allocations
+without stream-ordered scratch space can use the in-kernel transpose.
+Set `NVTE_GG_FORCE_TILE=M,N,K,stages` to
+experiment with supported geometries. K is 64 for BF16/FP16 and 128 for
+MXFP8. A historical SM89 tag's tile and four-column expansion do not apply
+to V900. Graph capture and unsupported operand layouts retain the existing
+fallback policy.
+
+### Dense BF16 and MXFP8 on V900
+
+On V900 (BT 1.7), PyTorch `general_gemm` automatically submits eligible
+unfused BF16 and MXFP8 dense calls to the RTC list backend as one group.
+TN, NN and NT cover forward, dgrad and wgrad. The list API handles scale
+swizzling and uses a workspace local to the calling CUDA stream. Only the
+matrix views passed to RTC are flattened. Non-unit alpha or beta values use an
+FP32 temporary so that BF16 outputs are rounded after scaling.
+
+The existing `NVTE_USE_CUTLASS_GROUPED_GEMM` and
+`NVTE_USE_CUTLASS_GROUPED_GEMM_RTC` switches apply to dense calls as well.
+Leave both unset for automatic selection or set both to 1 and use
+`NVTE_FORCE_RTC_NO_FALLBACK=1` for strict validation. Setting either backend
+switch to 0 restores regular TE dispatch. Use strict RTC for V900 MXFP8
+training because the vendor BLAS backward path has known limitations.
+Fused BF16 calls, unsupported BF16 strides or alignment, and BF16 graph
+capture keep regular TE dispatch. MXFP8 RTC requires eager execution,
+unfused outputs and a reduction dimension divisible by 32.
+
+For a single E4M3 × E4M3 projection with a non-accumulating BF16 output,
+V900 can pass the output and scale addresses directly to the RTC kernel.
+The kernel name contains `_dmx_`. This path requires an aligned four-stage
+TMA tile, a complete output grid, K divisible by 256 and an eligible grid
+shape. It is selected automatically. A forced tile keeps regular dispatch.
+
+| Kernel marker | Schedule |
+| --- | --- |
+| `_vec3_dmx_` | Process complete tiles in row clusters. |
+| `_vec4_dmx_` | Split K on the last incomplete wave, which may span the entire output. |
+| `_vec8_dmx_` | Distribute four narrow weight-gradient tiles over seven workers. |
+| `_vec9_dmx_` | Share A between warpgroups and partition the output along N. |
+
+The two split-K schedules use stream-ordered FP32 scratch and a separate
+merge kernel. They sum fragments in K order before rounding to BF16.
+Different FP32 reduction orders can change the last bits of the result.
+When benchmarking, include the pack and merge kernels in the call time.
+The main kernel's tensor utilization measures only that launch.
+
+```bash
+python -m pytest -q tests/pytorch/test_v900_dense_gemm.py
+```
+
+### MegaMoE
+
+Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8
+training. Its arguments follow `bf16_mega_moe` and both input activations
+and master weights are BF16. Hidden and intermediate dimensions must be
+positive multiples of 128. The six projections quantize along their own
+reduction axes in groups of 32 values. Forward saves columnwise quantized
+weights for the two input gradients. The quantized copies live for one
+autograd graph and are never reused across optimizer steps. Activations and
+output gradients are rounded to BF16, routing probabilities stay in FP32.
+On eligible peer groups it reuses the expert routing workspace. Local and
+other process groups use the regular routing and restore operations.
+
+```bash
+python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py
+```
+
 ---
 
 ## 1. Prerequisites

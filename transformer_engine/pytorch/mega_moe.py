@@ -2,9 +2,10 @@
 #
 # See LICENSE for license information.
 
-"""Routed BF16 and FP16 SwiGLU training on the PPU RTC backend."""
+"""Routed BF16, FP16 and block-scaled MXFP8 SwiGLU on the PPU RTC backend."""
 
 from functools import lru_cache
+import math
 import os
 import sys
 from typing import Optional, Sequence
@@ -151,9 +152,7 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
     )
 
 
-def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
-):
+def _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, dtype):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
     if expert_ids.dtype != torch.int32 or routing_weights.dtype != torch.float32:
@@ -178,6 +177,12 @@ def _run_mega_moe(
             raise ValueError("FC1 and FC2 weights must have shapes [2I,H] and [H,I]")
         if any(w.dtype != dtype or w.device != x.device for w in (w1, w2)):
             raise ValueError("expert weights must have the same dtype and device as x")
+
+
+def _run_mega_moe(
+    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
+):
+    _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, dtype)
     if (
         not torch.compiler.is_compiling()
         and not is_fake(x)
@@ -278,6 +283,44 @@ def bf16_mega_moe(
         torch.bfloat16,
         _bf16_forward,
     )
+
+
+def mxfp8_mega_moe(
+    x: Tensor,
+    expert_ids: Tensor,
+    routing_weights: Tensor,
+    fc1_weights: Sequence[Tensor],
+    fc2_weights: Sequence[Tensor],
+    *,
+    ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    clamp_value: Optional[float] = None,
+) -> Tensor:
+    """V900 eager MegaMoE with MXFP8 E4M3 expert GEMMs and BF16 activations.
+
+    Uses the same input and routing convention as bf16_mega_moe. Supply BF16
+    master weights. Hidden and intermediate widths must be multiples of 128.
+    Quantize operands along the reduction axis of each of the six GEMMs with
+    E8M0 scales per 32 values. Training uses straight-through gradients.
+    If clamp_value=L, apply min(gate,L) and clamp(up,-L,L) before SwiGLU.
+    """
+    from .utils import is_ppu_device
+
+    _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, torch.bfloat16)
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device) != (9, 0) or not is_ppu_device(
+        x.device
+    ):
+        raise NotImplementedError("MXFP8 MegaMoE requires a V900 PPU")
+    width = fc2_weights[0].size(1)
+    if not x.size(1) or not width or x.size(1) % 128 or width % 128:
+        raise ValueError("MXFP8 MegaMoE requires H and I to be positive multiples of 128")
+    from ._mega_moe_mx import mx_forward
+
+    if clamp_value is not None and (not math.isfinite(clamp_value) or clamp_value <= 0):
+        raise ValueError("clamp_value must be finite and positive")
+    with torch.cuda.device(x.device):
+        return mx_forward(
+            x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, clamp_value
+        )
 
 
 def fp16_mega_moe(
