@@ -40,6 +40,8 @@ struct MegaMoEGradArgs;
 enum class MegaMoEGradGemm { kRecompute, kDgrad, kWgrad };
 void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16, bool fp32_out,
                         cudaStream_t stream);
+void mega_moe_wgrad_with_tail(const MegaMoEGradArgs &w2, const MegaMoEGradArgs *w1,
+                              cudaStream_t stream);
 void mega_moe_activation_backward(const MegaMoEProblem &p, const void *projection,
                                   const void *dactivation, void *activation, void *dprojection,
                                   float *dp, cudaStream_t stream);

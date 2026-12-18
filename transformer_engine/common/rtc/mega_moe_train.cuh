@@ -19,6 +19,10 @@ using Gemm =
                                              false, TRAIN_N, TRAIN_K>;
 static_assert(Gemm::MaxThreadsPerBlock == 512 && Gemm::SharedStorageSize == 196608);
 
+#ifndef TRAIN_SPLIT_DGRAD
+#define TRAIN_SPLIT_DGRAD 0
+#endif
+
 #ifndef TRAIN_SCATTER_ONLY
 #define TRAIN_SCATTER_ONLY 0
 #endif
@@ -198,6 +202,74 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
   __syncthreads();
 }
 
+#if TRAIN_SPLIT_DGRAD
+template <int Rows, int Stripes>
+__device__ __forceinline__ void pull_row_batch(const MegaMoETrainArgs &p, int first, int row_stride,
+                                               int stop) {
+  static_assert(TRAIN_K == 2048 && TRAIN_TOPK == 8 && TRAIN_FANOUT);
+  static_assert(8 % Stripes == 0);
+  int link[Rows], src[Rows], row[Rows];
+  const B *from[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    row[r] = first + r * row_stride;
+    link[r] = row[r] < stop ? p.links[row[r]] : -1;
+    const auto route = link[r] < 0 ? int64_t(-1) : static_cast<const int64_t *>(p.route)[row[r]];
+    src[r] = route < 0 ? -1 : static_cast<int>(route >> 32);
+    const auto token = static_cast<unsigned>(route) / TRAIN_TOPK;
+    from[r] =
+        src[r] < 0 ? nullptr : static_cast<const B *>(p.peer[src[r]]) + int64_t(token) * TRAIN_K;
+  }
+#pragma unroll 1
+  for (int stripe = 0; stripe < 8; stripe += Stripes) {
+    uint4 packets[Rows][Stripes];
+    // Issue independent warp-bulk loads for several rows before any fanout consumes the results.
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if (link[r] < 0) continue;
+#pragma unroll
+      for (int s = 0; s < Stripes; ++s) {
+        if (src[r] < 0) {
+          packets[r][s] = make_uint4(0, 0, 0, 0);
+        } else if (src[r] == p.rank) {
+          packets[r][s] = __ppu_global_ldcg_bulk_b32x4(from[r] + (stripe + s) * 256);
+        } else {
+          packets[r][s] = __ppu_remote_load_bulk_b32x4(from[r] + (stripe + s) * 256);
+        }
+      }
+    }
+    asm volatile("" ::: "memory");
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      if (link[r] < 0) continue;
+      int dest = row[r], next = link[r];
+#pragma unroll 1
+      for (int copy = 0; copy < TRAIN_TOPK; ++copy) {
+        auto *to = static_cast<B *>(p.a) + int64_t(dest) * TRAIN_K;
+#pragma unroll
+        for (int s = 0; s < Stripes; ++s)
+          __ppu_global_store_bulk_volatile_b32x4(to + (stripe + s) * 256, packets[r][s]);
+        if (next <= dest + 1 || next > p.tiles * 256) break;
+        dest = next - 1;
+        next = ~p.links[dest];
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, int ctas, int first,
+                                          int end) {
+  // Each group of Rows physical warp rows belongs to the same CTA and stays inside its phase.
+  constexpr int rows_per_warp = 4, stripes_per_batch = 4;
+  const int warps = blockDim.x / 32;
+  const int warp = threadIdx.x / 32;
+  for (int row = first * 256 + cta * rows_per_warp * warps + warp; row < end * 256;
+       row += ctas * rows_per_warp * warps)
+    pull_row_batch<rows_per_warp, stripes_per_batch>(p, row, warps, end * 256);
+  fused_moe::release_warp_writes();
+  __syncthreads();
+}
+#else
 __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, int ctas, int first,
                                           int end) {
   constexpr int segments = TRAIN_K / 256;
@@ -210,6 +282,7 @@ __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, in
   fused_moe::release_warp_writes();
   __syncthreads();
 }
+#endif
 
 __device__ __forceinline__ void grid_barrier(int *counter) {
   // Every CTA is resident in this cooperative launch. A separate zeroed
@@ -247,12 +320,13 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
 
 __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, char *smem) {
   const int cta = blockIdx.x, ctas = gridDim.x;
-  if constexpr ((NVTE_GG_TRANS_B && TRAIN_N == 6144) || (!NVTE_GG_TRANS_B && TRAIN_N == 3072)) {
+  if constexpr (TRAIN_SPLIT_DGRAD || (NVTE_GG_TRANS_B && TRAIN_N == 6144) ||
+                (!NVTE_GG_TRANS_B && TRAIN_N == 3072)) {
     // Warm up a prefix using all CTAs, then overlap the remaining peer reads
     // with FC1 or dgrad2 on the rows that are already local. Dgrad2 has half
     // as many output tiles, so it uses more producers and a longer prefix.
-    constexpr int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
-    constexpr int prefix_divisor = NVTE_GG_TRANS_B ? 4 : 3;
+    constexpr int copy_ctas = NVTE_GG_TRANS_B ? 7 : (TRAIN_SPLIT_DGRAD ? 14 : 10);
+    constexpr int prefix_divisor = NVTE_GG_TRANS_B ? 4 : (TRAIN_SPLIT_DGRAD ? 2 : 3);
     const int producers = min(copy_ctas, ctas - 1);
     const int first_tiles = producers ? max(1, p.tiles / prefix_divisor) : p.tiles;
     pull_rows(p, cta, ctas, 0, first_tiles);

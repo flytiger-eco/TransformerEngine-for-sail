@@ -312,10 +312,8 @@ Tensor dgrad(const Tensor &dy, const Tensor &offsets, const Weights &weights) {
   return out;
 }
 
-void wgrad(const Tensor &dy, const Tensor &x, const Tensor &offsets, const Weights &grads,
-           bool accumulate, const std::optional<Tensor> &reduction_rows) {
-  TORCH_CHECK(dy.is_cuda(), "MegaMoE requires device routes");
-  c10::cuda::CUDAGuard guard(dy.device());
+void check_wgrad(const Tensor &dy, const Tensor &x, const Tensor &offsets, const Weights &grads,
+                 const std::optional<Tensor> &reduction_rows) {
   check_grad_gemm(dy, offsets, grads, true);
   if (reduction_rows) {
     TORCH_CHECK(reduction_rows->device() == dy.device() &&
@@ -342,9 +340,64 @@ void wgrad(const Tensor &dy, const Tensor &x, const Tensor &offsets, const Weigh
   for (size_t j = 1; j < regions.size(); ++j) {
     TORCH_CHECK(regions[j - 1].second <= regions[j].first, "Overlapping MegaMoE wgrad outputs");
   }
+}
+
+void wgrad(const Tensor &dy, const Tensor &x, const Tensor &offsets, const Weights &grads,
+           bool accumulate, const std::optional<Tensor> &reduction_rows) {
+  TORCH_CHECK(dy.is_cuda(), "MegaMoE requires device routes");
+  c10::cuda::CUDAGuard guard(dy.device());
+  check_wgrad(dy, x, offsets, grads, reduction_rows);
   expert_gemm(rtc::MegaMoEGradGemm::kWgrad, dy, x, {}, offsets, grads, accumulate,
               at::cuda::getCurrentCUDAStream(), 0,
               reduction_rows ? reduction_rows->data_ptr<int>() : nullptr);
+}
+
+rtc::MegaMoEGradArgs tail_operands(const Tensor &dy, const Tensor &input, const Tensor &offsets,
+                                   const Weights &grads, const Tensor &counts, int m, int n) {
+  check_wgrad(dy, input, offsets, grads, counts);
+  TORCH_CHECK(dy.scalar_type() == at::kBFloat16 && grads.front().scalar_type() == at::kBFloat16 &&
+                  grads.size() == rtc::MegaMoEGradArgs::kMaxExperts && grads.front().size(0) == m &&
+                  grads.front().size(1) == n,
+              "Invalid operands for deferred MegaMoE W2");
+  rtc::MegaMoEGradArgs p{};
+  p.offsets = offsets.data_ptr<int>();
+  p.reduction_rows = counts.data_ptr<int>();
+  p.a = dy.data_ptr();
+  p.b = input.data_ptr();
+  p.rows = dy.size(0);
+  p.groups = grads.size();
+  p.input_width = n;
+  p.output_width = m;
+  for (int g = 0; g < p.groups; ++g) p.expert[g] = grads[g].data_ptr();
+  return p;
+}
+
+void w2_prefix(const Tensor &dy, const Tensor &y, const Tensor &offsets, const Weights &dw2,
+               const Tensor &counts) {
+  TORCH_CHECK(dy.is_cuda(), "MegaMoE requires CUDA tensors");
+  c10::cuda::CUDAGuard guard(dy.device());
+  auto args = tail_operands(dy, y, offsets, dw2, counts, 2048, 512);
+  rtc::mega_moe_wgrad_with_tail(args, nullptr, at::cuda::getCurrentCUDAStream());
+}
+
+void w1_w2_tail(const Tensor &dz, const Tensor &input, const Tensor &dy, const Tensor &y,
+                const Tensor &offsets, const Weights &dw1, const Weights &dw2,
+                const Tensor &counts) {
+  TORCH_CHECK(dz.is_cuda() && dz.device() == dy.device() && dz.size(0) == dy.size(0),
+              "Deferred gradients need the same packed rows and device");
+  c10::cuda::CUDAGuard guard(dz.device());
+  auto w1 = tail_operands(dz, input, offsets, dw1, counts, 1024, 2048);
+  auto w2 = tail_operands(dy, y, offsets, dw2, counts, 2048, 512);
+  for (const auto &dest : dw1) {
+    check_disjoint(dest, dy);
+    check_disjoint(dest, y);
+    for (const auto &other : dw2) check_disjoint(dest, other);
+  }
+  for (const auto &dest : dw2) {
+    check_disjoint(dest, dz);
+    check_disjoint(dest, input);
+  }
+  rtc::mega_moe_wgrad_with_tail(w2, &w1, at::cuda::getCurrentCUDAStream());
 }
 
 // The transport stream waits only for source-row gradients. Weight gradients
@@ -518,6 +571,8 @@ void init_mega_moe_bindings(pybind11::module &m) {
       .def(pybind11::init<int>(), pybind11::arg("reserve_sms") = 0)
       .def("wait", &GradReady::wait);
   m.def("mega_moe_dgrad", &dgrad, pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("_mega_moe_w2_prefix", &w2_prefix, pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("_mega_moe_w1_w2_tail", &w1_w2_tail, pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_wgrad", &wgrad, pybind11::arg("dy"), pybind11::arg("x"), pybind11::arg("offsets"),
         pybind11::arg("grads"), pybind11::arg("accumulate") = false,
         pybind11::arg("reduction_rows") = pybind11::none(),
