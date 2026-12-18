@@ -4,6 +4,7 @@
 
 """Build stable expert-major training rows from source slots on the training EP group."""
 
+import os
 from dataclasses import dataclass
 from weakref import finalize
 
@@ -123,6 +124,11 @@ def _bases(
             | (tl.sum(tokens.to(tl.int64) * topk, 0) + E * 256 >= 2147483648)
         )
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
+        # Producers and owners must agree on the high word of each packed probability.
+        if WORLD == 8 and E == 112:
+            fanout = flags & 16
+            mismatch = tl.min(fanout, 0) != tl.max(fanout, 0)
+            status = tl.where((status == 0) & mismatch, 7, status)
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
         status = tl.where(tl.min(situ, 0) != tl.max(situ, 0), 6, status)
@@ -349,6 +355,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     hidden = x.size(1)
     slots = ids.numel()
     k3 = (world, experts, hidden, width, k) == (8, 112, 3584, 3072, 16)
+    k3_fanout = k3 and situ and os.getenv("NVTE_MOE_K3_FANOUT", "1") == "1"
     eligible = (
         (k3 or (not situ and k in (6, 8) and experts <= _MAX_LOCAL_EXPERTS))
         and 0 < width <= 16384
@@ -386,7 +393,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
         width,
         tokens,
         k,
-        (int(situ) << 3) | 4 | 2 | int(eligible),
+        (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -407,6 +414,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if status == 7:
+        raise ValueError("NVTE_MOE_K3_FANOUT must match on every rank")
     if status == 6:
         raise ValueError("Expert activation must match on every rank")
     if status == 4:
@@ -420,9 +429,9 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     if status:
         return None
     rows = host[rank]
-    # For at most two dgrad2 output-column tiles, routing overhead is small
-    # relative to repeated peer reads. The gathered width is identical on all ranks.
-    use_fanout = width <= 2 * 256
+    # Narrow Dgrad2 projections favor fanout. K3 can also reuse a source row
+    # across several experts on the same owner, despite its wider projection.
+    use_fanout = width <= 2 * 256 or k3_fanout
     # Storage is shared across steps. The results saved for backward have independent lifetimes.
     state = _workspace(group)
     with state.lock:

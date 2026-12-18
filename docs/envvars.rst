@@ -507,6 +507,33 @@ GEMM Configuration
       block. Set to ``0`` to evaluate both soft caps per element. The arithmetic path
       also runs when the device cannot opt in to 240 KiB of shared memory per block.
 
+.. envvar:: NVTE_MOE_K3_STREAM_WGRAD
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: Prefetch the next tile's inputs while computing dense BF16 MegaMoE
+      weight gradients of shape 6144 x 3584 or 3584 x 3072. The kernel drains the
+      pipeline at empty, short or unaligned reductions. Set to ``0`` to disable
+      cross-tile prefetch. Gradient accumulation uses its existing kernel.
+
+.. envvar:: NVTE_MOE_K3_VECTOR_FC1
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: Stage rounded BF16 projection pairs in shared memory and store
+      vectors of eight elements in the K3 SiTU lookup epilogue. Set to ``0`` to
+      store pairs directly. Requires the lookup path selected by ``NVTE_MOE_SITU_FC1_LUT``.
+
+.. envvar:: NVTE_MOE_K3_FANOUT
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``1``
+   :Description: Reuse each source token and its output gradient across experts on
+      the same destination rank during K3 EP8 top-16 SiTU-GLU training. On a 39-CU
+      device with a maximum of 4096 or 8192 tokens per rank, this also shortens the
+      initial fetch phase for FC1 and FC2 input gradients. Set to ``0`` to fetch
+      each routed row separately. Use the same setting on all ranks.
+
 CPU Offloading
 ^^^^^^^^^^^^^^
 

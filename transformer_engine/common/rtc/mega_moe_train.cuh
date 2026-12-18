@@ -500,6 +500,8 @@ __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p
                                                        int column, const B *stage) {
   using Vec = cutlass::AlignedArray<B, 8>;
   constexpr int width = TRAIN_N / 2;
+  // The paired tile reuses the drained MMA storage below the lookup tables.
+  static_assert(256 * kReturnStride * sizeof(B) <= Gemm::SharedStorageSize);
   for (int item = threadIdx.x; item < 256 * 16; item += 512) {
     const int local = item / 16, row = start + local;
     const int offset = item % 16 * 8, col = column * 128 + offset;
@@ -515,7 +517,12 @@ __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p
       CUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < 8; ++j) {
         const float g = static_cast<float>(gate[j]);
-        const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), static_cast<float>(up[j]));
+        const float u = static_cast<float>(up[j]);
+#if TRAIN_SITU_LUT
+        const float h = __fmul_rn(situ_gate(g), situ_up(u));
+#else
+        const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+#endif
         y[j] = B(__fmul_rn(h, prob));
       }
     }
@@ -918,10 +925,18 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     // Warm up a prefix using all CTAs, then overlap the remaining peer reads
     // with FC1 or dgrad2 on the rows that are already local. Dgrad2 has half
     // as many output tiles, so it uses more producers and a longer prefix.
-    constexpr int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
-    constexpr int prefix_divisor = NVTE_GG_TRANS_B ? 4 : 3;
+    int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
+    int prefix = p.tiles / (NVTE_GG_TRANS_B ? 4 : 3);
+    if constexpr (TRAIN_FANOUT && TRAIN_TOPK == 16 && TRAIN_K == 3584) {
+      // Each K3 route head fills later rows on this rank. Fewer peer reads
+      // remain after the prefix, so start projecting sooner with more CTAs.
+      if (ctas == 39 && p.peer[8] == nullptr && (p.capacity == 4096 || p.capacity == 8192)) {
+        copy_ctas = NVTE_GG_TRANS_B ? 4 : 6;
+        prefix = p.tiles * (NVTE_GG_TRANS_B ? 15 : 23) / 100;
+      }
+    }
     const int producers = min(copy_ctas, ctas - 1);
-    const int first_tiles = producers ? max(1, p.tiles / prefix_divisor) : p.tiles;
+    const int first_tiles = producers ? max(1, prefix) : p.tiles;
     pull_rows(p, cta, ctas, 0, first_tiles);
     grid_barrier(p.ready);
     if (cta < producers)

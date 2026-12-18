@@ -113,13 +113,14 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   // The table indexes rounded BF16 gates, independent of FC1 dimensions and EP size.
   // Only the general epilogue also saves the unweighted FP32 activation.
   const bool fast_fc1 = activation && p.raw == nullptr;
-  const bool vector_fc1 = fast_fc1 && p.k == 5120 && p.n == 4608;
   // The K3 SiTU epilogue uses 192 KiB of GEMM storage and 48 KiB of tables.
   // Keep the arithmetic path for smaller devices, raw saves and A/B tests.
   constexpr int situ_smem = 196608 + 12288 * sizeof(float);
   const bool situ_lut = fast_fc1 && p.situ && p.k == 3584 && p.n == 6144 &&
                         cuda::max_shared_memory_per_block_optin() >= situ_smem &&
                         partition_sms("NVTE_MOE_SITU_FC1_LUT", 1, 0, 1);
+  const bool vector_fc1 = (fast_fc1 && !p.situ && p.k == 5120 && p.n == 4608) ||
+                          (situ_lut && partition_sms("NVTE_MOE_K3_VECTOR_FC1", 1, 0, 1));
   // The fused training backend requires 224 KiB of opt-in shared memory.
   const int sms = cuda::sm_count();
   // Unused peer slots are zero. Slot 8 distinguishes EP8 from EP16.
