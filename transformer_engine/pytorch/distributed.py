@@ -1844,6 +1844,8 @@ def get_symmetric_memory_tensor(tensor_numel, tensor_dtype, tensor_device, tp_gr
 
 _SYMM_MEM_POOL = None
 _SYMM_MEM_POOL_BACKEND = None
+_SYMM_MEM_POOL_DEVICE = None
+_SYMM_MEM_POOL_TORCH_CACHED = False
 
 
 def _get_symm_mem_pool(device: torch.device, backend: str = "NCCL"):
@@ -1852,12 +1854,14 @@ def _get_symm_mem_pool(device: torch.device, backend: str = "NCCL"):
     backend arg, so the (process-global) backend is always set before the pool is created. The
     collective rendezvous cost is amortized across allocations (paid per new segment, not per buffer).
     """
-    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
     if _SYMM_MEM_POOL is None:
         symm_mem.set_backend(backend)
         _SYMM_MEM_POOL_BACKEND = backend
+        _SYMM_MEM_POOL_DEVICE = device
         if hasattr(symm_mem, "get_mem_pool"):
             _SYMM_MEM_POOL = symm_mem.get_mem_pool(device)
+            _SYMM_MEM_POOL_TORCH_CACHED = True
         elif hasattr(torch.cuda, "MemPool") and hasattr(symm_mem, "get_mempool_allocator"):
             _SYMM_MEM_POOL = torch.cuda.MemPool(symm_mem.get_mempool_allocator(device))
         else:
@@ -1871,6 +1875,28 @@ def _get_symm_mem_pool(device: torch.device, backend: str = "NCCL"):
             f"cannot switch to {backend!r}"
         )
     return _SYMM_MEM_POOL
+
+
+def release_symm_mem_pool() -> None:
+    """Free the process-wide symm-mem pool's segments, deregistering their NCCL windows."""
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
+    if _SYMM_MEM_POOL is None:
+        return
+    device = _SYMM_MEM_POOL_DEVICE
+    _SYMM_MEM_POOL = None
+    _SYMM_MEM_POOL_BACKEND = None
+    _SYMM_MEM_POOL_DEVICE = None
+    torch_cached = _SYMM_MEM_POOL_TORCH_CACHED
+    _SYMM_MEM_POOL_TORCH_CACHED = False
+    if torch_cached:
+        pools = getattr(symm_mem, "_symm_mem_pools", None)
+        if not isinstance(pools, dict) or device not in pools:
+            raise RuntimeError(
+                "torch symmetric-memory pool cache (symm_mem._symm_mem_pools) is missing or "
+                "has changed layout."
+            )
+        pools.pop(device, None)
+    torch.cuda.empty_cache()
 
 
 def symm_mem_alloc(

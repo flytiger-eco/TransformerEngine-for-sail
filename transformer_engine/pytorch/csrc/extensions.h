@@ -670,13 +670,16 @@ void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise)
  * Expert Parallelism
  **************************************************************************************************/
 
-// Borrows torch's NCCL host comm (``comm_ptr`` from ``ProcessGroupNCCL._comm_ptr()``).
+// Borrow torch's host ncclComm_t from a process group's CUDA backend.
+int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
+
+// Borrows torch's NCCL host comm (``comm_ptr`` from ``get_nccl_comm_ptr``).
 // ``group_name`` is the PG name used by the symm-mem window resolver.
 // ``zero_copy`` is forwarded into ``NVTEEpGroupConfig.zero_copy``.
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
-                   bool zero_copy);
+                   bool zero_copy, int64_t num_topk, bool drop_on_overflow);
 
 void ep_finalize();
 
@@ -686,18 +689,37 @@ bool ep_get_zero_copy();
 // Returns the handle_mem byte size for the given layer config.
 int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_alignment);
 
-void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor token_counts, int64_t top_k,
-                int64_t dispatch_output_per_expert_alignment);
+void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
+                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
+                at::Tensor total_recv_tokens);
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
-                 at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights);
+                 at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,
+                 int64_t top_k, int64_t dispatch_output_per_expert_alignment,
+                 std::optional<at::Tensor> tokens_scale_inv = std::nullopt,
+                 std::optional<at::Tensor> recv_scale_inv = std::nullopt);
 
-void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result);
+std::vector<at::Tensor> ep_prepare_and_dispatch(
+    at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens, at::Tensor topk_weights,
+    at::Tensor tokens_per_expert, at::Tensor total_recv_tokens, int64_t top_k,
+    int64_t dispatch_output_per_expert_alignment,
+    std::optional<at::Tensor> recv_tokens = std::nullopt,
+    std::optional<at::Tensor> recv_topk_weights = std::nullopt,
+    std::optional<at::Tensor> recv_scale_inv = std::nullopt,
+    std::optional<at::Tensor> tokens_scale_inv = std::nullopt);
+
+void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result, int64_t top_k,
+                int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype);
 
 void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_topk_weights,
-                     at::Tensor grad_tokens, at::Tensor grad_topk_weights);
+                     at::Tensor grad_tokens, at::Tensor grad_topk_weights, int64_t top_k,
+                     int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype);
 
-void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expert_out);
+void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expert_out,
+                    int64_t top_k, int64_t dispatch_output_per_expert_alignment,
+                    at::ScalarType topk_idx_dtype,
+                    std::optional<at::Tensor> grad_scale_inv = std::nullopt,
+                    std::optional<at::Tensor> grad_expert_out_scale_inv = std::nullopt);
 
 // Registers the EP pybind functions on `m`. Defined under NVTE_WITH_NCCL_EP.
 void register_ep_bindings(pybind11::module_ &m);
