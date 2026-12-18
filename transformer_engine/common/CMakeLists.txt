@@ -784,6 +784,38 @@ else()
   message(STATUS "NCCL EP disabled (NVTE_WITH_NCCL_EP=OFF) - using nvte_ep_* stubs")
 endif()
 
+# SAIL peer transfers use PPU-only intrinsics. A standard CUDA sm_89
+# target alone is insufficient. Keep the ABI available without NCCL EP.
+function(nvte_configure_sail_ep)
+  if("89" IN_LIST NVTE_STANDARD_ARCHS)
+    include(CheckSourceCompiles)
+    set(CMAKE_CUDA_ARCHITECTURES 89)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    # The CUDA-only probe needs the parent toolchain's ranlib to index the archive.
+    list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_RANLIB)
+    check_source_compiles(CUDA [[
+      #include <cuda_runtime.h>
+      __global__ void check(unsigned short *ptr) {
+        uint4 v = __ppu_remote_load_bulk_b32x4(ptr);
+        __ppu_global_store_bulk_volatile_b32x4(ptr, v);
+        __ppu_remote_store_bulk_volatile_b32x4(ptr, __ppu_global_ldcg_bulk_b32x4(ptr));
+        __ppu_threadfence_system_uncache();
+      }
+    ]] NVTE_HAS_SAIL_EP8_INTRINSICS)
+    if(NVTE_HAS_SAIL_EP8_INTRINSICS)
+      set(source ep/sail/sail_ep.cu)
+      target_sources(transformer_engine PRIVATE ${source})
+      set_property(SOURCE ${source} APPEND PROPERTY COMPILE_OPTIONS
+                   "--generate-code=arch=compute_89,code=sm_89")
+      message(STATUS "SAIL BF16 EP8 transport enabled (sm_89)")
+      return()
+    endif()
+  endif()
+  message(STATUS "SAIL BF16 EP8 transport unavailable")
+  target_sources(transformer_engine PRIVATE ep/sail/stubs.cpp)
+endfunction()
+nvte_configure_sail_ep()
+
 # Number of philox4x32 rounds for stochastic rounding (build-time constant).
 set(NVTE_BUILD_NUM_PHILOX_ROUNDS_STR $ENV{NVTE_BUILD_NUM_PHILOX_ROUNDS})
 if (NOT NVTE_BUILD_NUM_PHILOX_ROUNDS_STR)

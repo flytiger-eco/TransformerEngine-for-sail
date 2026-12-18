@@ -264,6 +264,18 @@ backend-selection overview.
    :Default: ``0``
    :Description: Apply QK layer scaling in UnfusedDotProductAttention. This is an FP16 training trick required for certain GPT-like models. When set to ``1`` and a layer number is provided, the softmax scale is divided by the layer number, and the layer number is used as the softmax scale during the softmax operation. Only effective when using FP16 dtype and when the layer number is specified.
 
+MoE expert parallelism
+^^^^^^^^^^^^^^^^^^^^^^
+
+.. envvar:: NVTE_MOE_FUSED_TRANSPORT
+
+   :Type: ``str`` (``0`` or ``1``)
+   :Default: ``0``
+   :Description: ``FusedMoETransport.try_create`` reads this setting unless the caller
+      supplies ``mode``. Use the same value on every EP rank. ``0`` returns
+      ``TransportFallback.DISABLED``. ``1`` requires fused dispatch and combine.
+      Unsupported groups or batches raise an error.
+
 Context Parallelism
 ^^^^^^^^^^^^^^^^^^^
 
