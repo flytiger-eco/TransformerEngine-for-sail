@@ -379,6 +379,68 @@ def test_k3_paired_store_and_top16_pull(monkeypatch):
     tex._mega_moe_train_linear(dy, w2, *args, True, False, topk=topk, links=links)
     torch.testing.assert_close(dy, expected[0], atol=0, rtol=0)
 
+    # Make the first row of projections equal to the first weight column.
+    # Include vectors inside the direct table interval and mixed vectors with
+    # one outlier that require the scalar path for the entire group.
+    source[0].zero_()
+    source[0, 0] = 1
+    probs[0] = 0.75
+    edges = torch.tensor(
+        [0, 1, 0x02FF, 0x0300, 0x32BF, 0x32C0, 0x36FF, 0x3700, 0x42BF, 0x42C0, 0x43FF, 0x4400],
+        dtype=torch.int16,
+        device="cuda",
+    ).view(torch.bfloat16)
+    values = torch.cat((edges, -edges))
+    for half in w1[0][:, 0].chunk(2):
+        half.fill_(1)
+        half[: values.numel() * 8 : 8] = values
+        half[-values.numel() * 8 :] = values.repeat_interleave(8)
+    expected_y = project(0, links)[2]
+    actual_y = project(1, links)[2]
+    assert torch.equal(actual_y.view(torch.int16), expected_y.view(torch.int16))
+
+
+@pytest.mark.parametrize("tokens", [4096, 8192])
+def test_k3_staged_dgrad2_pull(tokens):
+    """Check packed dy and GEMM when fanout crosses both publication boundaries."""
+    if torch.cuda.get_device_properties("cuda").multi_processor_count != 39:
+        pytest.skip("Requires the 39-CU K3 pull schedule")
+    torch.manual_seed(73)
+    hidden, width, topk, tiles = 3584, 3072, 16, 112
+    source = torch.empty(((1 + topk) * tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    source[:tokens].normal_()
+    weights = [source.new_empty((hidden, width)).normal_(std=width**-0.5)] * tiles
+    experts = torch.arange(tiles, device="cuda", dtype=torch.int32)
+    rows = torch.arange(tiles * 256, device="cuda")
+    route = (rows % tokens) * topk + rows // tokens
+    links = torch.zeros_like(rows, dtype=torch.int32)
+    # Leave independent heads in every batch and link alternating rows to
+    # the same token in the next group of experts. Store row indices plus one.
+    links[:-tokens:2] = (rows[tokens::2] + 1).int()
+    links[tokens::2] = ~links[tokens::2]
+    route[255::256] = -1
+
+    def project(chain):
+        packed = source.new_full((len(rows), hidden), float("nan"))
+        out = tex._mega_moe_train_linear(
+            packed,
+            weights,
+            route,
+            experts,
+            [source] * 8,
+            0,
+            tokens,
+            True,
+            False,
+            topk=topk,
+            links=chain,
+        )
+        return packed, out
+
+    expected = project(None)
+    for actual, ref in zip(project(links), expected):
+        torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
 
 @pytest.mark.parametrize("block", [1024, 4096])
 def test_k3_situ_activation_and_gradients(block):

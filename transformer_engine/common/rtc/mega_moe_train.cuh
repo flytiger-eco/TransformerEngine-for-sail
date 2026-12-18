@@ -494,6 +494,43 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
 
 #if TRAIN_ACTIVATION
 #if TRAIN_VECTOR_FC1
+#if TRAIN_SITU_LUT
+// Rounded BF16 inputs in the central interval index both tables directly.
+// Handle the rare scaled, saturated and non-finite values in the scalar path.
+using SituVector = cutlass::AlignedArray<B, 8>;
+__device__ __forceinline__ bool try_situ_vector(const SituVector &gate, const SituVector &up,
+                                                float prob, SituVector &y) {
+  unsigned outside = 0;
+  CUTLASS_PRAGMA_UNROLL
+  for (int j = 0; j < 8; ++j) {
+    const unsigned g = (__float_as_uint(static_cast<float>(gate[j])) >> 16) & 0x7fffu;
+    const unsigned u = (__float_as_uint(static_cast<float>(up[j])) >> 16) & 0x7fffu;
+    // Each index must fit in 12 bits. The low part of the up table is
+    // reserved for tiny inputs, so also reject u below kUpBase.
+    outside |= (g - kSigmoidMin) | (u - kUpOffset) | ((u - kUpBase) & 0x80000000u);
+  }
+  if (__builtin_expect(outside < 4096u, 1)) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const unsigned gb = __float_as_uint(static_cast<float>(gate[j])) >> 16;
+      const unsigned ub = __float_as_uint(static_cast<float>(up[j])) >> 16;
+      const unsigned gi = (gb & 0x7fffu) - kSigmoidMin + ((gb & 0x8000u) >> 3);
+      const unsigned ui = (ub & 0x7fffu) - kUpOffset;
+      const float g = sigmoid_table()[gi];
+      const float u = sigmoid_table()[8192 + ui];
+      const float h = __fmul_rn(g, __uint_as_float(__float_as_uint(u) | ((ub & 0x8000u) << 16)));
+      y[j] = B(__fmul_rn(h, prob));
+    }
+    return true;
+  }
+  // Padded rows already have the required +0 output. Check all three bit
+  // patterns so negative zero, NaNs and valid zero-weight routes stay exact.
+  const auto g = __builtin_bit_cast(uint4, gate);
+  const auto u = __builtin_bit_cast(uint4, up);
+  return (g.x | g.y | g.z | g.w | u.x | u.y | u.z | u.w | __float_as_uint(prob)) == 0;
+}
+#endif
+
 // A paired MMA tile contains the gate and up halves of the same 128 columns.
 // Stage its rounded accumulators so each warp writes contiguous BF16 vectors.
 __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p, int start,
@@ -514,6 +551,12 @@ __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p
     Vec y{};
     if (!TRAIN_FC1_MASK || static_cast<const int64_t *>(p.route)[row] >= 0) {
       const float prob = p.prob[row];
+#if TRAIN_SITU_LUT
+      if (try_situ_vector(gate, up, prob, y)) {
+        *reinterpret_cast<Vec *>(static_cast<B *>(p.y) + int64_t(row) * width + col) = y;
+        continue;
+      }
+#endif
       CUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < 8; ++j) {
         const float g = static_cast<float>(gate[j]);
@@ -931,6 +974,37 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
       // Each K3 route head fills later rows on this rank. Fewer peer reads
       // remain after the prefix, so start projecting sooner with more CTAs.
       if (ctas == 39 && p.peer[8] == nullptr && (p.capacity == 4096 || p.capacity == 8192)) {
+        if constexpr (!NVTE_GG_TRANS_B) {
+          // K3 dgrad2 has twelve column tiles per row block. For 4K, 32
+          // consumers cover 24 and 40 blocks in 9 and 15 full waves. For 8K,
+          // 31 consumers cover 31 and 67 blocks in 12 and 26 waves.
+          const bool small = p.capacity == 4096;
+          const int first = small ? 24 : 31;
+          const int middle = small ? 64 : 98;
+          const int producers = small ? 7 : 8;
+          if (p.tiles >= middle) {
+            // The low byte counts the first batch. Producers need no wait
+            // before pulling the next batch since fanout only writes forward.
+            constexpr int unit = 1 << 8;
+            pull_rows(p, cta, ctas, 0, first);
+            if (!threadIdx.x) atomicAdd(p.ready, 1);
+            if (cta < producers) {
+              pull_rows(p, cta, producers, first, middle);
+              if (!threadIdx.x) atomicAdd(p.ready, unit);
+              pull_rows(p, cta, producers, middle, p.tiles);
+            } else {
+              if (!threadIdx.x) wait_first_batch(p.ready, ctas);
+              __syncthreads();
+              project_rows(p, cta - producers, ctas - producers, 0, first, smem);
+              if (!threadIdx.x) fused_moe::wait_epoch(p.ready, ctas + producers * unit);
+              __syncthreads();
+              project_rows(p, cta - producers, ctas - producers, first, middle, smem);
+            }
+            grid_barrier(p.ready + 1);
+            project_rows(p, cta, ctas, middle, p.tiles, smem);
+            return;
+          }
+        }
         copy_ctas = NVTE_GG_TRANS_B ? 4 : 6;
         prefix = p.tiles * (NVTE_GG_TRANS_B ? 15 : 23) / 100;
       }
