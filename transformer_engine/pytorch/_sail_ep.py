@@ -379,18 +379,20 @@ class Combine(torch.autograd.Function):
                 plan.group, ((1 + plan.topk) * plan.cap, dy.shape[1]), dy, alignment=_BULK_ALIGNMENT
             )
             state.handle.barrier(channel=0)
-            with _collective_allocation(
-                plan.group, state.allocation_status, stream=state.sail_vote_stream
-            ):
-                route, links = ctx.saved_tensors
-                stream = torch.cuda.current_stream(dy.device)
-                _record_stream(dy, stream)
-                route, links = _restore(route, stream, recorded_by_move=True), _restore(
-                    links, stream, recorded_by_move=True
-                )
-                grad = _empty_rows(dy, route.numel())
-                peers[plan.group.rank()][: plan.tokens].copy_(dy)
-                state.done.record(stream)
+            try:
+                with _collective_allocation(
+                    plan.group, state.allocation_status, stream=state.sail_vote_stream
+                ):
+                    route, links = ctx.saved_tensors
+                    stream = torch.cuda.current_stream(dy.device)
+                    _record_stream(dy, stream)
+                    route, links = _restore(route, stream, recorded_by_move=True), _restore(
+                        links, stream, recorded_by_move=True
+                    )
+                    grad = _empty_rows(dy, route.numel())
+                    peers[plan.group.rank()][: plan.tokens].copy_(dy)
+            finally:
+                state.done.record(torch.cuda.current_stream(dy.device))
             state.handle.barrier(channel=1)
             transfer(grad, route, peers, plan, True, links)
             state.done.record(stream)
