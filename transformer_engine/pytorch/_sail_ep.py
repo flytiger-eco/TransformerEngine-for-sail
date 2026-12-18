@@ -351,7 +351,7 @@ class Dispatch(torch.autograd.Function):
                     dp = torch.zeros(route.numel(), dtype=torch.float32, device=route.device)
                 else:
                     dp = _restore(dp, stream)
-                result = dx.new_empty((plan.tokens, 2048))
+                result = _empty_rows(dx, plan.tokens)
                 ds = dp.new_zeros((plan.tokens, 256)) if ctx.needs_input_grad[1] else None
             owner_to_source(dx, route, plan, result, dp, ids, ds)
         return result, ds, None, None, None, None, None

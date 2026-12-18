@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from enum import Enum
 from typing import NamedTuple
 
@@ -103,6 +104,7 @@ class FusedMoETransport:
         self._backend = backend
         self._sequence = 0
         self._vote_stream = None
+        self._lock = threading.Lock()
         self._modes = torch.empty(5, device=device, dtype=torch.int64)
 
     @staticmethod
@@ -215,57 +217,60 @@ class FusedMoETransport:
 
     def combine(self, expert_output, *, handle) -> torch.Tensor:
         """Sum already-weighted BF16 expert rows, consuming a successful dispatch handle."""
-        valid = (
-            isinstance(handle, _Handle)
-            and handle.owner is self
-            and handle.context is not None
-            and isinstance(expert_output, torch.Tensor)
-            and expert_output.layout == torch.strided
-            and not expert_output.is_nested
-            and expert_output.dtype == torch.bfloat16
-            and expert_output.device == self._device
-            and expert_output.shape == (handle.context[0].numel(), 2048)
-            and self._device.index == torch.cuda.current_device()
-        )
-        # One collective checks input, matching autograd participation and the
-        # dispatch sequence. Reject on all ranks before entering a peer barrier.
-        grad = valid and torch.is_grad_enabled() and expert_output.requires_grad
-        sequence = handle.sequence if valid else 0
-        # Allocate the reduction output before the collective. Report allocation
-        # failure in the same vote, without allocating another device tensor.
-        error = None
-        out = None
-        modes = self._modes
-        try:
-            if valid:
-                expert_output = _bulk_rows(expert_output)
-                out = expert_output.new_empty((handle.context[1].tokens, 2048))
-        except RuntimeError as exc:
-            error = exc
-        # MIN propagates a negative failure code without a second collective.
-        with torch.cuda.stream(self._vote_stream):
-            if error is None:
-                try:
-                    modes.copy_(
-                        torch.tensor(
-                            [valid and not grad, grad, sequence, -sequence, 0],
-                            dtype=torch.int64,
-                            device="cpu",
+        with self._lock:
+            valid = (
+                isinstance(handle, _Handle)
+                and handle.owner is self
+                and handle.context is not None
+                and isinstance(expert_output, torch.Tensor)
+                and expert_output.layout == torch.strided
+                and not expert_output.is_nested
+                and expert_output.dtype == torch.bfloat16
+                and expert_output.device == self._device
+                and expert_output.shape == (handle.context[0].numel(), 2048)
+                and self._device.index == torch.cuda.current_device()
+            )
+            # One collective checks input, matching autograd participation and the
+            # dispatch sequence. Reject on all ranks before entering a peer barrier.
+            grad = valid and torch.is_grad_enabled() and expert_output.requires_grad
+            sequence = handle.sequence if valid else 0
+            # Allocate the reduction output before the collective. Report allocation
+            # failure in the same vote, without allocating another device tensor.
+            error = None
+            out = None
+            modes = self._modes
+            try:
+                if valid:
+                    expert_output = _bulk_rows(expert_output)
+                    out = _empty_rows(expert_output, handle.context[1].tokens)
+            except RuntimeError as exc:
+                error = exc
+            # MIN propagates a negative failure code without a second collective.
+            with torch.cuda.stream(self._vote_stream):
+                if error is None:
+                    try:
+                        modes.copy_(
+                            torch.tensor(
+                                [valid and not grad, grad, sequence, -sequence, 0],
+                                dtype=torch.int64,
+                                device="cpu",
+                            )
                         )
-                    )
-                except RuntimeError as exc:
-                    error = exc
+                    except RuntimeError as exc:
+                        error = exc
+                if error is not None:
+                    modes.fill_(-1 if isinstance(error, torch.OutOfMemoryError) else -2)
+                dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
+                inference, training, low, negative_high, failure = modes.tolist()
             if error is not None:
-                modes.fill_(-1 if isinstance(error, torch.OutOfMemoryError) else -2)
-            dist.all_reduce(modes, op=dist.ReduceOp.MIN, group=self._group)
-            inference, training, low, negative_high, failure = modes.tolist()
-        if error is not None:
-            raise error
-        if failure == -2:
-            raise RuntimeError("An EP rank failed to prepare the combine operation")
-        if failure:
-            raise torch.OutOfMemoryError("An EP rank ran out of memory preparing combine")
-        if out is None or not (inference or training) or low != -negative_high:
-            raise ValueError("Expected matching EP8 handles, BF16 expert rows and backward mode")
-        context, handle.context = handle.context, None
-        return self._backend.Combine.apply(expert_output, *context, out)
+                raise error
+            if failure == -2:
+                raise RuntimeError("An EP rank failed to prepare the combine operation")
+            if failure:
+                raise torch.OutOfMemoryError("An EP rank ran out of memory preparing combine")
+            if out is None or not (inference or training) or low != -negative_high:
+                raise ValueError(
+                    "Expected matching EP8 handles, BF16 expert rows and backward mode"
+                )
+            context, handle.context = handle.context, None
+            return self._backend.Combine.apply(expert_output, *context, out)
