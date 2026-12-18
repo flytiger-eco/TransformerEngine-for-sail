@@ -180,7 +180,12 @@ def _prepare(x, scores, mask, group, device, grad, valid, state, stream):
         if error is not None:
             raise error
         _bases[(_WORLD,)](reports, bases, summary, rank, _LOCAL, _WORLD, _BINS)
-        host = summary.cpu().tolist()
+        try:
+            host = summary.cpu().tolist()
+        except (RuntimeError, ValueError):
+            # The queued kernel must finish before a retry can reuse the planner buffers.
+            stream.synchronize()
+            raise
         status, cap, dropped, any_dropped = host[_WORLD : _WORLD + 4]
         if status == 3:
             raise torch.OutOfMemoryError("An EP rank could not allocate the local routes")
