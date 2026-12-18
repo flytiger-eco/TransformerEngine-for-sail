@@ -6,6 +6,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 import transformer_engine_torch as tex
 
 from ._mega_moe_peer import _workspace
@@ -13,13 +14,16 @@ from ._mega_moe_train_route import prepare, return_grad, stage_source
 
 
 @triton.jit
-def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr):
+def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr, SITU: tl.constexpr = False):
     r = tl.program_id(0)
     j = tl.program_id(1) * B + tl.arange(0, B)
     base = r.to(tl.int64) * I
     g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
     u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
-    h = g * tl.sigmoid(g) * u
+    if SITU:
+        h = (4.0 * libdevice.tanh(g / 4.0) * tl.sigmoid(g)) * (25.0 * libdevice.tanh(u / 25.0))
+    else:
+        h = g * tl.sigmoid(g) * u
     if raw is not None:
         tl.store(raw + base + j, h, j < I)
     tl.store(y + base + j, h * tl.load(prob + r), j < I)
@@ -55,18 +59,18 @@ def _activation_flat(z, prob, raw, y, count, I: tl.constexpr, B: tl.constexpr, r
     tl.store(y + index, activation * scale, valid)
 
 
-def _save_activation(z, prob, raw, y, route=None):
+def _save_activation(z, prob, raw, y, route=None, *, situ=False):
     rows, width = y.shape
     if not y.numel():
         return
-    if width in (512, 2304):
+    if width in (512, 2304) and not situ:
         block = 2048
         _activation_flat[(triton.cdiv(y.numel(), block),)](
             z, prob, raw, y, y.numel(), width, block, route, num_warps=8
         )
     else:
         block = 1024 if width == 3072 else 256
-        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block)
+        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block, SITU=situ)
 
 
 @triton.jit
@@ -117,6 +121,7 @@ def _activation_grad(
     B: tl.constexpr,
     route=None,
     TWO_WARPS: tl.constexpr = False,
+    SITU: tl.constexpr = False,
 ):
     r = tl.program_id(0)
     lanes = tl.arange(0, B)
@@ -140,9 +145,19 @@ def _activation_grad(
         grad = tl.load(dy + base + j, j < I, 0).to(tl.float32)
         s = tl.sigmoid(g)
         scaled = grad * weight
-        tl.store(dz + 2 * base + j, scaled * u * s * (1.0 + g * (1.0 - s)), j < I)
-        tl.store(dz + 2 * base + I + j, scaled * (g * s), j < I)
-        h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
+        if SITU:
+            t1 = libdevice.tanh(g / 4.0)
+            t2 = libdevice.tanh(u / 25.0)
+            a, b = 4.0 * t1, 25.0 * t2
+            dg = scaled * b * s * (1.0 - t1 * t1 + a * (1.0 - s))
+            du = scaled * (a * s) * (1.0 - t2 * t2)
+            h = a * s * b
+        else:
+            dg = scaled * u * s * (1.0 + g * (1.0 - s))
+            du = scaled * (g * s)
+            h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
+        tl.store(dz + 2 * base + j, dg, j < I)
+        tl.store(dz + 2 * base + I + j, du, j < I)
         if B < I:
             partial = _accumulate_grad_1024(grad * h, partial, block == 0)
         elif TWO_WARPS:
@@ -188,6 +203,7 @@ class _Train(torch.autograd.Function):
                 topk=plan.topk,
                 links=links,
                 mask_padding=ctx.mask_padding,
+                situ=plan.situ,
             )
             # Backward recomputes h from z; only save raw when the fused kernel fills it.
             raw = raw if raw.numel() else None
@@ -241,6 +257,7 @@ class _Train(torch.autograd.Function):
                     block,
                     route if ctx.mask_padding else None,
                     TWO_WARPS=two_warps,
+                    SITU=plan.situ,
                     num_warps=2 if two_warps else 4,
                 )
             tex._mega_moe_train_linear(dz, w1, *args, False, False, True, topk=plan.topk)
@@ -268,14 +285,14 @@ class _Train(torch.autograd.Function):
         )
 
 
-def training_forward(x, ids, probs, w1, w2, group):
+def training_forward(x, ids, probs, w1, w2, group, situ=False):
     i = w2[0].size(1)
     aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (*w1, *w2))
     state = _workspace(group)
     # Keep the payload exclusively staged until forward records its completion event.
     with state.lock:
         with torch.no_grad():
-            result = prepare(x, ids, probs, len(w1), i, aligned, group)
+            result = prepare(x, ids, probs, len(w1), i, aligned, group, situ=situ)
         if result is None:
             return None
         try:

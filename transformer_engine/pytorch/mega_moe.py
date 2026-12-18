@@ -2,7 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""Routed BF16 and FP16 SwiGLU training on the PPU RTC backend."""
+"""Routed BF16 and FP16 gated experts on the PPU RTC backend."""
 
 from functools import lru_cache
 import os
@@ -152,7 +152,7 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
 
 
 def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward
+    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward, situ=False
 ):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
@@ -201,14 +201,22 @@ def _run_mega_moe(
                     from ._mega_moe_train import training_forward
 
                     output = training_forward(
-                        x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
+                        x,
+                        expert_ids,
+                        routing_weights,
+                        fc1_weights,
+                        fc2_weights,
+                        ep_group,
+                        situ=situ,
                     )
                     if output is not None:
                         return output
                 else:
                     from ._mega_moe_train_route import agree_fallback_mode
 
-                    agree_fallback_mode(x, ep_group, bf16, grad)
+                    agree_fallback_mode(x, ep_group, bf16, grad, situ=situ)
+    if situ:
+        raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
     return forward(
         x,
         expert_ids,
@@ -227,14 +235,22 @@ def bf16_mega_moe(
     fc2_weights: Sequence[Tensor],
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    activation: str = "swiglu",
 ) -> Tensor:
-    """Apply routed BF16 SwiGLU experts and return BF16 [tokens, hidden].
+    """Apply routed BF16 experts and return BF16 [tokens, hidden].
 
     The input is [T,H]. Global expert IDs (int32) and routing weights (float32)
     are [T,K]. ID -1 skips a slot. Each rank supplies an equal number of experts
     in contiguous group-rank order, with FC1 [2I,H] (gate then up) and FC2 [H,I].
-    Multiply SwiGLU by the routing weight before FC2. Accumulate the returned
+    Multiply the activation by the routing weight before FC2. Accumulate the returned
     routes in FP32. Shared experts are caller-owned. ep_group=None is local.
+
+    The default activation is "swiglu". For Kimi K3, all ranks may instead set
+    activation="situglu" to compute (4*tanh(gate/4)*sigmoid(gate)) * (25*tanh(up/25))
+    on the BF16 projections. Both activations support the K3 shape (112 experts per
+    rank, H=3584, I=3072, K=16) in eager fused EP8 training with aligned weights
+    and at least 2048 tokens on one rank. SiTU-GLU requires this path and raises
+    NotImplementedError if it is unavailable.
 
     The PPU runtime compiles the expert kernels for the input precision. On
     peer-accessible EP groups, tokens and results travel through symmetric buffers.
@@ -268,6 +284,20 @@ def bf16_mega_moe(
     its two weight gradients on the caller's stream. Other EP shapes use
     variable-split all-to-all for backward dispatch and return.
     """
+    if activation == "situglu":
+        return _run_mega_moe(
+            x,
+            expert_ids,
+            routing_weights,
+            fc1_weights,
+            fc2_weights,
+            ep_group,
+            torch.bfloat16,
+            _bf16_forward,
+            situ=True,
+        )
+    if activation != "swiglu":
+        raise ValueError("Expected swiglu or situglu")
     return _mega_moe(
         x,
         expert_ids,

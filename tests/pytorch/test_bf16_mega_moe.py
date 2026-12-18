@@ -140,6 +140,18 @@ def test_rejects_mismatched_weights():
         te.bf16_mega_moe(x, ids, ids.float(), [w1], [x.T])
 
 
+def test_bf16_activation_selection():
+    x = torch.empty(2, 16, dtype=torch.bfloat16, device="meta")
+    ids = torch.zeros(2, 1, dtype=torch.int32, device=x.device)
+    weights = [x.new_empty((8, 16))], [x.new_empty((16, 4))]
+    args = x, ids, ids.float(), *weights
+    assert te.bf16_mega_moe(*args, activation="swiglu").shape == x.shape
+    with pytest.raises(ValueError, match="swiglu or situglu"):
+        te.bf16_mega_moe(*args, activation="unknown")
+    with pytest.raises(NotImplementedError, match="EP8 training"):
+        te.bf16_mega_moe(*args, activation="situglu")
+
+
 def _require_sm89():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("RTC MegaMoE requires a SM89 PPU")

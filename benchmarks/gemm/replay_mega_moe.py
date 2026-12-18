@@ -78,6 +78,34 @@ def parse_args(argv=None):
     return args
 
 
+def measure_steps(forward, backward, training, device, warmup, iters):
+    """Measure synchronized per-step maxima across all ranks, outside the profiler."""
+    a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+    samples = []
+    for i in range(warmup + iters):
+        dist.barrier()
+        torch.cuda.synchronize()
+        a.record()
+        y = forward()
+        b.record()
+        grads = backward(y)
+        c.record()
+        c.synchronize()
+        if i >= warmup:
+            times = torch.tensor(
+                [
+                    a.elapsed_time(b),
+                    b.elapsed_time(c) if training else 0.0,
+                    a.elapsed_time(c) if training else a.elapsed_time(b),
+                ],
+                device=device,
+            )
+            dist.all_reduce(times, op=dist.ReduceOp.MAX)
+            samples.append(times.tolist())
+        del grads, y
+    return samples
+
+
 def replay(args, device):
     if args.backend == "deepep":
         os.environ.update(
@@ -220,29 +248,7 @@ def replay(args, device):
     if not drift < 0.012:
         raise AssertionError(f"reference relative L2 error {drift}")
     del ref, expected, y, actual
-    a, b, c = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
-    samples = []
-    for i in range(args.warmup + args.iters):
-        dist.barrier()
-        torch.cuda.synchronize()
-        a.record()
-        y = forward()
-        b.record()
-        grads = backward(y)
-        c.record()
-        c.synchronize()
-        if i >= args.warmup:
-            times = torch.tensor(
-                [
-                    a.elapsed_time(b),
-                    b.elapsed_time(c) if training else 0.0,
-                    a.elapsed_time(c) if training else a.elapsed_time(b),
-                ],
-                device=device,
-            )
-            dist.all_reduce(times, op=dist.ReduceOp.MAX)
-            samples.append(times.tolist())
-        del grads, y
+    samples = measure_steps(forward, backward, training, device, args.warmup, args.iters)
     if args.profile_stages:
         from mega_moe_kernel_profile import profile_steps
 

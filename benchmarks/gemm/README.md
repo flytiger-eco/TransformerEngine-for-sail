@@ -383,6 +383,63 @@ PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" OMP_NUM_THREADS=1 \
   benchmarks/gemm/benchmark_mega_moe_ep8_training.py --include-recompute --profile
 ```
 
+## Kimi K3 random EP8 training replay
+
+The single-node MegaMoE replay workflow runs two comparisons on the same inputs.
+Each of eight ranks has 8,192 tokens and 112 of the 896 experts. The layer uses
+H=3,584, I=3,072 and BF16 projections. Seed 73
+determines the random top-16 routes and normalized FP32 sigmoid weights.
+Both Python environments load the same generated `.npz` file. The report checks
+the hash of the expert IDs and routing weights across both cases and sweeps.
+
+- `Kimi-K3-SwiGLU-random-8K` compares the merge-base wheel, PR wheel and
+  DeepEP + TE RTC GroupGEMM using the default activation on all three paths.
+  This measures the change from the original peer path to fused EP8 training.
+- `Kimi-K3-SiTU-random-8K` runs the same three paths with SiTU and its derivatives
+  when the merge-base wheel supports the activation argument. For an older
+  SwiGLU-only wheel, a separate table compares the PR's arithmetic SiTU, FC1
+  lookup and DeepEP + TE RTC GroupGEMM with SiTU.
+
+To reproduce the K3 comparisons on eight M890 PPUs, set `BASE_PY` and `HEAD_PY`
+to the absolute paths of the merge-base and PR Python interpreters. Install the
+matching DeepEP package and matplotlib in the PR environment. Run from the
+repository root with the SDK and PCCL environment configured as in CI.
+
+```bash
+src=$PWD
+out=$(mktemp -d)
+(
+  cd "$out"
+  qa="$src/qa/L0_pytorch_mega_moe_rtc"
+  launch=(-m torch.distributed.run --standalone --nproc-per-node=8 "$qa/replay_k3.py" "$out")
+  while read -r world source tag name; do
+    [[ $source == synthetic-* ]] || continue
+    act=${source#synthetic-}
+    control=base
+    if [[ $act == situglu ]]; then
+      control=$("$BASE_PY" -c '
+import inspect
+from transformer_engine.pytorch import bf16_mega_moe
+print("base" if "activation" in inspect.signature(bf16_mega_moe).parameters else "arithmetic")')
+    fi
+    echo "$name $world $tag $act $control" >> cases.txt
+    k3=("${launch[@]}" "$name" "$tag" --activation "$act" --control "$control")
+    if [[ $control == base ]]; then "$BASE_PY" "${k3[@]}" --base-sweep 0; fi
+    "$HEAD_PY" "${k3[@]}"
+    if [[ $control == base ]]; then "$BASE_PY" "${k3[@]}" --base-sweep 1; fi
+  done < "$qa/cases.txt"
+  "$HEAD_PY" "$qa/compare.py" "$out"
+)
+```
+
+The second sweep reverses the order of the first. Each run checks
+the output and the gradients of inputs, routing weights and both expert
+projections against PyTorch autograd. After four warmups, each of 12 samples
+uses the maximum latency across ranks. The report takes the median of the two
+sweep medians for each stage and plots the first sweep's kernel profiles.
+The regression check compares the median paired PR/baseline step ratio with
+1.05, using the lookup/arithmetic step ratio for the SiTU-only control table.
+
 ## Capturing and replaying a distributed MegaMoE call
 
 Enable `NVTE_MOE_CAPTURE_TAG=routes` for eager capture. Each source rank emits

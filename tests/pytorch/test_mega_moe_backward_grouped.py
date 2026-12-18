@@ -146,14 +146,19 @@ def test_wgrad_checks_each_experts_reduction_length():
             _assert_gradient(grad[m[:, None], n], ref, 0.006)
 
 
-@pytest.mark.parametrize("m,n", [(1024, 2048), (2048, 512)])
-def test_indexed_wgrad_uses_each_experts_reduction_length(m, n):
+@pytest.mark.parametrize("m,n", [(1024, 2048), (2048, 512), (6144, 3584), (3584, 3072)])
+def test_indexed_wgrad_uses_each_experts_reduction_length(m, n, monkeypatch):
     torch.manual_seed(613)
     stride = 1216
     counts = [0, 512, 959, 960, 1024, 1088, 1152, 1153] * 4
     # W1 crosses expert boundaries in a single CTA. Exercise all ring rotations,
     # then interrupt prefetch with short, empty and unaligned reductions.
     counts[8:16] = [192, 256, 320, 64, 128, 0, 1025, 512]
+    if n in (3584, 3072):
+        monkeypatch.delenv("NVTE_MOE_K3_STREAM_WGRAD", raising=False)
+        # K3 ends with a partial pointer window. Live lengths vary inside both windows.
+        stride = 1280
+        counts.extend([0, 192, 576, 640, 704, 1088, 1216, 1280] * 2)
     lengths = torch.tensor(counts, dtype=torch.int32, device="cuda")
     offsets = torch.arange(len(counts) + 1, dtype=torch.int32, device="cuda") * stride
     x = torch.full((len(counts) * stride, n), 7, dtype=torch.bfloat16, device="cuda")
@@ -330,6 +335,142 @@ def test_routed_activation_skips_padded_rows():
         torch.testing.assert_close(value[~live], torch.zeros_like(value[~live]), atol=0, rtol=0)
     # A valid zero-probability route still has a derivative with respect to its weight.
     assert dp[0] > 0
+
+
+def test_k3_paired_store_and_top16_pull(monkeypatch):
+    """Compare lookup stores and a full fanout chain across the two pull phases."""
+    if torch.cuda.get_device_properties("cuda").shared_memory_per_block_optin < 240 * 1024:
+        pytest.skip("Requires the SiTU lookup path")
+    torch.manual_seed(73)
+    tokens, hidden, width, topk = 256, 3584, 3072, 16
+    source = torch.empty(((1 + topk) * tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    source[:tokens].normal_()
+    experts = torch.arange(topk, device="cuda", dtype=torch.int32)
+    rows = torch.arange(topk * tokens, device="cuda")
+    route = rows % tokens * topk + rows // tokens
+    # The last token is padding. All other chains start in tile zero.
+    padding = rows % tokens == tokens - 1
+    route[padding] = -1
+    links = (rows + tokens + 1).int()
+    links[-tokens:] = 0
+    links[tokens:] = ~links[tokens:]
+    links[padding] = 0
+    probs = torch.rand(len(rows), device="cuda")
+    probs[::11] = 0
+    probs[padding] = 0
+    args = (route, experts, [source] * 8, 0, tokens)
+    w1 = [source.new_empty((2 * width, hidden)).normal_(std=hidden**-0.5)] * 112
+    w2 = [source.new_empty((hidden, width)).normal_(std=width**-0.5)] * 112
+    monkeypatch.setenv("NVTE_MOE_SITU_FC1_LUT", "1")
+
+    def project(vector, chain):
+        monkeypatch.setenv("NVTE_MOE_K3_VECTOR_FC1", str(vector))
+        packed = source.new_full((len(rows), hidden), float("nan"))
+        z, _, y = tex._mega_moe_train_fc1(
+            packed, w1, *args, probs, topk=topk, links=chain, mask_padding=False, situ=True
+        )
+        return packed, z, y
+
+    expected = project(0, None)
+    for vector, chain in ((1, None), (0, links), (1, links)):
+        for actual, ref in zip(project(vector, chain), expected):
+            torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+    dy = torch.full_like(expected[0], float("nan"))
+    tex._mega_moe_train_linear(dy, w2, *args, True, False, topk=topk, links=links)
+    torch.testing.assert_close(dy, expected[0], atol=0, rtol=0)
+
+    # Make the first row of projections equal to the first weight column.
+    # Include vectors inside the direct table interval and mixed vectors with
+    # one outlier that require the scalar path for the entire group.
+    source[0].zero_()
+    source[0, 0] = 1
+    probs[0] = 0.75
+    edges = torch.tensor(
+        [0, 1, 0x02FF, 0x0300, 0x32BF, 0x32C0, 0x36FF, 0x3700, 0x42BF, 0x42C0, 0x43FF, 0x4400],
+        dtype=torch.int16,
+        device="cuda",
+    ).view(torch.bfloat16)
+    values = torch.cat((edges, -edges))
+    for half in w1[0][:, 0].chunk(2):
+        half.fill_(1)
+        half[: values.numel() * 8 : 8] = values
+        half[-values.numel() * 8 :] = values.repeat_interleave(8)
+    expected_y = project(0, links)[2]
+    actual_y = project(1, links)[2]
+    assert torch.equal(actual_y.view(torch.int16), expected_y.view(torch.int16))
+
+
+@pytest.mark.parametrize("tokens", [4096, 8192])
+def test_k3_staged_dgrad2_pull(tokens):
+    """Check packed dy and GEMM when fanout crosses both publication boundaries."""
+    if torch.cuda.get_device_properties("cuda").multi_processor_count != 39:
+        pytest.skip("Requires the 39-CU K3 pull schedule")
+    torch.manual_seed(73)
+    hidden, width, topk, tiles = 3584, 3072, 16, 112
+    source = torch.empty(((1 + topk) * tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    source[:tokens].normal_()
+    weights = [source.new_empty((hidden, width)).normal_(std=width**-0.5)] * tiles
+    experts = torch.arange(tiles, device="cuda", dtype=torch.int32)
+    rows = torch.arange(tiles * 256, device="cuda")
+    route = (rows % tokens) * topk + rows // tokens
+    links = torch.zeros_like(rows, dtype=torch.int32)
+    # Leave independent heads in every batch and link alternating rows to
+    # the same token in the next group of experts. Store row indices plus one.
+    links[:-tokens:2] = (rows[tokens::2] + 1).int()
+    links[tokens::2] = ~links[tokens::2]
+    route[255::256] = -1
+
+    def project(chain):
+        packed = source.new_full((len(rows), hidden), float("nan"))
+        out = tex._mega_moe_train_linear(
+            packed,
+            weights,
+            route,
+            experts,
+            [source] * 8,
+            0,
+            tokens,
+            True,
+            False,
+            topk=topk,
+            links=chain,
+        )
+        return packed, out
+
+    expected = project(None)
+    for actual, ref in zip(project(links), expected):
+        torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("block", [1024, 4096])
+def test_k3_situ_activation_and_gradients(block):
+    """Check both the fused and DeepEP reductions, including saturated and zero-weight rows."""
+    from transformer_engine.pytorch._mega_moe_train import _activation_grad, _save_activation
+
+    torch.manual_seed(73)
+    rows, width = 32, 3072
+    z = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+    z[:, :width] *= 8
+    z[:, width:] *= 50
+    prob = torch.rand(rows, device=z.device)
+    prob[::4] = 0
+    dy = torch.randn_like(z[:, :width])
+    y = torch.empty_like(dy)
+    raw = torch.empty_like(y, dtype=torch.float32)
+    dz, dp = torch.empty_like(z), torch.empty_like(prob)
+    _save_activation(z, prob, raw, y, situ=True)
+    _activation_grad[(rows,)](
+        dy, z, prob, raw if block == 4096 else None, dz, dp, width, block, SITU=True
+    )
+
+    g, u = z.requires_grad_().float().chunk(2, dim=-1)
+    h = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+    expected = (h * prob.requires_grad_()[:, None]).bfloat16()
+    ref_dz, ref_dp = torch.autograd.grad(expected, (z, prob), dy)
+    _assert_gradient(y, expected, 0.001)
+    _assert_gradient(dz, ref_dz, 0.001)
+    _assert_gradient(dp, ref_dp, 0.0001)
+    _assert_gradient(dp[::4], ref_dp[::4], 0.0001)
 
 
 def test_qwen_swiglu_backward_reduction_order():
