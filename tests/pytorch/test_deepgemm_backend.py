@@ -501,3 +501,363 @@ def test_strict_mode_raises_and_reports(monkeypatch, tmp_path):
     payload = json.loads(report.read_text())
     assert payload["missing_total"] >= 1
     assert any("epilogue" in e["reason"] for e in payload["missing"])
+
+
+def _round_up_host(value, multiple):
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def _ref_pack_ue8m0(sf_logical, mn, k):
+    """Reference for DeepGEMM-for-sail prepacked UE8M0 int32 (host_permute_pack_ue8m0)."""
+    kb = (k + 31) // 32
+    kb_pad = _round_up_host(kb, 4)
+    mn_pad = _round_up_host(mn, 128)
+    assert tuple(sf_logical.shape) == (mn, kb)
+    sf_pad = torch.zeros((mn_pad, kb_pad), dtype=torch.uint8, device=sf_logical.device)
+    sf_pad[:mn, :kb] = sf_logical
+    e = sf_pad.view(mn_pad, kb_pad // 4, 4).to(torch.int32)
+    packed = e[..., 0] | (e[..., 1] << 8) | (e[..., 2] << 16) | (e[..., 3] << 24)
+    packed = packed.view(mn_pad // 128, 4, 32, kb_pad // 4)
+    packed = packed.permute(0, 3, 2, 1).contiguous()
+    return packed.view(mn_pad, kb_pad // 4)
+
+
+def _rand_scales(shape, lo=118, hi=138):
+    return torch.randint(lo, hi, shape, dtype=torch.uint8, device="cuda")
+
+
+def test_prepacked_rowwise_scale_layouts():
+    # Dense / grouped activation rowwise: compact needs one permutation, swizzled is a view.
+    rows = [256, 512]
+    k = 512
+    kb, kb_pad = k // 32, _round_up_host(k // 32, 4)
+    logical = torch.cat([_rand_scales((r, kb)) for r in rows], dim=0)
+    compact = torch.zeros((sum(rows), kb_pad), dtype=torch.uint8, device="cuda")
+    compact[:, :kb] = logical
+    ref = _ref_pack_ue8m0(logical, sum(rows), k)
+    out = scale_layout.grouped_activation_rowwise_prepacked(
+        compact.reshape(-1), rows, k, swizzled=False
+    )
+    assert out is not None and out.dtype == torch.int32
+    assert torch.equal(out, ref)
+    swizzled = ref.view(torch.uint8).reshape(-1)
+    out_sw = scale_layout.grouped_activation_rowwise_prepacked(
+        swizzled, rows, k, swizzled=True
+    )
+    assert out_sw is not None and torch.equal(out_sw, ref)
+
+    # Ungrouped rows stay on the fallback path.
+    mixed = [192, 256]
+    assert (
+        scale_layout.grouped_activation_rowwise_prepacked(
+            compact.reshape(-1), mixed, k, swizzled=False
+        )
+        is None
+    )
+
+    # Grouped weights rowwise: N does not need to be 128-aligned (padded per expert).
+    w_rows = [192, 192]
+    w_logicals = _rand_scales((len(w_rows), 192, kb))
+    w_ref = torch.stack(
+        [_ref_pack_ue8m0(w_logicals[i], 192, k) for i in range(len(w_rows))]
+    )
+    chunks = []
+    for i in range(len(w_rows)):
+        pad = torch.zeros((256, kb_pad), dtype=torch.uint8, device="cuda")
+        pad[:192, :kb] = w_logicals[i]
+        chunks.append(pad.reshape(-1))
+    w_compact = torch.cat(chunks)
+    out_w = scale_layout.grouped_weights_rowwise_prepacked(
+        w_compact, w_rows, k, swizzled=False
+    )
+    assert out_w is not None and tuple(out_w.shape) == tuple(w_ref.shape)
+    assert torch.equal(out_w, w_ref)
+    w_swizzled = torch.cat(
+        [w_ref[i].view(torch.uint8).reshape(-1) for i in range(len(w_rows))]
+    )
+    out_w_sw = scale_layout.grouped_weights_rowwise_prepacked(
+        w_swizzled, w_rows, k, swizzled=True
+    )
+    assert out_w_sw is not None and torch.equal(out_w_sw, w_ref)
+
+
+def test_prepacked_columnwise_scale_layouts():
+    # Dense / single-group activation columnwise: logical [row_blocks, K].
+    rows, k = 256, 512
+    row_blocks, k_pad = rows // 32, _round_up_host(k, 128)
+    logical = _rand_scales((row_blocks, k_pad))
+    ref = _ref_pack_ue8m0(logical.t().contiguous(), k_pad, rows)
+    out = scale_layout.grouped_activation_columnwise_prepacked(
+        logical.reshape(-1), [rows], k_pad, swizzled=False
+    )
+    assert out is not None and tuple(out.shape) == tuple(ref.shape)
+    assert torch.equal(out, ref)
+
+    # Grouped activation columnwise, compact: concatenated chunks are dense.
+    rows = [256, 512]
+    k = 1024
+    total_rows = sum(rows)
+    logical = _rand_scales((total_rows // 32, k))
+    ref = _ref_pack_ue8m0(logical.t().contiguous(), k, total_rows)
+    out = scale_layout.grouped_activation_columnwise_prepacked(
+        logical.reshape(-1), rows, k, swizzled=False
+    )
+    assert out is not None and tuple(out.shape) == tuple(ref.shape)
+    assert torch.equal(out, ref)
+    # Multi-group swizzled columnwise cannot collapse to the dense layout.
+    assert (
+        scale_layout.grouped_activation_columnwise_prepacked(
+            ref.view(torch.uint8).reshape(-1), rows, k, swizzled=True
+        )
+        is None
+    )
+
+    # Grouped weights columnwise: per-group padded to multiples of [4, 128].
+    rows = [512, 512]
+    k = 1024
+    rb = rows[0] // 32
+    logicals = _rand_scales((len(rows), rb, k))
+    ref = torch.stack(
+        [_ref_pack_ue8m0(logicals[i].t().contiguous(), k, rows[0]) for i in range(len(rows))],
+        dim=0,
+    )
+    compact = logicals.reshape(-1)
+    out = scale_layout.grouped_weights_columnwise_prepacked(
+        compact, rows, k, swizzled=False
+    )
+    assert out is not None and tuple(out.shape) == tuple(ref.shape)
+    assert torch.equal(out, ref)
+    swizzled = torch.cat([ref[i].view(torch.uint8).reshape(-1) for i in range(len(rows))])
+    out_sw = scale_layout.grouped_weights_columnwise_prepacked(
+        swizzled, rows, k, swizzled=True
+    )
+    assert out_sw is not None and torch.equal(out_sw, ref)
+
+
+def test_prepacked_te_scales_detection(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend.backends.sail import (  # pylint: disable=import-outside-toplevel
+        SailBackend,
+    )
+    from transformer_engine.pytorch.deepgemm_backend.backends.upstream import (  # pylint: disable=import-outside-toplevel
+        UpstreamBackend,
+    )
+
+    class _PpuModule:
+        ppu0017_fp8_gemm_nt = object()
+
+    class _UpstreamModule:
+        fp8_gemm_nt = object()
+
+    monkeypatch.delenv("NVTE_DEEPGEMM_PREPACKED_SCALES", raising=False)
+    assert UpstreamBackend(_PpuModule()).prepacked_te_scales()
+    assert not UpstreamBackend(_UpstreamModule()).prepacked_te_scales()
+    assert SailBackend(None).prepacked_te_scales()
+
+    monkeypatch.setenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "0")
+    assert not UpstreamBackend(_PpuModule()).prepacked_te_scales()
+    assert not SailBackend(None).prepacked_te_scales()
+
+    monkeypatch.setenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "1")
+    assert UpstreamBackend(_UpstreamModule()).prepacked_te_scales()
+
+
+class _FakeMXFP8Grouped:
+    def __init__(self, rows, last, *, data=None, scales=None, columnwise=False):
+        self.num_tensors = len(rows)
+        self.logical_shape = (sum(rows), last)
+        self.first_dims = torch.tensor(rows, dtype=torch.int64, device="cuda")
+        self._with_gemm_swizzled_scales = False
+        self.rowwise_data = None if columnwise else data
+        self.rowwise_scale_inv = None if columnwise else scales
+        self.columnwise_data = data if columnwise else None
+        self.columnwise_scale_inv = scales if columnwise else None
+
+
+def test_grouped_dispatch_passes_prepacked_scales(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend import grouped  # pylint: disable=import-outside-toplevel
+
+    class _FakeBackend:
+        name = "fake"
+        module = None
+
+        def __init__(self):
+            self.last_call = None
+
+        def supports_grouped(self, *, layout, dtype):
+            return True
+
+        def prepacked_te_scales(self):
+            return True
+
+        def grouped_gemm(self, **kwargs):
+            self.last_call = kwargs
+
+    _enable(monkeypatch)
+    fake_bk = _FakeBackend()
+    monkeypatch.setattr(grouped, "backend", lambda: fake_bk)
+
+    rows = [256, 512]
+    k = n_out = 512
+    kb, kb_pad = k // 32, _round_up_host(k // 32, 4)
+    act_scales = torch.zeros((sum(rows), kb_pad), dtype=torch.uint8, device="cuda")
+    w_scales = torch.zeros(
+        (len(rows), n_out, kb_pad), dtype=torch.uint8, device="cuda"
+    )
+    act = _FakeMXFP8Grouped(
+        rows,
+        k,
+        data=torch.zeros((sum(rows) * k,), dtype=torch.uint8, device="cuda"),
+        scales=act_scales.reshape(-1),
+    )
+    weights = _FakeMXFP8Grouped(
+        [n_out] * len(rows),
+        k,
+        data=torch.zeros((len(rows) * n_out * k,), dtype=torch.uint8, device="cuda"),
+        scales=w_scales.reshape(-1),
+    )
+    out = _FakeMXFP8Grouped(
+        rows,
+        n_out,
+        data=torch.zeros((sum(rows) * n_out,), dtype=torch.bfloat16, device="cuda"),
+    )
+
+    res = grouped.try_grouped_gemm(weights, act, out, layout="TN")
+    assert res is out
+    assert fake_bk.last_call is not None
+    a_data, a_scale = fake_bk.last_call["a"]
+    b_data, b_scale = fake_bk.last_call["b"]
+    assert a_scale.dtype == torch.int32
+    assert tuple(a_scale.shape) == (sum(rows), kb_pad // 4)
+    assert b_scale.dtype == torch.int32
+    assert tuple(b_scale.shape) == (len(rows), n_out, kb_pad // 4)
+
+
+def test_prepacked_dense_scale_layouts():
+    # Rowwise: shell [align(rows,128), align(kb,4)//4].
+    for rows, k in [(128, 128), (256, 512), (64, 320)]:
+        kb, kb_pad = (k + 31) // 32, _round_up_host((k + 31) // 32, 4)
+        rows_pad = _round_up_host(rows, 128)
+        logical = _rand_scales((rows, kb))
+        compact = torch.zeros((rows_pad, kb_pad), dtype=torch.uint8, device="cuda")
+        compact[:rows, :kb] = logical
+        ref = _ref_pack_ue8m0(logical, rows, k)
+        out = scale_layout.dense_rowwise_prepacked(
+            compact, rows, k, swizzled=False
+        )
+        assert out is not None and tuple(out.shape) == tuple(ref.shape)
+        assert torch.equal(out, ref)
+        swizzled = ref.view(torch.uint8).reshape(-1)
+        out_sw = scale_layout.dense_rowwise_prepacked(
+            swizzled, rows, k, swizzled=True
+        )
+        assert out_sw is not None and torch.equal(out_sw, ref)
+
+    # Columnwise: TE [align(rows/32,4), align(k,128)] -> prepacked transposed
+    # view [align(k,128), align(rows/32,4)//4].
+    for rows, k in [(128, 256), (256, 512), (128, 128)]:
+        row_blocks = (rows + 31) // 32
+        blocks_pad = _round_up_host(row_blocks, 4)
+        k_pad = _round_up_host(k, 128)
+        logical = _rand_scales((row_blocks, k))
+        compact = torch.zeros((blocks_pad, k_pad), dtype=torch.uint8, device="cuda")
+        compact[:row_blocks, :k] = logical
+        ref = _ref_pack_ue8m0(logical.t().contiguous(), k, rows)
+        out = scale_layout.dense_columnwise_prepacked(
+            compact, rows, k, swizzled=False
+        )
+        assert out is not None and tuple(out.shape) == tuple(ref.shape)
+        assert torch.equal(out, ref)
+        swizzled = ref.view(torch.uint8).reshape(-1)
+        out_sw = scale_layout.dense_columnwise_prepacked(
+            swizzled, rows, k, swizzled=True
+        )
+        assert out_sw is not None and torch.equal(out_sw, ref)
+
+
+class _FakeMXFP8Dense:
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+        self.device = torch.empty(0, device="cuda").device
+        self._rowwise_data = None
+        self._rowwise_scale_inv = None
+        self._columnwise_data = None
+        self._columnwise_scale_inv = None
+
+    def get_metadata(self):
+        return {"with_gemm_swizzled_scales": False}
+
+
+def test_dense_dispatch_passes_prepacked_scales(monkeypatch):
+    class _FakeBackend:
+        name = "fake"
+        module = None
+
+        def __init__(self):
+            self.last_call = None
+
+        def supports(self, *, op, dtype, grad):
+            return op == "nt" and dtype == "mxfp8"
+
+        def prepacked_te_scales(self):
+            return True
+
+        def gemm(self, **kwargs):
+            self.last_call = kwargs
+
+    _enable(monkeypatch)
+    fake_bk = _FakeBackend()
+    monkeypatch.setattr(dispatch, "backend", lambda: fake_bk)
+
+    m, n, k = 128, 256, 256
+    kb_pad = _round_up_host((k + 31) // 32, 4)
+    a = _FakeMXFP8Dense((m, k))
+    b = _FakeMXFP8Dense((n, k))
+    a._rowwise_data = torch.zeros((m, k), dtype=torch.uint8, device="cuda")
+    b._rowwise_data = torch.zeros((n, k), dtype=torch.uint8, device="cuda")
+    a._rowwise_scale_inv = _rand_scales((_round_up_host(m, 128), kb_pad))
+    b._rowwise_scale_inv = _rand_scales((_round_up_host(n, 128), kb_pad))
+    out = torch.empty((n, m), dtype=torch.bfloat16, device="cuda")
+    res = dispatch.try_gemm(
+        a, b, out, torch.bfloat16, None, False, None, 1.0, None, False,
+        "TN", None, False, None, None, False,
+    )
+    assert res is not None and fake_bk.last_call is not None
+    a_data, a_scale = fake_bk.last_call["a"]
+    b_data, b_scale = fake_bk.last_call["b"]
+    assert a_scale.dtype == b_scale.dtype == torch.int32
+    assert tuple(a_scale.shape) == (_round_up_host(n, 128), kb_pad // 4)
+    assert tuple(b_scale.shape) == (_round_up_host(m, 128), kb_pad // 4)
+    assert a_data.is_contiguous() and b_data.is_contiguous()
+
+
+def test_upstream_backend_ppu_prepacked_calls_ppu_api(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend.backends.upstream import (  # pylint: disable=import-outside-toplevel
+        UpstreamBackend,
+    )
+
+    calls = []
+
+    class _PpuModule:
+        @staticmethod
+        def ppu0017_fp8_gemm_nt(*args, **kwargs):
+            calls.append(("ppu", args, kwargs))
+
+        @staticmethod
+        def fp8_gemm_nt(*args, **kwargs):
+            calls.append(("fp8", args, kwargs))
+
+    monkeypatch.delenv("NVTE_DEEPGEMM_PREPACKED_SCALES", raising=False)
+    bk = UpstreamBackend(_PpuModule())
+    a_data = torch.zeros((256, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    b_data = torch.zeros((128, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    out = torch.empty((256, 128), dtype=torch.bfloat16, device="cuda")
+    bk.gemm(
+        op="nt",
+        dtype="mxfp8",
+        a=(a_data, torch.zeros((256, 1), dtype=torch.int32, device="cuda")),
+        b=(b_data, torch.zeros((128, 1), dtype=torch.int32, device="cuda")),
+        out=out,
+        accumulate=False,
+    )
+    assert len(calls) == 1 and calls[0][0] == "ppu"
+    assert calls[0][2]["recipe"] == (1, 1, 32)

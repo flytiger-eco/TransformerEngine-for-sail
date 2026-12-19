@@ -14,6 +14,12 @@ rejected by ``supports()`` and falls back to the native TE path.
 """
 
 
+from .. import env
+
+_TRUE = ("1", "true", "on", "yes")
+_FALSE = ("0", "false", "off", "no")
+
+
 class DeepGEMMBackend:
     """Shared protocol for upstream (NVIDIA) and for-sail (PPU) DeepGEMM."""
 
@@ -35,6 +41,18 @@ class DeepGEMMBackend:
         self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
     ) -> None:
         raise NotImplementedError
+
+    def _supports_prepacked_te_scales(self) -> bool:
+        return False
+
+    def prepacked_te_scales(self) -> bool:
+        """Whether TE's swizzled E8M0 uint8 scales can be passed as prepacked UE8M0 int32."""
+        mode = env.prepacked_scales()
+        if mode in _TRUE:
+            return True
+        if mode in _FALSE:
+            return False
+        return self._supports_prepacked_te_scales()
 
 
 def select(vendor: str, module) -> DeepGEMMBackend:

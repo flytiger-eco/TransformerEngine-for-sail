@@ -15,6 +15,9 @@ class SailBackend(DeepGEMMBackend):
     def supports(self, *, op: str, dtype: str, grad: bool) -> bool:
         return op == "nt" and dtype == "bf16" and not grad
 
+    def _supports_prepacked_te_scales(self) -> bool:
+        return True
+
     def gemm(self, *, op: str, dtype: str, a, b, out, accumulate: bool) -> None:
         if not self.supports(op=op, dtype=dtype, grad=False):
             raise ValueError(f"Sail DeepGEMM does not support op={op!r}, dtype={dtype!r}")

@@ -15,7 +15,9 @@ Layout mapping (TE layout -> DeepGEMM grouped kernel):
 * ``NT`` (wgrad): ``k_grouped_*_gemm_tn_contiguous`` (supports accumulate)
 
 MXFP8 weights are accepted from both per-expert MXFP8 tensors (discrete
-weights) and grouped MXFP8 storages. E8M0 scale bytes are unpacked to FP32
+weights) and grouped MXFP8 storages. On DeepGEMM-for-sail (PPU), TE's swizzled
+E8M0 uint8 scales are passed directly as prepacked UE8M0 int32; compact scales
+are packed with one whole-buffer permutation. Other backends receive FP32
 powers of two so DeepGEMM performs UE8M0 packing itself.
 """
 
@@ -26,7 +28,15 @@ import torch
 from . import dispatch as _dispatch
 from . import env
 from .availability import backend
-from .scale_layout import MXFP8_BLOCK, columnwise_scales_to_compact, unswizzle_128x4
+from .scale_layout import (
+    MXFP8_BLOCK,
+    columnwise_scales_to_compact,
+    grouped_activation_columnwise_prepacked,
+    grouped_activation_rowwise_prepacked,
+    grouped_weights_columnwise_prepacked,
+    grouped_weights_rowwise_prepacked,
+    unswizzle_128x4,
+)
 
 _GROUPED_STATS = {"bf16": 0, "mxfp8": 0}
 
@@ -254,7 +264,7 @@ def _scale_attr(x, columnwise: bool):
     names = (
         ("_columnwise_scale_inv", "columnwise_scale_inv")
         if columnwise
-        else ("_rowwise_scale_inv", "scale_inv")
+        else ("_rowwise_scale_inv", "rowwise_scale_inv", "scale_inv")
     )
     for n in names:
         v = getattr(x, n, None)
@@ -357,7 +367,7 @@ def _per_tensor_col_scales(t, rows: int, k: int, sig):
     return _columnwise_group_scales(sf.reshape(-1), [rows], k, _swizzled(t), sig)
 
 
-def _extract_activation_rowwise(x, dtype: str, sig):
+def _extract_activation_rowwise(x, dtype: str, sig, prepack: bool = False):
     """Return (rows, last, data2d, scales2d or None)."""
     if _is_seq(x):
         _, rows, last = _seq_rows(x, sig)
@@ -404,16 +414,24 @@ def _extract_activation_rowwise(x, dtype: str, sig):
     if sf is None:
         _reject("grouped MXFP8 operand missing rowwise scales", sig)
         return None
-    scales = _rowwise_group_scales(sf.reshape(-1), rows, last, _swizzled(x), sig)
+    swizzled = _swizzled(x)
+    if prepack:
+        prepacked = grouped_activation_rowwise_prepacked(
+            sf.reshape(-1), rows, last, swizzled
+        )
+        if prepacked is not None:
+            return rows, last, data, prepacked
+    scales = _rowwise_group_scales(sf.reshape(-1), rows, last, swizzled, sig)
     if scales is None:
         return None
     return rows, last, data, scales
 
 
-def _extract_activation_columnwise(x, dtype: str, sig):
+def _extract_activation_columnwise(x, dtype: str, sig, prepack: bool = False):
     """Return (rows, last, data2d, scales2d or None).
 
-    ``scales2d`` is compact ``[sum(rows_i / 32), last]`` FP32 for MXFP8.
+    ``scales2d`` is compact ``[sum(rows_i / 32), last]`` FP32 for MXFP8, or a
+    prepacked int32 scale tensor on PPU DeepGEMM.
     """
     if _is_seq(x):
         _, rows, last = _seq_rows(x, sig)
@@ -465,7 +483,14 @@ def _extract_activation_columnwise(x, dtype: str, sig):
     if sf is None:
         _reject("grouped MXFP8 operand missing columnwise scales", sig)
         return None
-    scales = _columnwise_group_scales(sf.reshape(-1), rows, last, _swizzled(x), sig)
+    swizzled = _swizzled(x)
+    if prepack:
+        prepacked = grouped_activation_columnwise_prepacked(
+            sf.reshape(-1), rows, last, swizzled
+        )
+        if prepacked is not None:
+            return rows, last, data, prepacked
+    scales = _columnwise_group_scales(sf.reshape(-1), rows, last, swizzled, sig)
     if scales is None:
         return None
     return rows, last, data, scales
@@ -477,7 +502,7 @@ def _weight_group_dims(x, sig):
     return _grouped_rows(x, sig)
 
 
-def _extract_weights_rowwise(x, dtype: str, sig):
+def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
     """Stacked weights [G, rows, last] with rowwise data/scales (TN)."""
     g, rows, last = _weight_group_dims(x, sig)
     if rows is None:
@@ -518,18 +543,25 @@ def _extract_weights_rowwise(x, dtype: str, sig):
     if sf is None:
         _reject("grouped weights missing rowwise scales", sig)
         return None
-    scales = _rowwise_group_scales(sf.reshape(-1), rows, last, _swizzled(x), sig)
+    swizzled = _swizzled(x)
+    if prepack:
+        prepacked = grouped_weights_rowwise_prepacked(
+            sf.reshape(-1), rows, last, swizzled
+        )
+        if prepacked is not None:
+            return rows, last, data, prepacked
+    scales = _rowwise_group_scales(sf.reshape(-1), rows, last, swizzled, sig)
     if scales is None:
         return None
     return rows, last, data, scales.view(g, rows[0], -1)
 
 
-def _extract_weights_columnwise(x, dtype: str, sig):
+def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
     """Stacked weights [G, K, N] with columnwise data/scales (NN).
 
     TE stores weight shape [K, N]; DeepGEMM ``m_grouped_nn`` consumes that
     shape directly and transposes internally. Columnwise scale is
-    ``[G, K/32, N]`` FP32.
+    ``[G, K/32, N]`` FP32 (or prepacked int32 on PPU DeepGEMM).
     """
     g, rows, last = _weight_group_dims(x, sig)
     if rows is None:
@@ -572,7 +604,14 @@ def _extract_weights_columnwise(x, dtype: str, sig):
     if sf is None:
         _reject("grouped weights missing columnwise scales", sig)
         return None
-    scales = _columnwise_group_scales(sf.reshape(-1), rows, last, _swizzled(x), sig)
+    swizzled = _swizzled(x)
+    if prepack:
+        prepacked = grouped_weights_columnwise_prepacked(
+            sf.reshape(-1), rows, last, swizzled
+        )
+        if prepacked is not None:
+            return rows, last, data, prepacked
+    scales = _columnwise_group_scales(sf.reshape(-1), rows, last, swizzled, sig)
     if scales is None:
         return None
     return rows, last, data, scales.view(g, -1, last)
@@ -748,10 +787,15 @@ def _try_grouped_gemm_impl(
         _reject("backend unavailable", sig)
     if not bk.supports_grouped(layout=layout, dtype=dtype):
         _reject(f"{bk.name} does not support grouped layout={layout} dtype={dtype}", sig)
+    prepack = dtype == "mxfp8" and getattr(bk, "prepacked_te_scales", lambda: False)()
 
     if layout == "TN":
-        rows, k, act_data, act_scales = _extract_activation_rowwise(B, dtype, sig)
-        a_rows, a_last, w_data, w_scales = _extract_weights_rowwise(A, dtype, sig)
+        rows, k, act_data, act_scales = _extract_activation_rowwise(
+            B, dtype, sig, prepack
+        )
+        a_rows, a_last, w_data, w_scales = _extract_weights_rowwise(
+            A, dtype, sig, prepack
+        )
         if a_last != k:
             _reject(f"TN K mismatch: weights last={a_last} vs activation last={k}", sig)
         n_out = a_rows[0]
@@ -774,8 +818,12 @@ def _try_grouped_gemm_impl(
             accumulate=False,
         )
     elif layout == "NN":
-        rows, k, dy_data, dy_scales = _extract_activation_rowwise(B, dtype, sig)
-        a_rows, m_out, w_data, w_scales = _extract_weights_columnwise(A, dtype, sig)
+        rows, k, dy_data, dy_scales = _extract_activation_rowwise(
+            B, dtype, sig, prepack
+        )
+        a_rows, m_out, w_data, w_scales = _extract_weights_columnwise(
+            A, dtype, sig, prepack
+        )
         if a_rows[0] != k:
             _reject(f"NN K mismatch: weights rows={a_rows[0]} vs grad_out last={k}", sig)
         if dtype == "mxfp8" and (k % MXFP8_BLOCK != 0 or m_out % MXFP8_BLOCK != 0):
@@ -797,8 +845,12 @@ def _try_grouped_gemm_impl(
             accumulate=False,
         )
     else:  # NT (wgrad)
-        a_rows, n_in, x_data, x_scales = _extract_activation_columnwise(A, dtype, sig)
-        b_rows, m_out, dy_data, dy_scales = _extract_activation_columnwise(B, dtype, sig)
+        a_rows, n_in, x_data, x_scales = _extract_activation_columnwise(
+            A, dtype, sig, prepack
+        )
+        b_rows, m_out, dy_data, dy_scales = _extract_activation_columnwise(
+            B, dtype, sig, prepack
+        )
         if a_rows != b_rows:
             _reject(f"NT token split mismatch: A={a_rows} B={b_rows}", sig)
         rows = a_rows

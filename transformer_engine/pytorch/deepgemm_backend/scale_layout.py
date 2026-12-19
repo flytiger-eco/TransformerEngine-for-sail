@@ -107,6 +107,186 @@ def packed_scales_int32(sf_u8: torch.Tensor, rows: int, k: int, swizzled: bool) 
     return buf.t()[:rows]
 
 
+def _round_up(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def _prepacked_rowwise_block(
+    sf_u8: torch.Tensor, padded_rows: int, padded_kb: int, swizzled: bool
+):
+    """TE rowwise E8M0 block -> DeepGEMM-for-sail prepacked UE8M0 int32.
+
+    DeepGEMM-for-sail's prepacked layout is TE's 128x4 swizzle with four
+    consecutive ``d4`` bytes viewed as one little-endian int32
+    (``[tile_m][tile_k][b][a]`` int32), so swizzled scales are a pure view.
+    Compact scales need only one permutation + copy for the whole block.
+    """
+    if sf_u8.dtype != torch.uint8 or not sf_u8.is_contiguous():
+        return None
+    if (
+        padded_rows <= 0
+        or padded_rows % 128 != 0
+        or padded_kb <= 0
+        or padded_kb % 4 != 0
+    ):
+        return None
+    if sf_u8.numel() != padded_rows * padded_kb or sf_u8.storage_offset() % 4 != 0:
+        return None
+    packed_cols = padded_kb // 4
+    if swizzled:
+        return sf_u8.reshape(-1).view(torch.int32).view(padded_rows, packed_cols)
+    tiles = sf_u8.reshape(padded_rows // 128, 4, 32, packed_cols, 4)
+    swizzled_bytes = tiles.permute(0, 3, 2, 1, 4).contiguous()
+    return swizzled_bytes.reshape(-1).view(torch.int32).view(padded_rows, packed_cols)
+
+
+def _prepacked_columnwise_block(
+    sf_u8: torch.Tensor, padded_blocks: int, padded_k: int, swizzled: bool
+):
+    """TE columnwise E8M0 block -> DeepGEMM-for-sail prepacked int32.
+
+    The columnwise scale grid is ``[row_blocks, K]``; transposed it is a
+    ``[K, row_blocks]`` rowwise grid, so the prepacked shell shape is
+    ``[padded_k, padded_blocks / 4]`` int32.
+    """
+    if sf_u8.dtype != torch.uint8 or not sf_u8.is_contiguous():
+        return None
+    if (
+        padded_blocks <= 0
+        or padded_blocks % 4 != 0
+        or padded_k <= 0
+        or padded_k % 128 != 0
+    ):
+        return None
+    if sf_u8.numel() != padded_blocks * padded_k or sf_u8.storage_offset() % 4 != 0:
+        return None
+    packed_cols = padded_blocks // 4
+    if swizzled:
+        return sf_u8.reshape(-1).view(torch.int32).view(padded_k, packed_cols)
+    tiles = sf_u8.reshape(packed_cols, 4, padded_k // 128, 4, 32)
+    swizzled_bytes = tiles.permute(2, 0, 4, 3, 1).contiguous()
+    return swizzled_bytes.reshape(-1).view(torch.int32).view(padded_k, packed_cols)
+
+
+def grouped_activation_rowwise_prepacked(sf_flat, rows, k, swizzled):
+    """Prepacked rowwise scales for flat grouped activations ``[sum(rows), K]``."""
+    if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
+        return None
+    if any(r % 128 != 0 for r in rows):
+        return None
+    kb_pad = _round_up((k + MXFP8_BLOCK - 1) // MXFP8_BLOCK, 4)
+    total_rows = sum(rows)
+    if total_rows <= 0 or sf_flat.numel() != total_rows * kb_pad:
+        return None
+    return _prepacked_rowwise_block(sf_flat.reshape(-1), total_rows, kb_pad, swizzled)
+
+
+def grouped_weights_rowwise_prepacked(sf_flat, rows, k, swizzled):
+    """Prepacked rowwise scales for grouped weights ``[G, N, K]``."""
+    if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
+        return None
+    if any(r != rows[0] for r in rows):
+        return None
+    kb_pad = _round_up((k + MXFP8_BLOCK - 1) // MXFP8_BLOCK, 4)
+    padded_rows = _round_up(rows[0], 128)
+    groups = len(rows)
+    if padded_rows <= 0 or sf_flat.numel() != groups * padded_rows * kb_pad:
+        return None
+    flat = _prepacked_rowwise_block(
+        sf_flat.reshape(-1), groups * padded_rows, kb_pad, swizzled
+    )
+    if flat is None:
+        return None
+    return flat.view(groups, padded_rows, kb_pad // 4)
+
+
+def grouped_weights_columnwise_prepacked(sf_flat, rows, k, swizzled):
+    """Prepacked columnwise scales for grouped weights ``[G, K, N]``."""
+    if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
+        return None
+    if any(r != rows[0] for r in rows):
+        return None
+    padded_blocks = _round_up((rows[0] + MXFP8_BLOCK - 1) // MXFP8_BLOCK, 4)
+    padded_k = _round_up(k, 128)
+    groups = len(rows)
+    if padded_k <= 0 or sf_flat.numel() != groups * padded_blocks * padded_k:
+        return None
+    packed_cols = padded_blocks // 4
+    if swizzled:
+        return sf_flat.reshape(-1).view(torch.int32).view(groups, padded_k, packed_cols)
+    tiles = sf_flat.reshape(groups, packed_cols, 4, padded_k // 128, 4, 32)
+    swizzled_bytes = tiles.permute(0, 3, 1, 5, 4, 2).contiguous()
+    return swizzled_bytes.reshape(-1).view(torch.int32).view(
+        groups, padded_k, packed_cols
+    )
+
+
+def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
+    """Prepacked columnwise scales for flat grouped activations ``[sum(rows), K]``."""
+    if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
+        return None
+    if any(r % 128 != 0 for r in rows):
+        return None
+    total_rows = sum(rows)
+    if total_rows <= 0:
+        return None
+    row_blocks = total_rows // MXFP8_BLOCK
+    padded_k = _round_up(k, 128)
+    if padded_k <= 0 or sf_flat.numel() != row_blocks * padded_k:
+        return None
+    if swizzled and len(rows) > 1 and padded_k > 128:
+        # Per-group swizzles only equal the dense K-grouped layout when K is
+        # a single 128-wide tile; otherwise fall back to the FP32 path.
+        return None
+    return _prepacked_columnwise_block(
+        sf_flat.reshape(-1), row_blocks, padded_k, swizzled
+    )
+
+
+def dense_rowwise_prepacked(sf_u8, rows, k, swizzled):
+    """Prepacked rowwise scales for a dense MXFP8 operand ``[rows, K]``."""
+    if (
+        sf_u8 is None
+        or sf_u8.dtype != torch.uint8
+        or not sf_u8.is_contiguous()
+    ):
+        return None
+    kb_pad = _round_up((k + MXFP8_BLOCK - 1) // MXFP8_BLOCK, 4)
+    padded_rows = _round_up(rows, 128)
+    if padded_rows <= 0 or kb_pad <= 0 or sf_u8.numel() != padded_rows * kb_pad:
+        return None
+    return _prepacked_rowwise_block(
+        sf_u8.reshape(-1), padded_rows, kb_pad, swizzled
+    )
+
+
+def dense_columnwise_prepacked(sf_u8, rows, k, swizzled):
+    """Prepacked columnwise scales for the transposed view of ``[rows, K]``.
+
+    DeepGEMM sees the operand as ``[K, rows]`` with K32 scale blocks along
+    ``rows``, so the shell shape is ``[align(K, 128), ceil(rows / 128)]``.
+    """
+    if (
+        sf_u8 is None
+        or sf_u8.dtype != torch.uint8
+        or not sf_u8.is_contiguous()
+    ):
+        return None
+    padded_blocks = _round_up(
+        (rows + MXFP8_BLOCK - 1) // MXFP8_BLOCK, 4
+    )
+    padded_k = _round_up(k, 128)
+    if (
+        padded_blocks <= 0
+        or padded_k <= 0
+        or sf_u8.numel() != padded_blocks * padded_k
+    ):
+        return None
+    return _prepacked_columnwise_block(
+        sf_u8.reshape(-1), padded_blocks, padded_k, swizzled
+    )
+
+
 def rowwise_scales_to_fp32(sf_u8: torch.Tensor, rows: int, k: int) -> torch.Tensor:
     """Slice TE rowwise E8M0 scales to ``[rows, k / 32]`` FP32."""
     k_blocks = (k + MXFP8_BLOCK - 1) // MXFP8_BLOCK

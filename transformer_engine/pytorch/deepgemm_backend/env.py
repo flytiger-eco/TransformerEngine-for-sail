@@ -55,3 +55,8 @@ def missing_report_path() -> str:
 
 def vendor() -> str:
     return os.getenv("NVTE_DEEPGEMM_VENDOR", "auto").lower()
+
+
+def prepacked_scales() -> str:
+    """Whether MXFP8 scales are pre-packed for DeepGEMM (``auto`` detects the PPU build)."""
+    return os.getenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "auto").strip().lower()

@@ -42,7 +42,13 @@ import torch
 
 from . import env
 from .availability import backend
-from .scale_layout import MXFP8_BLOCK, columnwise_scales_to_compact, packed_scales_int32
+from .scale_layout import (
+    MXFP8_BLOCK,
+    columnwise_scales_to_compact,
+    dense_columnwise_prepacked,
+    dense_rowwise_prepacked,
+    packed_scales_int32,
+)
 
 _MXFP8_DTYPE = torch.float8_e4m3fn
 _WARNED = set()
@@ -124,12 +130,14 @@ def _mxfp8_swizzled(x) -> bool:
     return False
 
 
-def _mxfp8_operand(x, usage: str):
+def _mxfp8_operand(x, usage: str, prepack: bool = False):
     """Return DeepGEMM ``(data, packed_scale)`` for an MXFP8 storage operand.
 
     ``rowwise`` serves the tensor as-is (``[rows, cols]``); ``columnwise``
     serves its transposed view (``[cols, rows]``), matching TE's operand
-    selection in ``general_gemm``.
+    selection in ``general_gemm``. On PPU DeepGEMM (``prepack=True``), TE's
+    E8M0 scales are passed as PPU prepacked UE8M0 int32 instead of being
+    unpacked and repacked by DeepGEMM.
     """
     shape = tuple(x.shape)
     if len(shape) < 2:
@@ -146,6 +154,11 @@ def _mxfp8_operand(x, usage: str):
         if data.dtype != torch.uint8 or not data.is_contiguous():
             raise ValueError("MXFP8 rowwise data must be contiguous uint8")
         data_2d = _flat2d(data, tuple(data.shape))
+        if prepack:
+            scale = dense_rowwise_prepacked(scale_inv, rows, cols, swizzled)
+            if scale is None:
+                raise ValueError("cannot prepack TE rowwise MXFP8 scales")
+            return data_2d.view(_MXFP8_DTYPE), scale
         return data_2d.view(_MXFP8_DTYPE), packed_scales_int32(scale_inv, rows, cols, swizzled)
     if usage == "columnwise":
         data = x._columnwise_data
@@ -154,11 +167,16 @@ def _mxfp8_operand(x, usage: str):
             raise ValueError("missing MXFP8 columnwise data or scales")
         if data.dtype != torch.uint8 or not data.is_contiguous():
             raise ValueError("MXFP8 columnwise data must be contiguous uint8")
+        data_2d = _flat2d(data, tuple(data.shape)).view(_MXFP8_DTYPE)
+        if prepack:
+            scale = dense_columnwise_prepacked(scale_inv, rows, cols, swizzled)
+            if scale is None:
+                raise ValueError("cannot prepack TE columnwise MXFP8 scales")
+            return data_2d.transpose(0, 1).contiguous(), scale
         compact = columnwise_scales_to_compact(scale_inv, rows, cols, swizzled)
         scale = packed_scales_int32(
             compact.transpose(0, 1).contiguous(), rows=cols, k=rows, swizzled=False
         )
-        data_2d = _flat2d(data, tuple(data.shape)).view(_MXFP8_DTYPE)
         return data_2d.transpose(0, 1), scale
     raise ValueError(f"unknown MXFP8 usage: {usage!r}")
 
@@ -326,8 +344,9 @@ def try_gemm(
                 return _reject(f"{bk.name} does not support op={op} dtype={dtype_name} grad={grad}", sig)
             usage_a = "rowwise" if transa else "columnwise"
             usage_b = "columnwise" if transb else "rowwise"
-            a_data, a_scale = _mxfp8_operand(B, usage_b)
-            b_data, b_scale = _mxfp8_operand(A, usage_a)
+            prepack = bool(getattr(bk, "prepacked_te_scales", lambda: False)())
+            a_data, a_scale = _mxfp8_operand(B, usage_b, prepack)
+            b_data, b_scale = _mxfp8_operand(A, usage_a, prepack)
             bk.gemm(
                 op=op,
                 dtype=dtype_name,
