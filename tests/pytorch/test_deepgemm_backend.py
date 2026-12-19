@@ -604,13 +604,17 @@ def test_prepacked_columnwise_scale_layouts():
     )
     assert out is not None and tuple(out.shape) == tuple(ref.shape)
     assert torch.equal(out, ref)
-    # Multi-group swizzled columnwise cannot collapse to the dense layout.
-    assert (
-        scale_layout.grouped_activation_columnwise_prepacked(
-            ref.view(torch.uint8).reshape(-1), rows, k, swizzled=True
-        )
-        is None
+    # Multi-group swizzled columnwise restarts swizzle per group; regroup tiles.
+    swizzled_chunks, offset = [], 0
+    for r in rows:
+        rb = r // 32
+        group_ref = _ref_pack_ue8m0(logical[offset: offset + rb].t().contiguous(), k, r)
+        swizzled_chunks.append(group_ref.view(torch.uint8).reshape(-1))
+        offset += rb
+    out_sw = scale_layout.grouped_activation_columnwise_prepacked(
+        torch.cat(swizzled_chunks), rows, k, swizzled=True
     )
+    assert out_sw is not None and torch.equal(out_sw, ref)
 
     # Grouped weights columnwise: per-group padded to multiples of [4, 128].
     rows = [512, 512]
@@ -840,7 +844,15 @@ def test_upstream_backend_ppu_prepacked_calls_ppu_api(monkeypatch):
     class _PpuModule:
         @staticmethod
         def ppu0017_fp8_gemm_nt(*args, **kwargs):
-            calls.append(("ppu", args, kwargs))
+            calls.append(("ppu_nt", args, kwargs))
+
+        @staticmethod
+        def ppu0017_fp8_gemm_nn(*args, **kwargs):
+            calls.append(("ppu_nn", args, kwargs))
+
+        @staticmethod
+        def ppu0017_fp8_gemm_tn(*args, **kwargs):
+            calls.append(("ppu_tn", args, kwargs))
 
         @staticmethod
         def fp8_gemm_nt(*args, **kwargs):
@@ -850,14 +862,33 @@ def test_upstream_backend_ppu_prepacked_calls_ppu_api(monkeypatch):
     bk = UpstreamBackend(_PpuModule())
     a_data = torch.zeros((256, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
     b_data = torch.zeros((128, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    a_scale = torch.zeros((256, 1), dtype=torch.int32, device="cuda")
+    b_scale = torch.zeros((128, 1), dtype=torch.int32, device="cuda")
     out = torch.empty((256, 128), dtype=torch.bfloat16, device="cuda")
     bk.gemm(
-        op="nt",
-        dtype="mxfp8",
-        a=(a_data, torch.zeros((256, 1), dtype=torch.int32, device="cuda")),
-        b=(b_data, torch.zeros((128, 1), dtype=torch.int32, device="cuda")),
-        out=out,
-        accumulate=False,
+        op="nt", dtype="mxfp8", a=(a_data, a_scale), b=(b_data, b_scale),
+        out=out, accumulate=False,
     )
-    assert len(calls) == 1 and calls[0][0] == "ppu"
+    assert len(calls) == 1 and calls[0][0] == "ppu_nt"
     assert calls[0][2]["recipe"] == (1, 1, 32)
+
+    # NN: normalized nt with a transposed b view maps to ppu0017_fp8_gemm_nn.
+    calls.clear()
+    b_t = torch.zeros((128, 256), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn).t()
+    out_nn = torch.empty((256, 256), dtype=torch.bfloat16, device="cuda")
+    bk.gemm(
+        op="nt", dtype="mxfp8", a=(a_data, a_scale), b=(b_t, b_scale),
+        out=out_nn, accumulate=False,
+    )
+    assert len(calls) == 1 and calls[0][0] == "ppu_nn"
+    assert calls[0][1][1][0].is_contiguous()
+
+    # NT: both operands are transposed views -> ppu0017_fp8_gemm_tn.
+    calls.clear()
+    a_t = torch.zeros((128, 256), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn).t()
+    bk.gemm(
+        op="nt", dtype="mxfp8", a=(a_t, a_scale), b=(b_t, b_scale),
+        out=out, accumulate=False,
+    )
+    assert len(calls) == 1 and calls[0][0] == "ppu_tn"
+    assert calls[0][1][0][0].is_contiguous()

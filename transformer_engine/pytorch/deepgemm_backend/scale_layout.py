@@ -221,6 +221,38 @@ def grouped_weights_columnwise_prepacked(sf_flat, rows, k, swizzled):
     )
 
 
+def _grouped_columnwise_swizzled_to_global(sf_flat, rows, padded_k):
+    cols_tiles = padded_k // 128
+    chunks = []
+    offset = 0
+    total_row_tiles = 0
+    for r in rows:
+        row_tiles = r // 128
+        chunk_numel = row_tiles * cols_tiles * 512
+        if row_tiles <= 0 or offset + chunk_numel > sf_flat.numel():
+            return None
+        chunks.append(
+            sf_flat[offset: offset + chunk_numel].view(cols_tiles, row_tiles, 512)
+        )
+        offset += chunk_numel
+        total_row_tiles += row_tiles
+    if offset != sf_flat.numel() or total_row_tiles <= 0:
+        return None
+    if len(chunks) == 1:
+        return chunks[0].reshape(-1)
+    out = torch.empty(
+        (cols_tiles, total_row_tiles, 512),
+        dtype=sf_flat.dtype,
+        device=sf_flat.device,
+    )
+    pos = 0
+    for chunk in chunks:
+        row_tiles = chunk.shape[1]
+        out[:, pos: pos + row_tiles, :] = chunk
+        pos += row_tiles
+    return out.reshape(-1)
+
+
 def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
     """Prepacked columnwise scales for flat grouped activations ``[sum(rows), K]``."""
     if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
@@ -235,12 +267,46 @@ def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
     if padded_k <= 0 or sf_flat.numel() != row_blocks * padded_k:
         return None
     if swizzled and len(rows) > 1 and padded_k > 128:
-        # Per-group swizzles only equal the dense K-grouped layout when K is
-        # a single 128-wide tile; otherwise fall back to the FP32 path.
-        return None
+        # Each group's swizzle restarts per tensor (col_tile outer, row_tile
+        # inner); regroup row tiles per col_tile into the global layout.
+        flat = _grouped_columnwise_swizzled_to_global(
+            sf_flat.reshape(-1), rows, padded_k
+        )
+        if flat is None:
+            return None
+        return flat.view(torch.int32).view(padded_k, row_blocks // 4)
     return _prepacked_columnwise_block(
         sf_flat.reshape(-1), row_blocks, padded_k, swizzled
     )
+
+
+def grouped_activation_columnwise_prepacked_parts(parts, rows, k):
+    """Merge per-tensor columnwise prepacked scales into the global layout."""
+    if not parts or len(parts) != len(rows):
+        return None
+    if any(p is None or p.dtype != torch.int32 for p in parts):
+        return None
+    padded_k = _round_up(k, 128)
+    total_row_tiles = 0
+    flat_parts = []
+    for part, r in zip(parts, rows):
+        if r % 128 != 0:
+            return None
+        row_tiles = r // 128
+        if part.numel() != padded_k * row_tiles:
+            return None
+        flat_parts.append(part.view(torch.uint8).reshape(-1))
+        total_row_tiles += row_tiles
+    if total_row_tiles <= 0:
+        return None
+    flat = torch.cat(flat_parts)
+    if len(parts) == 1:
+        out = flat
+    else:
+        out = _grouped_columnwise_swizzled_to_global(flat, rows, padded_k)
+        if out is None:
+            return None
+    return out.view(torch.int32).view(padded_k, total_row_tiles)
 
 
 def dense_rowwise_prepacked(sf_u8, rows, k, swizzled):

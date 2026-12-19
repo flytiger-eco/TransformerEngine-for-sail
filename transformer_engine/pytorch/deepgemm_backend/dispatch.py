@@ -172,7 +172,7 @@ def _mxfp8_operand(x, usage: str, prepack: bool = False):
             scale = dense_columnwise_prepacked(scale_inv, rows, cols, swizzled)
             if scale is None:
                 raise ValueError("cannot prepack TE columnwise MXFP8 scales")
-            return data_2d.transpose(0, 1).contiguous(), scale
+            return data_2d.transpose(0, 1), scale
         compact = columnwise_scales_to_compact(scale_inv, rows, cols, swizzled)
         scale = packed_scales_int32(
             compact.transpose(0, 1).contiguous(), rows=cols, k=rows, swizzled=False

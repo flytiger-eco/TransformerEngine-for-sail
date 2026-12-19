@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Upstream NVIDIA DeepGEMM (deepseek-ai/DeepGEMM)."""
 
+import torch
+
 from . import DeepGEMMBackend
 
 
@@ -24,6 +26,60 @@ class UpstreamBackend(DeepGEMMBackend):
             (a_data, a_scale), (b_data, b_scale) = a, b
             ppu_gemm_nt = getattr(self.module, "ppu0017_fp8_gemm_nt", None)
             if self.prepacked_te_scales() and callable(ppu_gemm_nt):
+                a_is_transposed = (
+                    not a_data.is_contiguous() and a_data.t().is_contiguous()
+                )
+                b_is_transposed = (
+                    not b_data.is_contiguous() and b_data.t().is_contiguous()
+                )
+                if (
+                    not a_is_transposed
+                    and not b_is_transposed
+                    and a_data.is_contiguous()
+                    and b_data.is_contiguous()
+                ):
+                    ppu_gemm_nt(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        out,
+                        c=out if accumulate else None,
+                        recipe=(1, 1, 32),
+                    )
+                    return
+                if (
+                    not a_is_transposed
+                    and a_data.is_contiguous()
+                    and b_is_transposed
+                    and not accumulate
+                    and out.dtype == torch.bfloat16
+                ):
+                    ppu_gemm_nn = getattr(
+                        self.module, "ppu0017_fp8_gemm_nn", None
+                    )
+                    if callable(ppu_gemm_nn):
+                        ppu_gemm_nn(
+                            (a_data, a_scale),
+                            (b_data.t(), b_scale),
+                            out,
+                            recipe=(1, 1, 32),
+                        )
+                        return
+                if a_is_transposed and b_is_transposed:
+                    ppu_gemm_tn = getattr(
+                        self.module, "ppu0017_fp8_gemm_tn", None
+                    )
+                    if callable(ppu_gemm_tn) and (
+                        (not accumulate and out.dtype == torch.bfloat16)
+                        or (accumulate and out.dtype == torch.float32)
+                    ):
+                        ppu_gemm_tn(
+                            (a_data.t(), a_scale),
+                            (b_data.t(), b_scale),
+                            out,
+                            c=out if accumulate else None,
+                            recipe=(1, 1, 32),
+                        )
+                        return
                 if not a_data.is_contiguous():
                     a_data = a_data.contiguous()
                 if not b_data.is_contiguous():

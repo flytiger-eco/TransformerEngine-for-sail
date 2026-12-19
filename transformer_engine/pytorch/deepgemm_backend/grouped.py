@@ -31,7 +31,10 @@ from .availability import backend
 from .scale_layout import (
     MXFP8_BLOCK,
     columnwise_scales_to_compact,
+    dense_columnwise_prepacked,
+    dense_rowwise_prepacked,
     grouped_activation_columnwise_prepacked,
+    grouped_activation_columnwise_prepacked_parts,
     grouped_activation_rowwise_prepacked,
     grouped_weights_columnwise_prepacked,
     grouped_weights_rowwise_prepacked,
@@ -39,6 +42,15 @@ from .scale_layout import (
 )
 
 _GROUPED_STATS = {"bf16": 0, "mxfp8": 0}
+_ROWS_CACHE = {}
+_PSUM_CACHE = {}
+_CACHE_LIMIT = 128
+
+
+def _cache_store(cache, key, value):
+    if len(cache) >= _CACHE_LIMIT:
+        cache.clear()
+    cache[key] = value
 
 
 def _print_stats():
@@ -151,8 +163,24 @@ def _grouped_rows(x, sig):
         _reject(f"grouped operand must be 2-D logical shape, got {shape}", sig)
         return g, None, None
     last = int(shape[1])
-    if getattr(x, "first_dims", None) is not None:
-        rows = [int(v) for v in x.first_dims.detach().cpu().tolist()]
+    tensor_shapes = getattr(x, "tensor_shapes", None)
+    first_dims = getattr(x, "first_dims", None)
+    if tensor_shapes is not None and len(tensor_shapes) == g:
+        rows = [int(shape[0]) for shape in tensor_shapes]
+    elif first_dims is not None:
+        key = id(first_dims)
+        version = getattr(first_dims, "_version", None)
+        cached = _ROWS_CACHE.get(key)
+        if (
+            cached is not None
+            and cached[0] is first_dims
+            and cached[1] == version
+            and cached[2] == first_dims.numel()
+        ):
+            rows = cached[3]
+        else:
+            rows = [int(v) for v in first_dims.detach().cpu().tolist()]
+            _cache_store(_ROWS_CACHE, key, (first_dims, version, first_dims.numel(), rows))
     else:
         if shape[0] % g != 0:
             _reject(f"uniform grouped shape {shape} not divisible by groups={g}", sig)
@@ -348,23 +376,56 @@ def _columnwise_group_scales(sf_flat: torch.Tensor, rows: list, k: int, swizzled
     )
 
 
-def _per_tensor_row_scales(t, rows: int, k: int, sig):
+def _per_tensor_row_scales(t, rows: int, k: int, sig, prepack: bool = False):
     sf = _scale_attr(t, columnwise=False)
     if sf is None:
         _reject("missing MXFP8 rowwise scales", sig)
         return None
-    return _rowwise_group_scales(sf.reshape(-1), [rows], k, _swizzled(t), sig)
+    swizzled = _swizzled(t)
+    if prepack:
+        prepacked = dense_rowwise_prepacked(sf, rows, k, swizzled)
+        if prepacked is not None:
+            return prepacked
+    return _rowwise_group_scales(sf.reshape(-1), [rows], k, swizzled, sig)
 
 
-def _per_tensor_col_scales(t, rows: int, k: int, sig):
+def _per_tensor_col_scales(t, rows: int, k: int, sig, prepack: bool = False):
     sf = _scale_attr(t, columnwise=True)
     if sf is None:
         _reject("missing MXFP8 columnwise scales", sig)
         return None
+    swizzled = _swizzled(t)
+    if prepack and sf.dim() == 2:
+        prepacked = dense_columnwise_prepacked(sf, rows, k, swizzled)
+        if prepacked is not None:
+            return prepacked
     if sf.dim() == 2:
-        compact = columnwise_scales_to_compact(sf, rows, k, _swizzled(t))
+        compact = columnwise_scales_to_compact(sf, rows, k, swizzled)
         return _to_fp32_pow2(compact).contiguous()
-    return _columnwise_group_scales(sf.reshape(-1), [rows], k, _swizzled(t), sig)
+    return _columnwise_group_scales(sf.reshape(-1), [rows], k, swizzled, sig)
+
+
+def _per_tensor_list_scales(x, rows, k, sig, *, columnwise, prepack):
+    fn = _per_tensor_col_scales if columnwise else _per_tensor_row_scales
+    if prepack:
+        scales = []
+        for i, t in enumerate(x):
+            sf = fn(t, rows[i], k, sig, True)
+            if sf is None:
+                return None
+            if sf.dtype != torch.int32:
+                scales = None
+                break
+            scales.append(sf)
+        if scales is not None:
+            return scales
+    scales = []
+    for i, t in enumerate(x):
+        sf = fn(t, rows[i], k, sig, False)
+        if sf is None:
+            return None
+        scales.append(sf)
+    return scales
 
 
 def _extract_activation_rowwise(x, dtype: str, sig, prepack: bool = False):
@@ -376,17 +437,19 @@ def _extract_activation_rowwise(x, dtype: str, sig, prepack: bool = False):
         if dtype == "bf16":
             data = torch.cat([t.contiguous() for t in x], dim=0)
             return rows, last, data, None
-        parts, scales = [], []
+        parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=False)
             if d is None or d.dtype != torch.uint8:
                 _reject(f"list operand element {i} missing uint8 rowwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
-            sf = _per_tensor_row_scales(t, rows[i], last, sig)
-            if sf is None:
-                return None
-            scales.append(sf)
+        use_prepack = prepack and all(r % 128 == 0 for r in rows)
+        scales = _per_tensor_list_scales(
+            x, rows, last, sig, columnwise=False, prepack=use_prepack
+        )
+        if scales is None:
+            return None
         data = torch.cat(parts, dim=0).view(torch.float8_e4m3fn)
         return rows, last, data, torch.cat(scales, dim=0)
 
@@ -440,18 +503,30 @@ def _extract_activation_columnwise(x, dtype: str, sig, prepack: bool = False):
         if dtype == "bf16":
             data = torch.cat([t.contiguous() for t in x], dim=0)
             return rows, last, data, None
-        parts, scales = [], []
+        parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=True)
             if d is None or d.dtype != torch.uint8:
                 _reject(f"list operand element {i} missing uint8 columnwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
-            sf = _per_tensor_col_scales(t, rows[i], last, sig)
-            if sf is None:
-                return None
-            scales.append(sf)
+        scales = _per_tensor_list_scales(
+            x, rows, last, sig, columnwise=True, prepack=prepack
+        )
+        if scales is None:
+            return None
         data = torch.cat(parts, dim=0).view(torch.float8_e4m3fn)
+        if scales and scales[0].dtype == torch.int32:
+            merged = grouped_activation_columnwise_prepacked_parts(
+                scales, rows, last
+            )
+            if merged is not None:
+                return rows, last, data, merged
+            scales = _per_tensor_list_scales(
+                x, rows, last, sig, columnwise=True, prepack=False
+            )
+            if scales is None:
+                return None
         return rows, last, data, torch.cat(scales, dim=0)
 
     _, rows, last = _grouped_rows(x, sig)
@@ -521,17 +596,18 @@ def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
             data = d.reshape(-1).view(g, rows[0], last)
         return rows, last, data, None
     if _is_seq(x):
-        parts, scales = [], []
+        parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=False)
             if d is None or d.dtype != torch.uint8:
                 _reject(f"weight element {i} missing uint8 rowwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
-            sf = _per_tensor_row_scales(t, rows[i], last, sig)
-            if sf is None:
-                return None
-            scales.append(sf)
+        scales = _per_tensor_list_scales(
+            x, rows, last, sig, columnwise=False, prepack=prepack
+        )
+        if scales is None:
+            return None
         data = torch.stack(parts, dim=0).view(torch.float8_e4m3fn)
         return rows, last, data, torch.stack(scales, dim=0)
     d = getattr(x, "rowwise_data", None)
@@ -582,17 +658,18 @@ def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
             data = d.reshape(-1).view(g, rows[0], last)
         return rows, last, data, None
     if _is_seq(x):
-        parts, scales = [], []
+        parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=True)
             if d is None or d.dtype != torch.uint8:
                 _reject(f"weight element {i} missing uint8 columnwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
-            sf = _per_tensor_col_scales(t, rows[i], last, sig)
-            if sf is None:
-                return None
-            scales.append(sf)
+        scales = _per_tensor_list_scales(
+            x, rows, last, sig, columnwise=True, prepack=prepack
+        )
+        if scales is None:
+            return None
         data = torch.stack(parts, dim=0).view(torch.float8_e4m3fn)
         return rows, last, data, torch.stack(scales, dim=0)
     d = getattr(x, "columnwise_data", None)
@@ -687,12 +764,18 @@ def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig):
 
 
 def _psum_layout(rows, device):
+    key = (tuple(rows), str(device))
+    cached = _PSUM_CACHE.get(key)
+    if cached is not None:
+        return cached
     total = 0
     ends = []
     for r in rows:
         total += r
         ends.append(total)
-    return torch.tensor(ends, dtype=torch.int32, device=device).contiguous()
+    out = torch.tensor(ends, dtype=torch.int32, device=device).contiguous()
+    _cache_store(_PSUM_CACHE, key, out)
+    return out
 
 
 def _check_alignment(bk, rows, sig):
