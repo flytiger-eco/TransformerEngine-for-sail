@@ -468,3 +468,124 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+## 13. Native FP8 saved-activation training
+
+`te.fp8_mega_moe(..., ep_group=group)` uses native PPU0015 blockwise E4M3
+matmuls for FC1, FC2, both input-gradient projections and both weight gradients.
+Inputs, split gate/up weights, outputs and returned gradients use BF16.
+Routing weights and their gradients use FP32. The GEMMs accumulate in FP32.
+
+Use first-order eager autograd on a single physical peer domain. For EP16,
+EP32 and EP64, set `NVTE_MOE_FUSED_TRAINING=1` on every rank. Graph capture
+and `torch.compile` are unsupported. The explicit FP8 entry raises on
+unsupported configurations.
+
+- EP8 supports up to 128 experts per rank. EP16/32/64 support up to 64.
+- H must be a positive multiple of 512 and I a multiple of 128 in [512, 16384].
+- At least one rank needs 1024 tokens for top-k 6 or 2048 for top-k 8/10/16.
+  EP8 also admits 512 tokens for top-k 8 with 32 local experts and
+  H3072/I1024, and for top-k 10 with 64 local experts and H4096/I1024,
+  H8192/I2048 or H2560/I640.
+
+FC1 and FC2 dgrad consume quantized rows as they arrive. Activation scales
+cover 128 features per row and weight scales cover 128 × 128 blocks. The
+separate activation kernel generates both the row-major FC2 input and the
+feature-major weight-gradient operand from the same BF16-rounded result.
+SiLU and the default SiTU parameters use native kernels. Other SiTU
+parameters use Triton. The backward pass can pack saved activations for
+weight gradients while dH and dX run. Left and right weight-gradient
+operands use 64 × 128 and 128 × 128 scale blocks, respectively.
+
+By default the forward pass quantizes the current BF16 weights. To reuse
+both orientations across microbatches, pass the result of
+`te.quantize_mega_moe_weights(w1, w2)` as `fp8_weights`. Refresh it after
+each weight update. With `cache_transposes=False`, backward uses a shared
+packed layout when supported or transposes the FP8 bytes on demand.
+
+`te.mega_moe_training(..., compute="fp8")` accepts caller-owned BF16 or FP32
+`weight_grad_buffers=(dw1, dw2)`. Backward overwrites these buffers unless
+`accumulate=True`. The caller handles gradient readiness and reduction for
+these routed weights. Without buffers, autograd returns BF16 gradients.
+
+### Dense routing masks
+
+Use `ids, scores = te.pack_mega_moe_routes(probs, routing_map, topk)` when
+the router already returns FP32 scores and a boolean mask of shape
+`[tokens, experts]`. The mask selects experts even when their score is zero.
+The helper keeps the first `topk` selected experts in ascending ID order and
+pads missing entries with ID `-1` and score zero. Only retained scores receive
+gradients. It supports 128, 256 or 512 experts and top-k 6, 8, 10 or 16.
+
+### EP8 activation recomputation
+
+For a deterministic reentrant checkpoint, use one route cache per EP group.
+By default, the first pass saves positions and skips backward-only layouts. The
+second pass reuses those positions, reads fresh routing scores and quantizes
+the current weights. Use the same layer parameters, token order and expert
+IDs in both passes. Every rank must participate in the same order.
+
+```python
+from torch.utils.checkpoint import checkpoint
+
+routes = te.create_mega_moe_checkpoint_routes(group)
+
+def routed(x, ids, scores):
+    kwargs = {}
+    if torch.is_grad_enabled():
+        kwargs.update(weight_grad_buffers=(dw1, dw2), round_wgrad_to_bf16=True)
+    return te.mega_moe_training(
+        x, ids, scores, w1, w2, ep_group=group, checkpoint_routes=routes, **kwargs
+    )
+
+out = checkpoint(routed, x, ids, scores, use_reentrant=True)
+out.backward(dy)
+routes.verify()
+```
+
+To reuse quantized weights during recomputation, set `weight_cache_bytes` on
+`create_mega_moe_checkpoint_routes`. This optional per-rank budget defaults to
+zero. Each layer that fits prepares both layouts on the first pass and releases
+its cache entry on replay. Other layers quantize again. Keep parameters and
+their storage unchanged between passes, including through `.data`.
+
+Call `verify()` once on all ranks after backward and before clipping, reducing
+or consuming gradients. A changed expert ID or stale cached weight on any rank
+invalidates the whole update. Discard the gradients and rerun without the
+cache if verification fails.
+
+This mode requires a single microbatch and exclusive FP32 buffers for routed
+weights. It rounds each DW result through BF16 before writing FP32 to match
+the autograd gradient boundary. It bypasses routed weight gradient hooks and
+does not support accumulation. Run a gated shared expert separately. For
+latent MoE the API can also run shared and latent projections with
+`fuse_shared_gemm=False`.
+
+Use 1–8192 tokens per rank subject to the minimum token counts above. Supported
+`(routed H, I, local experts, top-k)` values are `(2048, 512, 32, 8)`,
+`(2048, 768, 16, 8)`, `(3072, 1024, 32, 8)`, `(4096, 1024, 64, 10)`,
+`(2560, 640, 64, 10)`, `(8192, 2048, 64, 10)` and `(3584, 3072, 112, 16)`.
+Use SiLU or the default SiTU parameters. Masked routes are unsupported.
+
+### Prepared weights
+
+Run a saved-activation benchmark with prepared FP8 weights.
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_mega_moe_ep8_training.py \
+  --native-fp8 --prequantize-weights --relative-l2-tolerance 0.08 \
+  --hidden 3072 --intermediate 1024 --local-experts 32 --topk 8 --tokens 4096
+```
+
+### Shared experts and latent MoE training
+
+`te.mega_moe_training(..., compute="fp8")` keeps the shared and latent
+projections in BF16. SiLU and SiTU are supported. Setting
+`fuse_shared_gemm=True` pairs supported source-local BF16 shared projections
+with routed FP8 projections. Shared and latent parameter gradients remain
+local contributions for the caller to reduce across replicated ranks.
+
+Run the existing benchmark with `--compute fp8` and the shared/latent options
+to compare serial, fused residual, and paired projections using FP8 routed
+compute. In the capture replay, fresh and prepared FP8 each compare to the
+independent BF16 all-to-all oracle with a relative L2 gate of 0.08.
