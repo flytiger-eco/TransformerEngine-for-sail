@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Upstream NVIDIA DeepGEMM (deepseek-ai/DeepGEMM)."""
 
+import os
+
 import torch
 
+from .. import env
 from . import DeepGEMMBackend
 
 
@@ -38,13 +41,24 @@ class UpstreamBackend(DeepGEMMBackend):
                     and a_data.is_contiguous()
                     and b_data.is_contiguous()
                 ):
-                    ppu_gemm_nt(
-                        (a_data, a_scale),
-                        (b_data, b_scale),
-                        out,
-                        c=out if accumulate else None,
-                        recipe=(1, 1, 32),
-                    )
+                    if accumulate and out.dtype == torch.bfloat16:
+                        tmp = torch.empty_like(out)
+                        ppu_gemm_nt(
+                            (a_data, a_scale),
+                            (b_data, b_scale),
+                            tmp,
+                            c=None,
+                            recipe=(1, 1, 32),
+                        )
+                        out.add_(tmp)
+                    else:
+                        ppu_gemm_nt(
+                            (a_data, a_scale),
+                            (b_data, b_scale),
+                            out,
+                            c=out if accumulate else None,
+                            recipe=(1, 1, 32),
+                        )
                     return
                 if (
                     not a_is_transposed
@@ -68,29 +82,51 @@ class UpstreamBackend(DeepGEMMBackend):
                     ppu_gemm_tn = getattr(
                         self.module, "ppu0017_fp8_gemm_tn", None
                     )
-                    if callable(ppu_gemm_tn) and (
-                        (not accumulate and out.dtype == torch.bfloat16)
-                        or (accumulate and out.dtype == torch.float32)
-                    ):
-                        ppu_gemm_tn(
-                            (a_data.t(), a_scale),
-                            (b_data.t(), b_scale),
-                            out,
-                            c=out if accumulate else None,
-                            recipe=(1, 1, 32),
-                        )
-                        return
+                    if callable(ppu_gemm_tn):
+                        if accumulate and out.dtype == torch.bfloat16:
+                            tmp = torch.empty_like(out)
+                            ppu_gemm_tn(
+                                (a_data.t(), a_scale),
+                                (b_data.t(), b_scale),
+                                tmp,
+                                c=None,
+                                recipe=(1, 1, 32),
+                            )
+                            out.add_(tmp)
+                            return
+                        if out.dtype == torch.float32 or (
+                            not accumulate and out.dtype == torch.bfloat16
+                        ):
+                            ppu_gemm_tn(
+                                (a_data.t(), a_scale),
+                                (b_data.t(), b_scale),
+                                out,
+                                c=out if accumulate else None,
+                                recipe=(1, 1, 32),
+                            )
+                            return
                 if not a_data.is_contiguous():
                     a_data = a_data.contiguous()
                 if not b_data.is_contiguous():
                     b_data = b_data.contiguous()
-                ppu_gemm_nt(
-                    (a_data, a_scale),
-                    (b_data, b_scale),
-                    out,
-                    c=out if accumulate else None,
-                    recipe=(1, 1, 32),
-                )
+                if accumulate and out.dtype == torch.bfloat16:
+                    tmp = torch.empty_like(out)
+                    ppu_gemm_nt(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        tmp,
+                        c=None,
+                        recipe=(1, 1, 32),
+                    )
+                    out.add_(tmp)
+                else:
+                    ppu_gemm_nt(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        out,
+                        c=out if accumulate else None,
+                        recipe=(1, 1, 32),
+                    )
                 return
             self.module.fp8_gemm_nt(
                 (a_data, a_scale),
@@ -113,8 +149,12 @@ class UpstreamBackend(DeepGEMMBackend):
             return False
         return hasattr(mod, "ppu0017_fp8_gemm_nt") or hasattr(mod, "acblaslt_gemm_nt")
 
+    def grouped_mxfp8_no_psum(self) -> bool:
+        mod = self.module
+        return mod is not None and hasattr(mod, "ppu0017_fp8_gemm_nt")
+
     def grouped_gemm(
-        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
+        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool, ks_cpu=None
     ) -> None:
         if dtype == "bf16":
             if layout == "TN":
@@ -138,15 +178,27 @@ class UpstreamBackend(DeepGEMMBackend):
             return
         if dtype == "mxfp8":
             (a_data, a_scale), (b_data, b_scale) = a, b
+            use_psum = not self.grouped_mxfp8_no_psum()
             if layout == "TN":
-                self.module.m_grouped_fp8_fp4_gemm_nt_contiguous(
-                    (a_data, a_scale),
-                    (b_data, b_scale),
-                    out,
-                    grouped_layout,
-                    recipe=(1, 1, 32),
-                    use_psum_layout=True,
-                )
+                mc2 = env.grouped_tn_mc2()
+                prev_mc = os.environ.get("DG_PPU_FORCE_MULTICAST") if mc2 else None
+                if mc2:
+                    os.environ["DG_PPU_FORCE_MULTICAST"] = "2"
+                try:
+                    self.module.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        out,
+                        grouped_layout,
+                        recipe=(1, 1, 32),
+                        use_psum_layout=use_psum,
+                    )
+                finally:
+                    if mc2:
+                        if prev_mc is None:
+                            os.environ.pop("DG_PPU_FORCE_MULTICAST", None)
+                        else:
+                            os.environ["DG_PPU_FORCE_MULTICAST"] = prev_mc
             elif layout == "NN":
                 self.module.m_grouped_fp8_fp4_gemm_nn_contiguous(
                     (a_data, a_scale),
@@ -154,18 +206,32 @@ class UpstreamBackend(DeepGEMMBackend):
                     out,
                     grouped_layout,
                     recipe=(1, 1, 32),
-                    use_psum_layout=True,
+                    use_psum_layout=use_psum,
                 )
             else:
-                self.module.k_grouped_fp8_gemm_tn_contiguous(
-                    (a_data, a_scale),
-                    (b_data, b_scale),
-                    out,
-                    None,
-                    grouped_layout,
-                    out if accumulate else None,
-                    recipe=(1, 1, 32),
-                    use_psum_layout=True,
-                )
+                if not use_psum and accumulate and out.dtype == torch.bfloat16:
+                    tmp = torch.empty_like(out)
+                    self.module.k_grouped_fp8_gemm_tn_contiguous(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        tmp,
+                        ks_cpu,
+                        grouped_layout,
+                        None,
+                        recipe=(1, 1, 32),
+                        use_psum_layout=False,
+                    )
+                    out.add_(tmp)
+                else:
+                    self.module.k_grouped_fp8_gemm_tn_contiguous(
+                        (a_data, a_scale),
+                        (b_data, b_scale),
+                        out,
+                        ks_cpu if not use_psum else None,
+                        grouped_layout,
+                        out if accumulate else None,
+                        recipe=(1, 1, 32),
+                        use_psum_layout=use_psum,
+                    )
             return
         raise ValueError(f"Upstream DeepGEMM does not support grouped dtype {dtype!r}")

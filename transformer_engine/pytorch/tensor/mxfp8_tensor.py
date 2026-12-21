@@ -79,6 +79,9 @@ class MXFP8Quantizer(Quantizer):
 
         # Update FP8 dtype
         dst._fp8_dtype = self.dtype
+        from ..deepgemm_backend.grouped import invalidate_weight_caches
+
+        invalidate_weight_caches()
 
         return dst
 

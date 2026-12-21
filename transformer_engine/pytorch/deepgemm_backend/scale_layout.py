@@ -253,8 +253,16 @@ def _grouped_columnwise_swizzled_to_global(sf_flat, rows, padded_k):
     return out.reshape(-1)
 
 
-def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
-    """Prepacked columnwise scales for flat grouped activations ``[sum(rows), K]``."""
+def grouped_activation_columnwise_prepacked(
+    sf_flat, rows, k, swizzled, *, global_swizzled: bool = False
+):
+    """Prepacked columnwise scales for flat grouped activations ``[sum(rows), K]``.
+
+    When ``global_swizzled`` is True, ``sf_flat`` was produced by a single dense
+    MXFP8 quantization across the full ``[sum(rows), K]`` tensor (all groups
+    128-row aligned) and is already in global ``(col_tile, row_tile)`` order, so
+    no regrouping copy is needed.
+    """
     if sf_flat.dtype != torch.uint8 or not sf_flat.is_contiguous() or not rows:
         return None
     if any(r % 128 != 0 for r in rows):
@@ -266,7 +274,7 @@ def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
     padded_k = _round_up(k, 128)
     if padded_k <= 0 or sf_flat.numel() != row_blocks * padded_k:
         return None
-    if swizzled and len(rows) > 1 and padded_k > 128:
+    if swizzled and not global_swizzled and len(rows) > 1 and padded_k > 128:
         # Each group's swizzle restarts per tensor (col_tile outer, row_tile
         # inner); regroup row tiles per col_tile into the global layout.
         flat = _grouped_columnwise_swizzled_to_global(

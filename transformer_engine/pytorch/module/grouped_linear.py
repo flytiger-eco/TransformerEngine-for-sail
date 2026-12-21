@@ -85,6 +85,110 @@ class _SplitGroupedWeight(torch.autograd.Function):
         return torch.stack(grads)
 
 
+def is_module_grouped_tensor_path_supported(
+    recipe: Optional[Recipe],
+    dtype: torch.dtype,
+    device: Optional[torch.device] = None,
+) -> bool:
+    """Whether GroupedLinear's grouped-tensor path supports this recipe and dtype."""
+    try:
+        from ..deepgemm_backend.grouped import (  # pylint: disable=import-outside-toplevel
+            grouped_path_supported,
+        )
+
+        if grouped_path_supported(recipe, dtype):
+            return True
+    except Exception:  # pragma: no cover - DeepGEMM is optional
+        pass
+    if is_grouped_rtc_ppu():
+        return recipe is None and dtype == torch.bfloat16
+    if not bool(int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0"))):
+        return False
+    device_capability = get_device_compute_capability(device)
+    if not (9, 0) <= device_capability <= (11, 0):
+        return False
+    cublaslt_version = tex.get_cublasLt_version()
+    if cublaslt_version < 130300:
+        return False
+    if device_capability < (10, 0) and cublaslt_version < 130400:
+        return False
+    if recipe is None:
+        return dtype in (torch.bfloat16, torch.float16)
+    if recipe.custom() or getattr(recipe, "backward_override", None) is not None:
+        return False
+    if recipe.float8_current_scaling():
+        return device_capability >= (10, 0) or cublaslt_version >= 130500
+    if recipe.float8_block_scaling():
+        return device_capability < (10, 0)
+    if recipe.mxfp8():
+        return device_capability >= (10, 0)
+    if recipe.nvfp4():
+        return device_capability >= (10, 0) and not getattr(recipe, "disable_rht", False)
+    return False
+
+
+def _extract_host_rows(m_splits: Optional[torch.Tensor]) -> Optional[List[int]]:
+    """Return host-side expert row counts without triggering a device-to-host sync."""
+    if isinstance(m_splits, torch.Tensor) and m_splits.device.type == "cpu":
+        return [int(v) for v in m_splits.tolist()]
+    if m_splits is not None and not isinstance(m_splits, torch.Tensor):
+        return [int(v) for v in m_splits]
+    return None
+
+
+def _dg_fast_mxfp8_group_quantize(
+    x: torch.Tensor,
+    quantizer: Quantizer,
+    num_gemms: int,
+    split_sizes: torch.Tensor,
+    tensor_offsets: Optional[torch.Tensor],
+    host_rows: Optional[List[int]],
+) -> Optional[GroupedTensorStorage]:
+    """Quantize 128-aligned MXFP8 grouped activations via dense MXFP8Quantizer.
+
+    Avoids slow per-group quantization when DeepGEMM's prepacked MXFP8 grouped
+    backend is enabled and every group is 128-row aligned with K % 128 == 0.
+    """
+    from ..deepgemm_backend import grouped as _dg_grouped  # pylint: disable=import-outside-toplevel
+
+    if not _dg_grouped.fast_group_quant_eligible():
+        return None
+    if not isinstance(quantizer, MXFP8Quantizer):
+        return None
+    if x.dim() != 2:
+        return None
+    rows_total, cols = int(x.size(0)), int(x.size(1))
+    if cols % 128 != 0 or rows_total <= 0 or (rows_total % 128) != 0:
+        return None
+    if host_rows is None:
+        if num_gemms != 1:
+            return None
+    else:
+        if len(host_rows) != num_gemms or sum(host_rows) != rows_total:
+            return None
+        if any(r < 0 or (r % 128) != 0 for r in host_rows):
+            return None
+    mx = quantizer(x)
+    gt = GroupedTensorStorage(
+        shape=(rows_total, cols),
+        dtype=x.dtype,
+        num_tensors=num_gemms,
+        quantizer=quantizer,
+        data=mx._rowwise_data.view(-1) if mx._rowwise_data is not None else None,
+        columnwise_data=mx._columnwise_data.view(-1) if mx._columnwise_data is not None else None,
+        scale_inv=mx._rowwise_scale_inv.view(-1) if mx._rowwise_scale_inv is not None else None,
+        columnwise_scale_inv=(
+            mx._columnwise_scale_inv.view(-1) if mx._columnwise_scale_inv is not None else None
+        ),
+        first_dims=split_sizes,
+        tensor_offsets=tensor_offsets,
+        with_gemm_swizzled_scales=mx._with_gemm_swizzled_scales,
+    )
+    gt._host_rows = host_rows
+    gt._deepgemm_global_colwise_swizzle = True
+    return gt
+
+
 class _GroupedLinear(torch.autograd.Function):
     """GroupedLinear semi-top level module
     Calls custom cuda extensions.
@@ -348,6 +452,7 @@ class _GroupedLinear(torch.autograd.Function):
         out_features = weights[0].size(0)
         weight_requires_grad = weights[0].requires_grad
 
+        host_rows = _extract_host_rows(m_splits)
         split_sizes = m_splits.to(device=device)
         base_split_offsets = tex.splits_to_offsets(split_sizes, 1)
 
@@ -360,7 +465,18 @@ class _GroupedLinear(torch.autograd.Function):
                 columnwise=is_grad_enabled and weight_requires_grad,
             )
             input_quantizer.optimize_for_gemm = True
-            grouped_x = tex.group_quantize(x, input_quantizer, num_gemms, split_sizes)
+            grouped_x = _dg_fast_mxfp8_group_quantize(
+                x,
+                input_quantizer,
+                num_gemms,
+                split_sizes,
+                base_split_offsets * in_features,
+                host_rows,
+            )
+            if grouped_x is None:
+                grouped_x = tex.group_quantize(x, input_quantizer, num_gemms, split_sizes)
+                if host_rows is not None:
+                    grouped_x._host_rows = host_rows
         else:
             grouped_x = _GroupedLinear._make_grouped_tensor(
                 x,
@@ -370,6 +486,8 @@ class _GroupedLinear(torch.autograd.Function):
                 last_dim=in_features,
                 dtype=activation_dtype,
             )
+            if host_rows is not None:
+                grouped_x._host_rows = host_rows
 
         columnwise_usage = is_grad_enabled and inp.requires_grad
         use_packed_weight = (
@@ -407,6 +525,8 @@ class _GroupedLinear(torch.autograd.Function):
             last_dim=out_features,
             dtype=activation_dtype,
         )
+        if host_rows is not None:
+            grouped_out._host_rows = host_rows
 
         grouped_bias = None
         if use_bias:
@@ -471,6 +591,7 @@ class _GroupedLinear(torch.autograd.Function):
             ctx.device = device
             ctx.dgrad_out = dgrad_out
             ctx.m_splits = None
+            ctx._dg_host_rows = host_rows
             ctx.num_gemms = num_gemms
             ctx.activation_dtype = activation_dtype
             ctx.fp8 = fp8
@@ -891,6 +1012,9 @@ class _GroupedLinear(torch.autograd.Function):
         grad_output_view = grad_output.contiguous().view(-1, grad_output.shape[-1])
         dy_2d = cast_if_needed(grad_output_view, ctx.activation_dtype)
         dbias_packed = None
+        bwd_host_rows = getattr(ctx, "_dg_host_rows", None)
+        if bwd_host_rows is None:
+            bwd_host_rows = _extract_host_rows(split_sizes)
         if ctx.fp8:
             grad_output_quantizer = ctx.grad_output_quantizers[0]
             grad_output_quantizer.set_usage(
@@ -910,13 +1034,26 @@ class _GroupedLinear(torch.autograd.Function):
                     N,
                     split_sizes,
                 )
+                if bwd_host_rows is not None:
+                    grouped_dy._host_rows = bwd_host_rows
             else:
-                grouped_dy = tex.group_quantize(
+                grouped_dy = _dg_fast_mxfp8_group_quantize(
                     dy_2d,
                     grad_output_quantizer,
                     N,
                     split_sizes,
+                    base_split_offsets * ctx.weights_shape_0,
+                    bwd_host_rows,
                 )
+                if grouped_dy is None:
+                    grouped_dy = tex.group_quantize(
+                        dy_2d,
+                        grad_output_quantizer,
+                        N,
+                        split_sizes,
+                    )
+                    if bwd_host_rows is not None:
+                        grouped_dy._host_rows = bwd_host_rows
         else:
             grouped_dy = _GroupedLinear._make_grouped_tensor(
                 dy_2d,
@@ -926,6 +1063,8 @@ class _GroupedLinear(torch.autograd.Function):
                 last_dim=ctx.weights_shape_0,
                 dtype=ctx.activation_dtype,
             )
+            if bwd_host_rows is not None:
+                grouped_dy._host_rows = bwd_host_rows
 
         grad_biases = [None] * N
         if ctx.use_bias:
@@ -958,6 +1097,8 @@ class _GroupedLinear(torch.autograd.Function):
                 last_dim=ctx.weights_shape_1,
                 dtype=ctx.activation_dtype,
             )
+            if bwd_host_rows is not None:
+                grouped_dgrad._host_rows = bwd_host_rows
             general_grouped_gemm_for_grouped_tensor(
                 weights[0] if ctx.packed_weight_for_dgrad else weights,
                 grouped_dy,
@@ -1426,6 +1567,7 @@ class GroupedLinear(TransformerEngineBaseModule):
         save_original_input: bool = False,
         single_grouped_weight: bool = False,
         single_grouped_bias: bool = False,
+        use_grouped_tensor: bool = False,
         name: Optional[str] = None,
     ) -> None:
         super().__init__(name)
@@ -1445,6 +1587,7 @@ class GroupedLinear(TransformerEngineBaseModule):
         warn_if_single_grouped_param(single_grouped_weight, single_grouped_bias)
         self.single_grouped_weight = single_grouped_weight
         self.single_grouped_bias = single_grouped_bias
+        self.use_grouped_tensor = use_grouped_tensor
         if ub_overlap_rs or ub_overlap_ag:
             raise ValueError("GroupedLinear doesn't support Userbuffer overlap.")
         self.init_method = init_method

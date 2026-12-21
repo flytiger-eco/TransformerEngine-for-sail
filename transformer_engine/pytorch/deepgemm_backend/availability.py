@@ -24,6 +24,9 @@ _checked = False
 
 
 def detect_vendor(module) -> str:
+    # PPU V900 DeepGEMM exports ppu0017_fp8_gemm_nt alongside the upstream MXFP8/grouped APIs.
+    if hasattr(module, "ppu0017_fp8_gemm_nt"):
+        return "upstream"
     return "sail" if hasattr(module, "acblaslt_gemm_nt") else "upstream"
 
 
@@ -33,18 +36,19 @@ def _load():
     except Exception:  # pragma: no cover - optional dependency
         return None
 
+    is_ppu17_dg = hasattr(deep_gemm, "ppu0017_fp8_gemm_nt")
     detected = detect_vendor(deep_gemm)
     vendor = env.vendor()
     if vendor in ("", "auto"):
-        vendor = "ppu" if detected == "sail" else "nvidia"
+        vendor = "ppu" if (detected == "sail" or is_ppu17_dg) else "nvidia"
     if vendor == "ppu":
-        if detected != "sail":
+        if not (detected == "sail" or is_ppu17_dg):
             return None
     elif vendor == "nvidia":
         if detected != "upstream" or not torch.cuda.is_available():
             return None
         major, _ = torch.cuda.get_device_capability()
-        if major != 10:
+        if major != 10 and not (is_ppu17_dg and major >= 9):
             return None
     else:
         return None
