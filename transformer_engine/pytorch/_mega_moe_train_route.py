@@ -316,6 +316,7 @@ class TrainingRoute:
     any_dropped: bool
     fuse_fc2_grads: bool
     situ: bool = False
+    clamp_value: float = 0.0
 
 
 def stage_source(local, source, cap, topk, dropped):

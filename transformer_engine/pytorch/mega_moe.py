@@ -152,7 +152,8 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
 
 
 def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward, situ=False
+    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward,
+    situ=False, clamp_value=0.0,
 ):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
@@ -208,6 +209,7 @@ def _run_mega_moe(
                         fc2_weights,
                         ep_group,
                         situ=situ,
+                        clamp_value=clamp_value,
                     )
                     if output is not None:
                         return output
@@ -215,6 +217,8 @@ def _run_mega_moe(
                     from ._mega_moe_train_route import agree_fallback_mode
 
                     agree_fallback_mode(x, ep_group, bf16, grad, situ=situ)
+    if clamp_value:
+        raise NotImplementedError("Clamped SwiGLU requires the fused BF16 EP training path")
     if situ:
         raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
     return forward(
@@ -236,6 +240,7 @@ def bf16_mega_moe(
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
     activation: str = "swiglu",
+    clamp_value: Optional[float] = None,
 ) -> Tensor:
     """Apply routed BF16 experts and return BF16 [tokens, hidden].
 
@@ -284,6 +289,13 @@ def bf16_mega_moe(
     its two weight gradients on the caller's stream. Other EP shapes use
     variable-split all-to-all for backward dispatch and return.
     """
+    if clamp_value is not None:
+        if activation != "swiglu" or not 0 < clamp_value < float("inf"):
+            raise ValueError("Expected a finite positive SwiGLU clamp")
+        return _run_mega_moe(
+            x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group,
+            torch.bfloat16, _bf16_forward, clamp_value=float(clamp_value),
+        )
     if activation == "situglu":
         return _run_mega_moe(
             x,

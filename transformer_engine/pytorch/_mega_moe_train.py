@@ -122,6 +122,7 @@ def _activation_grad(
     route=None,
     TWO_WARPS: tl.constexpr = False,
     SITU: tl.constexpr = False,
+    CLAMP: tl.constexpr = 0.0,
 ):
     r = tl.program_id(0)
     lanes = tl.arange(0, B)
@@ -143,6 +144,11 @@ def _activation_grad(
         g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
         u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
         grad = tl.load(dy + base + j, j < I, 0).to(tl.float32)
+        if CLAMP > 0:
+            gate_live = g <= CLAMP
+            up_live = tl.abs(u) <= CLAMP
+            g = tl.minimum(g, CLAMP)
+            u = tl.maximum(-CLAMP, tl.minimum(u, CLAMP))
         s = tl.sigmoid(g)
         scaled = grad * weight
         if SITU:
@@ -156,6 +162,9 @@ def _activation_grad(
             dg = scaled * u * s * (1.0 + g * (1.0 - s))
             du = scaled * (g * s)
             h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
+        if CLAMP > 0:
+            dg = tl.where(gate_live, dg, 0.0)
+            du = tl.where(up_live, du, 0.0)
         tl.store(dz + 2 * base + j, dg, j < I)
         tl.store(dz + 2 * base + I + j, du, j < I)
         if B < I:
@@ -204,6 +213,7 @@ class _Train(torch.autograd.Function):
                 links=links,
                 mask_padding=ctx.mask_padding,
                 situ=plan.situ,
+                clamp_value=plan.clamp_value,
             )
             # Backward recomputes h from z; only save raw when the fused kernel fills it.
             raw = raw if raw.numel() else None
@@ -258,6 +268,7 @@ class _Train(torch.autograd.Function):
                     route if ctx.mask_padding else None,
                     TWO_WARPS=two_warps,
                     SITU=plan.situ,
+                    CLAMP=plan.clamp_value,
                     num_warps=2 if two_warps else 4,
                 )
             tex._mega_moe_train_linear(dz, w1, *args, False, False, True, topk=plan.topk)
@@ -285,7 +296,7 @@ class _Train(torch.autograd.Function):
         )
 
 
-def training_forward(x, ids, probs, w1, w2, group, situ=False):
+def training_forward(x, ids, probs, w1, w2, group, situ=False, clamp_value=0.0):
     i = w2[0].size(1)
     aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (*w1, *w2))
     state = _workspace(group)
@@ -295,6 +306,7 @@ def training_forward(x, ids, probs, w1, w2, group, situ=False):
             result = prepare(x, ids, probs, len(w1), i, aligned, group, situ=situ)
         if result is None:
             return None
+        result[0].clamp_value = clamp_value
         try:
             return _Train.apply(x, probs, *result, *w1, *w2)
         finally:
