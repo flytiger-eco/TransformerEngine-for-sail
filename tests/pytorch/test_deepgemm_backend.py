@@ -892,3 +892,198 @@ def test_upstream_backend_ppu_prepacked_calls_ppu_api(monkeypatch):
     )
     assert len(calls) == 1 and calls[0][0] == "ppu_tn"
     assert calls[0][1][0][0].is_contiguous()
+
+
+def test_grouped_mxfp8_global_swizzled_colwise_matches_per_group():
+    """Dense MXFP8 global columnwise swizzle must match regrouped per-tensor prepack."""
+    from transformer_engine.pytorch.deepgemm_backend.scale_layout import (
+        grouped_activation_columnwise_prepacked,
+    )
+
+    rows = [128, 256, 128]
+    total_rows = sum(rows)
+    k = 256
+    row_blocks = total_rows // 32
+    cols_tiles = k // 128
+    # Construct deterministic global swizzled layout: [cols_tiles, total_row_tiles, 512]
+    total_row_tiles = total_rows // 128
+    global_u8 = torch.arange(
+        cols_tiles * total_row_tiles * 512, dtype=torch.int64
+    ).remainder(251).to(torch.uint8)
+    global_3d = global_u8.view(cols_tiles, total_row_tiles, 512)
+
+    # Slice into per-group swizzled chunks the way tex.group_quantize lays them out.
+    per_group_chunks = []
+    pos = 0
+    for r in rows:
+        rt = r // 128
+        per_group_chunks.append(global_3d[:, pos : pos + rt, :].contiguous().reshape(-1))
+        pos += rt
+    per_group_u8 = torch.cat(per_group_chunks)
+
+    ref = grouped_activation_columnwise_prepacked(per_group_u8, rows, k, swizzled=True)
+    fast = grouped_activation_columnwise_prepacked(
+        global_u8, rows, k, swizzled=True, global_swizzled=True
+    )
+    assert ref is not None and fast is not None
+    assert fast.data_ptr() == global_u8.data_ptr()
+    assert torch.equal(fast, ref)
+
+
+def test_try_contiguous_stack_3d_zero_copy_and_fallback():
+    from transformer_engine.pytorch.deepgemm_backend.grouped import _try_contiguous_stack_3d
+
+    buf = torch.arange(3 * 4 * 8, dtype=torch.uint8)
+    parts = [buf[i * 32 : (i + 1) * 32].view(4, 8) for i in range(3)]
+    stacked = _try_contiguous_stack_3d(parts)
+    assert stacked is not None
+    assert stacked.shape == (3, 4, 8)
+    assert stacked.data_ptr() == buf.data_ptr()
+    assert torch.equal(stacked, torch.stack(parts, dim=0))
+
+    # Descending pointers (e.g., reversed DDP layout) must decline zero-copy view.
+    assert _try_contiguous_stack_3d(list(reversed(parts))) is None
+
+
+def test_k_grouped_out_preserves_fp32_dtype_and_skips_copy_when_not_accumulating():
+    from transformer_engine.pytorch.deepgemm_backend.grouped import _prepare_k_grouped_out
+
+    # Discontiguous FP32 expert grad buffers must keep FP32 (never truncate to BF16).
+    outs = [torch.full((4, 8), float(i + 1), dtype=torch.float32) for i in range(3)]
+    buf_acc, wb_acc = _prepare_k_grouped_out(outs, 3, 4, 8, "test", accumulate=True)
+    assert buf_acc.dtype == torch.float32
+    assert wb_acc is outs
+    assert torch.equal(buf_acc[2], outs[2])
+
+    buf_over, wb_over = _prepare_k_grouped_out(outs, 3, 4, 8, "test", accumulate=False)
+    assert buf_over.dtype == torch.float32
+    assert wb_over is outs
+
+
+def test_grouped_rows_prefers_host_rows_without_device_sync():
+    from transformer_engine.pytorch.deepgemm_backend.grouped import _grouped_rows
+
+    class _FakeFirstDims:
+        def detach(self):
+            raise AssertionError("should not touch device first_dims when _host_rows is set")
+
+    class _FakeGrouped:
+        num_tensors = 3
+        logical_shape = (384, 128)
+        tensor_shapes = None
+        first_dims = _FakeFirstDims()
+        _host_rows = [128, 128, 128]
+
+    g, rows, last = _grouped_rows(_FakeGrouped(), "test")
+    assert (g, rows, last) == (3, [128, 128, 128], 128)
+
+
+def test_mxfp8_weight_scale_cache_and_invalidation(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend import grouped as dg_grouped
+
+    monkeypatch.setenv("NVTE_DEEPGEMM_SCALE_CACHE", "1")
+    dg_grouped.invalidate_weight_caches()
+
+    class _FakeWeight:
+        def __init__(self, fill):
+            self.shape = (128, 128)
+            self._rowwise_data = torch.full((128, 128), fill, dtype=torch.uint8)
+            self._rowwise_scale_inv = torch.full((128, 4), fill, dtype=torch.uint8)
+            self._with_gemm_swizzled_scales = True
+
+    weights = [_FakeWeight(1), _FakeWeight(2)]
+    calls = 0
+    orig = dg_grouped._per_tensor_list_scales
+
+    def _counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(dg_grouped, "_per_tensor_list_scales", _counting)
+    r1 = dg_grouped._extract_weights_rowwise(weights, "mxfp8", "test", prepack=True)
+    r2 = dg_grouped._extract_weights_rowwise(weights, "mxfp8", "test", prepack=True)
+    assert r1 is not None and r2 is not None
+    assert calls == 1
+    assert r1[3].data_ptr() == r2[3].data_ptr()
+
+    dg_grouped.invalidate_weight_caches()
+    r3 = dg_grouped._extract_weights_rowwise(weights, "mxfp8", "test", prepack=True)
+    assert r3 is not None and calls == 2
+
+
+def test_dispatch_shape_and_device_columnwise_only_mxfp8():
+    from transformer_engine.pytorch.deepgemm_backend.dispatch import _device, _shape
+
+    class _ColOnlyMXFP8:
+        _rowwise_data = None
+        _rowwise_scale_inv = None
+        _columnwise_data = torch.zeros((128, 128), dtype=torch.uint8)
+        _columnwise_scale_inv = torch.zeros((4, 128), dtype=torch.uint8)
+
+    t = _ColOnlyMXFP8()
+    assert _shape(t) == (128, 128)
+    assert _device(t) == torch.device("cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_ppu_mxfp8_grouped_no_psum_and_mc2(monkeypatch):
+    import os
+    from transformer_engine.pytorch.deepgemm_backend.backends.upstream import UpstreamBackend
+
+    seen = []
+
+    class _PpuGroupedModule:
+        @staticmethod
+        def ppu0017_fp8_gemm_nt(*args, **kwargs):
+            seen.append(("dense_nt", args, kwargs))
+
+        @staticmethod
+        def m_grouped_fp8_fp4_gemm_nt_contiguous(*args, **kwargs):
+            seen.append(("tn", os.environ.get("DG_PPU_FORCE_MULTICAST"), kwargs))
+
+        @staticmethod
+        def k_grouped_fp8_gemm_tn_contiguous(*args, **kwargs):
+            seen.append(("nt", args, kwargs))
+
+    bk = UpstreamBackend(_PpuGroupedModule())
+    assert bk.grouped_mxfp8_no_psum() is True
+
+    a = (
+        torch.zeros((256, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn),
+        torch.zeros((256, 1), dtype=torch.int32, device="cuda"),
+    )
+    b = (
+        torch.zeros((2, 128, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn),
+        torch.zeros((2, 128, 1), dtype=torch.int32, device="cuda"),
+    )
+    out = torch.empty((256, 128), dtype=torch.bfloat16, device="cuda")
+    m_indices = torch.zeros((256,), dtype=torch.int32, device="cuda")
+
+    monkeypatch.delenv("DG_PPU_FORCE_MULTICAST", raising=False)
+    monkeypatch.setenv("NVTE_DEEPGEMM_GROUPED_TN_MC2", "1")
+    bk.grouped_gemm(
+        layout="TN", dtype="mxfp8", a=a, b=b, out=out, grouped_layout=m_indices, accumulate=False
+    )
+    assert seen[-1][0] == "tn"
+    assert seen[-1][1] == "2"
+    assert seen[-1][2]["use_psum_layout"] is False
+    assert "DG_PPU_FORCE_MULTICAST" not in os.environ
+
+    # BF16 accumulate on PPU MXFP8 k_grouped must use temporary buffer + add_ (c=None).
+    out_w = torch.ones((2, 128, 128), dtype=torch.bfloat16, device="cuda")
+    ks = torch.tensor([128, 128], dtype=torch.int32, device="cuda")
+    bk.grouped_gemm(
+        layout="NT",
+        dtype="mxfp8",
+        a=a,
+        b=a,
+        out=out_w,
+        grouped_layout=ks,
+        accumulate=True,
+        ks_cpu=[128, 128],
+    )
+    assert seen[-1][0] == "nt"
+    assert seen[-1][1][3] == [128, 128]
+    assert seen[-1][1][5] is None
+    assert seen[-1][2]["use_psum_layout"] is False

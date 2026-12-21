@@ -60,3 +60,18 @@ def vendor() -> str:
 def prepacked_scales() -> str:
     """Whether MXFP8 scales are pre-packed for DeepGEMM (``auto`` detects the PPU build)."""
     return os.getenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "auto").strip().lower()
+
+
+def fast_group_quant() -> bool:
+    """Quantize 128-aligned MXFP8 grouped activations via dense MXFP8Quantizer."""
+    return _flag("NVTE_DEEPGEMM_FAST_GROUP_QUANT")
+
+
+def scale_cache() -> bool:
+    """Cache stacked MXFP8 grouped weight scales across microbatches until re-quantized."""
+    return _flag("NVTE_DEEPGEMM_SCALE_CACHE")
+
+
+def grouped_tn_mc2() -> bool:
+    """Force DG_PPU_FORCE_MULTICAST=2 for PPU MXFP8 grouped TN (forward) GEMMs."""
+    return _flag("NVTE_DEEPGEMM_GROUPED_TN_MC2")

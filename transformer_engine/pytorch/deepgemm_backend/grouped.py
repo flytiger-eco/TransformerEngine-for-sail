@@ -43,8 +43,59 @@ from .scale_layout import (
 
 _GROUPED_STATS = {"bf16": 0, "mxfp8": 0}
 _ROWS_CACHE = {}
+_WEIGHT_SCALE_CACHE = {}
+_WEIGHT_CACHE_EPOCH = 0
 _PSUM_CACHE = {}
+_M_INDICES_CACHE = {}
+_KS_CACHE = {}
 _CACHE_LIMIT = 128
+
+
+def invalidate_weight_caches() -> None:
+    """Drop cached stacked MXFP8 weight scales after weights are re-quantized."""
+    global _WEIGHT_CACHE_EPOCH
+    _WEIGHT_CACHE_EPOCH += 1
+    if _WEIGHT_SCALE_CACHE:
+        _WEIGHT_SCALE_CACHE.clear()
+
+
+def fast_group_quant_eligible() -> bool:
+    """Whether dense MXFP8 fast group-quantize can be consumed by DeepGEMM."""
+    if not (
+        env.enabled()
+        and env.mxfp8_enabled()
+        and env.grouped_enabled()
+        and env.fast_group_quant()
+    ):
+        return False
+    bk = availability.get_backend()
+    if bk is None or not bk.supports_grouped(layout="TN", dtype="mxfp8"):
+        return False
+    return getattr(bk, "prepacked_te_scales", lambda: False)()
+
+
+def _try_contiguous_stack_3d(parts):
+    """Return a zero-copy ``[G, M, N]`` view when all parts are contiguous in one storage."""
+    if not parts:
+        return None
+    p0 = parts[0]
+    if not p0.is_contiguous():
+        return None
+    g = len(parts)
+    numel = p0.numel()
+    elem = p0.element_size()
+    base_ptr = p0.data_ptr()
+    base_st = p0.untyped_storage().data_ptr()
+    for i in range(1, g):
+        pi = parts[i]
+        if (
+            not pi.is_contiguous()
+            or pi.shape != p0.shape
+            or pi.untyped_storage().data_ptr() != base_st
+            or pi.data_ptr() != base_ptr + i * numel * elem
+        ):
+            return None
+    return torch.as_strided(p0, (g, p0.shape[0], p0.shape[1]), (numel, p0.shape[1], 1))
 
 
 def _cache_store(cache, key, value):
@@ -163,6 +214,9 @@ def _grouped_rows(x, sig):
         _reject(f"grouped operand must be 2-D logical shape, got {shape}", sig)
         return g, None, None
     last = int(shape[1])
+    host_rows = getattr(x, "_host_rows", None)
+    if host_rows is not None and len(host_rows) == g:
+        return g, host_rows, last
     tensor_shapes = getattr(x, "tensor_shapes", None)
     first_dims = getattr(x, "first_dims", None)
     if tensor_shapes is not None and len(tensor_shapes) == g:
@@ -561,7 +615,11 @@ def _extract_activation_columnwise(x, dtype: str, sig, prepack: bool = False):
     swizzled = _swizzled(x)
     if prepack:
         prepacked = grouped_activation_columnwise_prepacked(
-            sf.reshape(-1), rows, last, swizzled
+            sf.reshape(-1),
+            rows,
+            last,
+            swizzled,
+            global_swizzled=bool(getattr(x, "_deepgemm_global_colwise_swizzle", False)),
         )
         if prepacked is not None:
             return rows, last, data, prepacked
@@ -603,12 +661,27 @@ def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
                 _reject(f"weight element {i} missing uint8 rowwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
+        data_u8 = _try_contiguous_stack_3d(parts)
+        if data_u8 is None:
+            data_u8 = torch.stack(parts, dim=0)
+        data = data_u8.view(torch.float8_e4m3fn)
+        if env.scale_cache():
+            skey = ("r", _WEIGHT_CACHE_EPOCH, prepack, tuple(p.data_ptr() for p in parts))
+            stacked_scales = _WEIGHT_SCALE_CACHE.get(skey)
+            if stacked_scales is None:
+                scales = _per_tensor_list_scales(
+                    x, rows, last, sig, columnwise=False, prepack=prepack
+                )
+                if scales is None:
+                    return None
+                stacked_scales = torch.stack(scales, dim=0)
+                _cache_store(_WEIGHT_SCALE_CACHE, skey, stacked_scales)
+            return rows, last, data, stacked_scales
         scales = _per_tensor_list_scales(
             x, rows, last, sig, columnwise=False, prepack=prepack
         )
         if scales is None:
             return None
-        data = torch.stack(parts, dim=0).view(torch.float8_e4m3fn)
         return rows, last, data, torch.stack(scales, dim=0)
     d = getattr(x, "rowwise_data", None)
     if d is None or d.dtype != torch.uint8 or not d.is_contiguous():
@@ -665,12 +738,27 @@ def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
                 _reject(f"weight element {i} missing uint8 columnwise data", sig)
                 return None
             parts.append(d.reshape(rows[i], last))
+        data_u8 = _try_contiguous_stack_3d(parts)
+        if data_u8 is None:
+            data_u8 = torch.stack(parts, dim=0)
+        data = data_u8.view(torch.float8_e4m3fn)
+        if env.scale_cache():
+            skey = ("c", _WEIGHT_CACHE_EPOCH, prepack, tuple(p.data_ptr() for p in parts))
+            stacked_scales = _WEIGHT_SCALE_CACHE.get(skey)
+            if stacked_scales is None:
+                scales = _per_tensor_list_scales(
+                    x, rows, last, sig, columnwise=True, prepack=prepack
+                )
+                if scales is None:
+                    return None
+                stacked_scales = torch.stack(scales, dim=0)
+                _cache_store(_WEIGHT_SCALE_CACHE, skey, stacked_scales)
+            return rows, last, data, stacked_scales
         scales = _per_tensor_list_scales(
             x, rows, last, sig, columnwise=True, prepack=prepack
         )
         if scales is None:
             return None
-        data = torch.stack(parts, dim=0).view(torch.float8_e4m3fn)
         return rows, last, data, torch.stack(scales, dim=0)
     d = getattr(x, "columnwise_data", None)
     if d is None or d.dtype != torch.uint8 or not d.is_contiguous():
@@ -718,7 +806,7 @@ def _out_grouped_2d(out, rows: list, last: int, sig):
     return d.reshape(-1).view(sum(rows), last)
 
 
-def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig):
+def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig, *, accumulate: bool = True):
     """Return (d3d [G, m, n], writeback list or None)."""
     if _is_seq(out):
         if len(out) != g:
@@ -733,15 +821,19 @@ def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig):
             return None
         numel = m * n
         base = out[0]
+        if any(t.dtype != base.dtype for t in out):
+            _reject("output list tensors must share a single dtype", sig)
+            return None
         elem = base.element_size()
         is_packed = all(
             t.data_ptr() == base.data_ptr() + i * numel * elem for i, t in enumerate(out)
         )
         if is_packed:
             return torch.as_strided(base, (g, m, n), (numel, n, 1)), None
-        buf = torch.empty((g, m, n), dtype=torch.bfloat16, device=base.device)
-        for i, t in enumerate(out):
-            buf[i].copy_(t)
+        buf = torch.empty((g, m, n), dtype=base.dtype, device=base.device)
+        if accumulate:
+            for i, t in enumerate(out):
+                buf[i].copy_(t)
         return buf, out
     if _is_grouped(out):
         og, orows, olast = _grouped_rows(out, sig)
@@ -775,6 +867,29 @@ def _psum_layout(rows, device):
         ends.append(total)
     out = torch.tensor(ends, dtype=torch.int32, device=device).contiguous()
     _cache_store(_PSUM_CACHE, key, out)
+    return out
+
+
+def _m_indices_layout(rows, device):
+    key = (tuple(rows), str(device))
+    cached = _M_INDICES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    counts = torch.tensor(rows, dtype=torch.int32, device=device)
+    out = torch.repeat_interleave(
+        torch.arange(len(rows), dtype=torch.int32, device=device), counts
+    ).contiguous()
+    _cache_store(_M_INDICES_CACHE, key, out)
+    return out
+
+
+def _ks_layout(rows, device):
+    key = (tuple(rows), str(device))
+    cached = _KS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    out = torch.tensor(rows, dtype=torch.int32, device=device).contiguous()
+    _cache_store(_KS_CACHE, key, out)
     return out
 
 
@@ -871,6 +986,7 @@ def _try_grouped_gemm_impl(
     if not bk.supports_grouped(layout=layout, dtype=dtype):
         _reject(f"{bk.name} does not support grouped layout={layout} dtype={dtype}", sig)
     prepack = dtype == "mxfp8" and getattr(bk, "prepacked_te_scales", lambda: False)()
+    no_psum = dtype == "mxfp8" and getattr(bk, "grouped_mxfp8_no_psum", lambda: False)()
 
     if layout == "TN":
         rows, k, act_data, act_scales = _extract_activation_rowwise(
@@ -890,14 +1006,14 @@ def _try_grouped_gemm_impl(
         _check_alignment(bk, rows, sig)
         a_arg = act_data if dtype == "bf16" else (act_data, act_scales)
         b_arg = w_data if dtype == "bf16" else (w_data, w_scales)
-        psum = _psum_layout(rows, device)
+        layout_arg = _m_indices_layout(rows, device) if no_psum else _psum_layout(rows, device)
         bk.grouped_gemm(
             layout="TN",
             dtype=dtype,
             a=a_arg,
             b=b_arg,
             out=d,
-            grouped_layout=psum,
+            grouped_layout=layout_arg,
             accumulate=False,
         )
     elif layout == "NN":
@@ -917,14 +1033,14 @@ def _try_grouped_gemm_impl(
         _check_alignment(bk, rows, sig)
         a_arg = dy_data if dtype == "bf16" else (dy_data, dy_scales)
         b_arg = w_data if dtype == "bf16" else (w_data, w_scales)
-        psum = _psum_layout(rows, device)
+        layout_arg = _m_indices_layout(rows, device) if no_psum else _psum_layout(rows, device)
         bk.grouped_gemm(
             layout="NN",
             dtype=dtype,
             a=a_arg,
             b=b_arg,
             out=d,
-            grouped_layout=psum,
+            grouped_layout=layout_arg,
             accumulate=False,
         )
     else:  # NT (wgrad)
@@ -939,22 +1055,37 @@ def _try_grouped_gemm_impl(
         rows = a_rows
         if dtype == "mxfp8" and (m_out % MXFP8_BLOCK != 0 or n_in % MXFP8_BLOCK != 0):
             _reject(f"MXFP8 NT requires 32-aligned dims, got out={m_out} in={n_in}", sig)
-        d, writeback = _prepare_k_grouped_out(out, g, m_out, n_in, sig)
+        d, writeback = _prepare_k_grouped_out(
+            out, g, m_out, n_in, sig, accumulate=accumulate
+        )
         if d is None:
             return None
         _check_alignment(bk, rows, sig)
         a_arg = dy_data if dtype == "bf16" else (dy_data, dy_scales)
         b_arg = x_data if dtype == "bf16" else (x_data, x_scales)
-        psum = _psum_layout(rows, device)
-        bk.grouped_gemm(
-            layout="NT",
-            dtype=dtype,
-            a=a_arg,
-            b=b_arg,
-            out=d,
-            grouped_layout=psum,
-            accumulate=accumulate,
-        )
+        if no_psum:
+            ks_tensor = _ks_layout(rows, device)
+            bk.grouped_gemm(
+                layout="NT",
+                dtype=dtype,
+                a=a_arg,
+                b=b_arg,
+                out=d,
+                grouped_layout=ks_tensor,
+                accumulate=accumulate,
+                ks_cpu=rows,
+            )
+        else:
+            psum = _psum_layout(rows, device)
+            bk.grouped_gemm(
+                layout="NT",
+                dtype=dtype,
+                a=a_arg,
+                b=b_arg,
+                out=d,
+                grouped_layout=psum,
+                accumulate=accumulate,
+            )
         if writeback is not None:
             for i, t in enumerate(writeback):
                 t.copy_(d[i])

@@ -94,15 +94,22 @@ def _is_mxfp8(x) -> bool:
 
 def _shape(x):
     shape = getattr(x, "shape", None)
+    if shape is None and callable(getattr(x, "size", None)):
+        try:
+            shape = x.size()
+        except Exception:
+            shape = None
     if shape is None and _is_mxfp8(x):
-        shape = x._rowwise_data.shape
+        data = x._rowwise_data if x._rowwise_data is not None else getattr(x, "_columnwise_data", None)
+        shape = data.shape if data is not None else None
     return tuple(shape) if shape is not None else None
 
 
 def _device(x):
     device = getattr(x, "device", None)
     if device is None and _is_mxfp8(x):
-        device = x._rowwise_data.device
+        data = x._rowwise_data if x._rowwise_data is not None else getattr(x, "_columnwise_data", None)
+        device = data.device if data is not None else None
     return device
 
 
@@ -139,8 +146,8 @@ def _mxfp8_operand(x, usage: str, prepack: bool = False):
     E8M0 scales are passed as PPU prepacked UE8M0 int32 instead of being
     unpacked and repacked by DeepGEMM.
     """
-    shape = tuple(x.shape)
-    if len(shape) < 2:
+    shape = _shape(x)
+    if shape is None or len(shape) < 2:
         raise ValueError("MXFP8 operands must have at least 2 dims")
     rows, cols = _flat2d_dims(shape)
     if rows % MXFP8_BLOCK != 0 or cols % MXFP8_BLOCK != 0:

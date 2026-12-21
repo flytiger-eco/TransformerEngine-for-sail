@@ -830,6 +830,7 @@ class GroupedLinearGraphSafeBwdArgs:
     grad_output: Optional[torch.Tensor] = None
     inputmat: Any = None
     weights_fp8: List[Union[torch.Tensor, QuantizedTensorStorage]] = None
+    m_splits: Optional[List[int]] = None
     m_splits_tensor: Optional[torch.Tensor] = None
     base_split_offsets: Optional[torch.Tensor] = None
     input_tensor_offsets: Optional[torch.Tensor] = None
@@ -872,6 +873,67 @@ class GroupedLinearGraphSafeBwdArgs:
             self.input_tensor_offsets,
             self.output_tensor_offsets,
         ) = saved[1 + n :]
+
+
+def _extract_host_rows(
+    m_splits: Optional[List[int]],
+    m_splits_tensor: Optional[torch.Tensor],
+) -> Optional[List[int]]:
+    """Return host-side expert row counts without triggering a device-to-host sync."""
+    if m_splits is not None:
+        return [int(v) for v in m_splits]
+    if isinstance(m_splits_tensor, torch.Tensor) and m_splits_tensor.device.type == "cpu":
+        return [int(v) for v in m_splits_tensor.tolist()]
+    if m_splits_tensor is not None and not isinstance(m_splits_tensor, torch.Tensor):
+        return [int(v) for v in m_splits_tensor]
+    return None
+
+
+def _dg_fast_mxfp8_group_quantize(
+    x: torch.Tensor,
+    quantizer: Quantizer,
+    num_gemms: int,
+    split_sizes: torch.Tensor,
+    tensor_offsets: Optional[torch.Tensor],
+    host_rows: Optional[List[int]],
+) -> Optional[GroupedTensorStorage]:
+    """Quantize 128-aligned MXFP8 grouped activations via dense MXFP8Quantizer.
+
+    Avoids slow per-group quantization when DeepGEMM's prepacked MXFP8 grouped
+    backend is enabled and every group is 128-row aligned with K % 128 == 0.
+    """
+    from ..deepgemm_backend import grouped as _dg_grouped
+
+    if not _dg_grouped.fast_group_quant_eligible():
+        return None
+    if not isinstance(quantizer, MXFP8Quantizer):
+        return None
+    if host_rows is None or len(host_rows) != num_gemms or x.dim() != 2:
+        return None
+    rows_total, cols = int(x.size(0)), int(x.size(1))
+    if cols % 128 != 0 or rows_total <= 0 or sum(host_rows) != rows_total:
+        return None
+    if any(r <= 0 or (r % 128) != 0 for r in host_rows):
+        return None
+    mx = quantizer(x)
+    gt = GroupedTensorStorage(
+        shape=(rows_total, cols),
+        dtype=x.dtype,
+        num_tensors=num_gemms,
+        quantizer=quantizer,
+        data=mx._rowwise_data.view(-1) if mx._rowwise_data is not None else None,
+        columnwise_data=mx._columnwise_data.view(-1) if mx._columnwise_data is not None else None,
+        scale_inv=mx._rowwise_scale_inv.view(-1) if mx._rowwise_scale_inv is not None else None,
+        columnwise_scale_inv=(
+            mx._columnwise_scale_inv.view(-1) if mx._columnwise_scale_inv is not None else None
+        ),
+        first_dims=split_sizes,
+        tensor_offsets=tensor_offsets,
+        with_gemm_swizzled_scales=mx._with_gemm_swizzled_scales,
+    )
+    gt._host_rows = host_rows
+    gt._deepgemm_global_colwise_swizzle = True
+    return gt
 
 
 def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any, ...]:
@@ -923,6 +985,7 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
         bulk_allocate=True,
     )
 
+    host_rows = _extract_host_rows(args.m_splits, m_splits)
     inp_view = inp.reshape(-1, in_features)
     x = cast_if_needed(inp_view, activation_dtype)
     if fp8:
@@ -932,13 +995,24 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             columnwise=(is_grad_enabled and weight_requires_grad and not save_original_input),
         )
         input_quantizer.optimize_for_gemm = True
-        grouped_x = tex.group_quantize(
+        grouped_x = _dg_fast_mxfp8_group_quantize(
             x,
             input_quantizer,
             num_gemms,
             split_sizes,
-            tensor_offsets=input_tensor_offsets,
+            input_tensor_offsets,
+            host_rows,
         )
+        if grouped_x is None:
+            grouped_x = tex.group_quantize(
+                x,
+                input_quantizer,
+                num_gemms,
+                split_sizes,
+                tensor_offsets=input_tensor_offsets,
+            )
+            if host_rows is not None:
+                grouped_x._host_rows = host_rows
     else:
         grouped_x = _GroupedLinear._make_grouped_tensor(
             x,
@@ -981,6 +1055,8 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
         last_dim=out_features,
         dtype=activation_dtype,
     )
+    if fp8 and host_rows is not None:
+        grouped_out._host_rows = host_rows
 
     grouped_bias = None
     if use_bias:
@@ -1051,6 +1127,7 @@ def _grouped_linear_graph_safe_setup(
     bwd_args.weight_quantizers = fwd_args.weight_quantizers
     bwd_args.is_dist_weight = is_distributed_weight(fwd_args.weights[0])
     bwd_args.grad_output_quantizers = fwd_args.grad_output_quantizers
+    bwd_args.m_splits = _extract_host_rows(fwd_args.m_splits, fwd_args.m_splits_tensor)
     bwd_args.m_splits_tensor = fwd_args.m_splits_tensor
     bwd_args.num_gemms = fwd_args.num_gemms
     bwd_args.num_bias_args = len(fwd_args.biases)
@@ -1098,6 +1175,7 @@ def _grouped_linear_graph_safe_backward(
     base_split_offsets = args.base_split_offsets
     input_tensor_offsets = args.input_tensor_offsets
     output_tensor_offsets = args.output_tensor_offsets
+    bwd_host_rows = _extract_host_rows(args.m_splits, split_sizes)
     if args.save_original_input:
         x = cast_if_needed(
             saved_input.reshape(-1, args.in_features),
@@ -1107,7 +1185,18 @@ def _grouped_linear_graph_safe_backward(
             input_quantizer = args.input_quantizers[0]
             input_quantizer.set_usage(rowwise=False, columnwise=True)
             input_quantizer.optimize_for_gemm = True
-            grouped_x = tex.group_quantize(x, input_quantizer, N, split_sizes)
+            grouped_x = _dg_fast_mxfp8_group_quantize(
+                x,
+                input_quantizer,
+                N,
+                split_sizes,
+                input_tensor_offsets,
+                bwd_host_rows,
+            )
+            if grouped_x is None:
+                grouped_x = tex.group_quantize(x, input_quantizer, N, split_sizes)
+                if bwd_host_rows is not None:
+                    grouped_x._host_rows = bwd_host_rows
         else:
             grouped_x = _GroupedLinear._make_grouped_tensor(
                 x,
@@ -1182,13 +1271,24 @@ def _grouped_linear_graph_safe_backward(
                 tensor_offsets=output_tensor_offsets,
             )
         else:
-            grouped_dy = tex.group_quantize(
+            grouped_dy = _dg_fast_mxfp8_group_quantize(
                 dy_2d,
                 grad_output_quantizer,
                 N,
                 split_sizes,
-                tensor_offsets=output_tensor_offsets,
+                output_tensor_offsets,
+                bwd_host_rows,
             )
+            if grouped_dy is None:
+                grouped_dy = tex.group_quantize(
+                    dy_2d,
+                    grad_output_quantizer,
+                    N,
+                    split_sizes,
+                    tensor_offsets=output_tensor_offsets,
+                )
+                if bwd_host_rows is not None:
+                    grouped_dy._host_rows = bwd_host_rows
     elif needs_grouped_dy:
         grouped_dy = _GroupedLinear._make_grouped_tensor(
             dy_2d,
@@ -1232,6 +1332,8 @@ def _grouped_linear_graph_safe_backward(
             last_dim=args.in_features,
             dtype=args.activation_dtype,
         )
+        if args.fp8 and bwd_host_rows is not None:
+            grouped_dgrad._host_rows = bwd_host_rows
         general_grouped_gemm_for_grouped_tensor(
             weights_for_gemm,
             grouped_dy,

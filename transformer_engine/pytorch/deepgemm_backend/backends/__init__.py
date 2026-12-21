@@ -38,9 +38,13 @@ class DeepGEMMBackend:
         return False
 
     def grouped_gemm(
-        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
+        self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool, ks_cpu=None
     ) -> None:
         raise NotImplementedError
+
+    def grouped_mxfp8_no_psum(self) -> bool:
+        """Whether grouped MXFP8 kernels take explicit m_indices / ks_cpu with use_psum_layout=False."""
+        return False
 
     def _supports_prepacked_te_scales(self) -> bool:
         return False
