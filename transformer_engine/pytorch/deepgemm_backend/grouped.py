@@ -68,7 +68,7 @@ def fast_group_quant_eligible() -> bool:
         and env.fast_group_quant()
     ):
         return False
-    bk = availability.get_backend()
+    bk = backend()
     if bk is None or not bk.supports_grouped(layout="TN", dtype="mxfp8"):
         return False
     return getattr(bk, "prepacked_te_scales", lambda: False)()
@@ -1055,11 +1055,22 @@ def _try_grouped_gemm_impl(
         rows = a_rows
         if dtype == "mxfp8" and (m_out % MXFP8_BLOCK != 0 or n_in % MXFP8_BLOCK != 0):
             _reject(f"MXFP8 NT requires 32-aligned dims, got out={m_out} in={n_in}", sig)
+        # For non-packed MXFP8 output lists (e.g., descending DDP main_grad
+        # buffers when moe_single_grouped_weight=False), skip copy-in and run
+        # DeepGEMM with accumulate=False (c=None), then accumulate into `out`
+        # via add_. Packed/single_grouped_weight paths keep in-place accumulate.
         d, writeback = _prepare_k_grouped_out(
-            out, g, m_out, n_in, sig, accumulate=accumulate
+            out,
+            g,
+            m_out,
+            n_in,
+            sig,
+            accumulate=accumulate and dtype != "mxfp8",
         )
         if d is None:
             return None
+        defer_add = dtype == "mxfp8" and accumulate and writeback is not None
+        gemm_accumulate = False if defer_add else accumulate
         _check_alignment(bk, rows, sig)
         a_arg = dy_data if dtype == "bf16" else (dy_data, dy_scales)
         b_arg = x_data if dtype == "bf16" else (x_data, x_scales)
@@ -1072,7 +1083,7 @@ def _try_grouped_gemm_impl(
                 b=b_arg,
                 out=d,
                 grouped_layout=ks_tensor,
-                accumulate=accumulate,
+                accumulate=gemm_accumulate,
                 ks_cpu=rows,
             )
         else:
@@ -1084,11 +1095,16 @@ def _try_grouped_gemm_impl(
                 b=b_arg,
                 out=d,
                 grouped_layout=psum,
-                accumulate=accumulate,
+                accumulate=gemm_accumulate,
             )
         if writeback is not None:
-            for i, t in enumerate(writeback):
-                t.copy_(d[i])
+            if defer_add:
+                for i, (t, r) in enumerate(zip(writeback, rows)):
+                    if r > 0:
+                        t.add_(d[i])
+            else:
+                for i, t in enumerate(writeback):
+                    t.copy_(d[i])
 
     key = f"grouped_{dtype}"
     _dispatch.STATS[key] = _dispatch.STATS.get(key, 0) + 1

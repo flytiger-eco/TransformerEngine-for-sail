@@ -1087,3 +1087,144 @@ def test_ppu_mxfp8_grouped_no_psum_and_mc2(monkeypatch):
     assert seen[-1][1][3] == [128, 128]
     assert seen[-1][1][5] is None
     assert seen[-1][2]["use_psum_layout"] is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_mxfp8_nonpacked_wgrad_defers_accumulate_to_add(monkeypatch):
+    """Non-packed MXFP8 NT accumulate must run GEMM with accumulate=False and add_."""
+    from transformer_engine.pytorch.deepgemm_backend import grouped as dg_grouped
+
+    monkeypatch.setenv("NVTE_DEEPGEMM_BACKEND", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_MXFP8", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_GROUPED", "1")
+
+    recorded = []
+
+    class _FakeBackend:
+        name = "fake_mxfp8"
+        module = None
+
+        @staticmethod
+        def supports_grouped(*, layout, dtype):
+            return layout == "NT" and dtype == "mxfp8"
+
+        @staticmethod
+        def prepacked_te_scales():
+            return True
+
+        @staticmethod
+        def grouped_mxfp8_no_psum():
+            return True
+
+        @staticmethod
+        def grouped_gemm(*, layout, dtype, a, b, out, grouped_layout, accumulate, ks_cpu=None):
+            recorded.append((layout, dtype, accumulate, tuple(out.shape), out.dtype, ks_cpu))
+            # Fill each group with a distinct delta to verify mapping into descending outputs.
+            for idx in range(out.shape[0]):
+                out[idx].fill_(float((idx + 1) * 10))
+
+    monkeypatch.setattr(dg_grouped, "backend", lambda: _FakeBackend())
+
+    class _FakeMXFP8Act:
+        def __init__(self, rows_list, cols):
+            total = sum(rows_list)
+            self.num_tensors = len(rows_list)
+            self.logical_shape = (total, cols)
+            self._host_rows = list(rows_list)
+            self.first_dims = None
+            self.tensor_shapes = None
+            self.columnwise_data = torch.zeros((total * cols,), dtype=torch.uint8, device="cuda")
+            self.columnwise_scale_inv = torch.zeros(((total // 32) * cols,), dtype=torch.uint8, device="cuda")
+            self.with_gemm_swizzled_scales = True
+            self._deepgemm_global_colwise_swizzle = True
+            import transformer_engine.pytorch.cpp_extensions as tex
+            from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+            self.quantizer = MXFP8Quantizer(
+                fp8_dtype=tex.DType.kFloat8E4M3, rowwise=False, columnwise=True
+            )
+
+    rows = [128, 0, 256]
+    # Simulate Megatron descending DDP FP32 main_grad buffer: out[0] highest addr, out[2] lowest.
+    backing = torch.zeros((3, 128, 128), dtype=torch.float32, device="cuda")
+    backing[2].fill_(1.0)
+    backing[1].fill_(2.0)
+    backing[0].fill_(3.0)
+    out_desc = [backing[2], backing[1], backing[0]]
+
+    act_x = _FakeMXFP8Act(rows, 128)
+    act_dy = _FakeMXFP8Act(rows, 128)
+    ret = dg_grouped.try_grouped_gemm(act_x, act_dy, out_desc, layout="NT", accumulate=True)
+    assert ret is out_desc
+    assert len(recorded) == 1
+    assert recorded[0] == ("NT", "mxfp8", False, (3, 128, 128), torch.float32, [128, 0, 256])
+    # Group 0 (r=128): 1.0 + 10.0 = 11.0
+    assert torch.all(out_desc[0] == 11.0)
+    # Group 1 (r=0): untouched (2.0 preserved)
+    assert torch.all(out_desc[1] == 2.0)
+    # Group 2 (r=256): 3.0 + 30.0 = 33.0
+    assert torch.all(out_desc[2] == 33.0)
+
+
+@_nvidia_only
+def test_grouped_mxfp8_nt_descending_fp32_accumulate(monkeypatch):
+    """Real GPU check: descending FP32 output list accumulates accurately via defer-add."""
+    import transformer_engine.pytorch.cpp_extensions as tex  # pylint: disable=import-outside-toplevel
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import (  # pylint: disable=import-outside-toplevel
+        MXFP8Quantizer,
+    )
+
+    _enable(monkeypatch)
+    rows = [256, 512, 256, 384]
+    n_out, n_in = 512, 1024
+    g = len(rows)
+    x = torch.randn(sum(rows), n_in, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(sum(rows), n_out, device="cuda", dtype=torch.bfloat16)
+    x_list = list(x.split(rows, 0))
+    dy_list = list(dy.split(rows, 0))
+
+    def q_col(tensors):
+        q = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+        q.optimize_for_gemm = True
+        fd = _grouped_rows([t.shape[0] for t in tensors])
+        return tex.group_quantize(torch.cat(tensors, 0).contiguous(), q, len(tensors), fd)
+
+    backing = torch.randn(g, n_out, n_in, device="cuda", dtype=torch.float32) * 0.25
+    init_desc = [backing[g - 1 - i].clone() for i in range(g)]
+    out_desc = [backing[g - 1 - i] for i in range(g)]
+
+    dispatch.STATS["grouped_mxfp8"] = 0
+    general_grouped_gemm_for_grouped_tensor(
+        q_col(x_list), q_col(dy_list), out_desc, layout="NT", accumulate=True
+    )
+    assert dispatch.STATS.get("grouped_mxfp8", 0) >= 1
+    for i in range(g):
+        ref = init_desc[i] + (dy_list[i].float().T @ x_list[i].float())
+        cos = torch.nn.functional.cosine_similarity(
+            out_desc[i].flatten(), ref.flatten(), dim=0
+        ).item()
+        assert cos > 0.995, f"group {i} FP32 accumulate cosine too low: {cos}"
+
+
+def test_fast_group_quant_eligible(monkeypatch):
+    from transformer_engine.pytorch.deepgemm_backend import availability as dg_avail
+    from transformer_engine.pytorch.deepgemm_backend import grouped as dg_grouped
+
+    class _PrepackBackend:
+        @staticmethod
+        def supports_grouped(*, layout, dtype):
+            return layout == "TN" and dtype == "mxfp8"
+
+        @staticmethod
+        def prepacked_te_scales():
+            return True
+
+    monkeypatch.setattr(dg_grouped, "backend", lambda: _PrepackBackend())
+    monkeypatch.setenv("NVTE_DEEPGEMM_BACKEND", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_MXFP8", "1")
+    monkeypatch.setenv("NVTE_DEEPGEMM_GROUPED", "1")
+    monkeypatch.delenv("NVTE_DEEPGEMM_FAST_GROUP_QUANT", raising=False)
+    assert dg_grouped.fast_group_quant_eligible() is False
+
+    monkeypatch.setenv("NVTE_DEEPGEMM_FAST_GROUP_QUANT", "1")
+    assert dg_grouped.fast_group_quant_eligible() is True
