@@ -150,8 +150,8 @@ cache after changing the headers.
   operands and FP32 output. It uses 256 × 128 full tiles, four stages and
   K48 + K48 + K32 per 128-element panel. The descriptor setup uses the
   actual reduction length of each expert. The scheduling heuristic
-  considers this path at K ≥ 1,024. Search for `_dual_m_vec12` in the
-  kernel name. Rounding can differ from the default K32 implementation.
+  considers this path at K ≥ 1,024. Search for `_dual_m_vec12` or `_dual_m_vec13`
+  in the kernel name. Rounding can differ from the default K32 implementation.
   Both paths support in-place FP32 reduction when alpha and beta are 1.
 - `NVTE_V900_INDEXER=1` fuses ReLU, FP32 weighting and reduction over
   32 heads for 2,048 or 4,096 keys. The separate `v900_indexer.select`
@@ -209,8 +209,8 @@ independent row and column scales for a 32 by 32 tile after rounding the
 activation to BF16. The backward pass reduces dX on the auxiliary stream
 after the peer barrier while the main stream accumulates FC1 and FC2 dW.
 Both streams join before the peer workspace can be reused. With
-`NVTE_V900_MOE_WARP_COL=1`, the two column repacks use regular 282-CTA
-launches. The pull and scatter GEMMs keep cooperative launches.
+`NVTE_V900_MOE_WARP_COL=1`, the X repack uses 282 CTAs. The dY repack
+uses 282 CTAs except when paired with the fused SwiGLU gradient. The pull and scatter GEMMs keep cooperative launches.
 
 Set `NVTE_V900_MOE_OPTIMIZED=0` to restore separate activation and quantization,
 cooperative column repacks and serial dX reduction. This owner-local switch
@@ -239,6 +239,28 @@ probability, row and gradient slot. All scale bytes use the same E8M0 encoding.
 
 Set `NVTE_V900_MOE_DEDUP=0 NVTE_V900_MOE_SCALE_BYTES=512` to restore the original
 transfer path without changing the activation or weight gradient schedule.
+
+### V900 routed FC2 and backward scheduling
+
+The switches below are independent and default to on for eligible calls. Set
+all three to `0` for the previous schedule with the same transport. There is
+no change to the peer allocation, wire precision, collective sequence or
+FP32 gradient destination.
+
+| Variable | Eligibility and effect |
+| --- | --- |
+| `NVTE_V900_MOE_FC2_STRIPED` | Six local experts, 16,384 tokens per rank on the source path. Stripe FC2 output tiles over eight row panels, rotate by source rank and use matrix stores to form BF16 peer writes. The expert map handles partial final stripes. |
+| `NVTE_V900_MOE_BWD_FUSED` | Same source path with the optimized clamped activation (limit 10). Round dGate/dUp to BF16 in registers, encode both MX orientations and emit 128 FP32 probability partials per row. A second kernel reduces those partials. With warp column packing enabled each dY repack warp processes one 32 × 32 tile. |
+| `NVTE_V900_MOE_DW_EARLY_B` | When `NVTE_V900_MX_DW_K48=1` already selects the grouped tensor FP32 path, use RTC vector mode 13 for six groups, average K at least 12,288 and output shapes 4608 × 5120 or 5120 × 2304. Submit B scales immediately after B and before A. Mode 12 remains available for all other K48 cases. |
+
+Rebuild TE common with the changed grouped tensor source. Update the RTC
+overlay and Python modules on every rank before restarting the workers.
+Use a fresh `NVTE_GG_RTC_CACHE_DIR` when changing included headers. A mode
+13 kernel name contains `_dual_m_vec13_grouped_tensor`. For the source path,
+look for `nvte_mega_moe_fwd_scatter_striped`, `mx_swiglu_grad_quantize`
+and `mx_reduce_prob`. The activation uses the probability reduction order of
+the V900 Triton kernel with 4 warps and 8 values per lane. Rerun the
+bytewise gradient test when changing the compiler or Triton.
 
 Use the V900 PPU SDK, its CUDA-compatible NVRTC and the Python
 `cuda.bindings` package. Build with the V900 CUTLASS 1.7 headers described

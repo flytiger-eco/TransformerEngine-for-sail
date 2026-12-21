@@ -287,7 +287,7 @@ ENTRY(mx_pointer) {
     (reinterpret_cast<int64_t*>(a.out))[row] = peer == static_cast<int>(a.rank) ? -ptr : ptr;
   }
 }
-template <int N, int K, int M = 0, bool Remote = false>
+template <int N, int K, int M = 0, bool Remote = false, bool Striped = false>
 __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* smem) {
   PG::start_tma(smem);
   unsigned cursor = 0;
@@ -303,7 +303,24 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
     for (int j = blockIdx.x; j < total; j += gridDim.x) {
       int m = j / (N / 128) * 256, n = j % (N / 128) * 128;
       if constexpr (Remote) {
-        m = physical(m, e.m);
+        if constexpr (Striped) {
+          // Consecutive CTAs visit eight row panels before advancing N.
+          // Stripe those panels across the 6 x 8 expert/source ranges.
+          // Shift by roughly one source per rank. Actual expert selection
+          // uses tiles[m / 256], so uneven counts only change locality.
+          constexpr int cols = N / 128;
+          const int panels = e.m / 256;
+          const int first = (j / (8 * cols)) * 8;
+          const int span = min(8, panels - first);
+          const int id = j - first * cols;
+          const int row = first + id % span, way = row % 48;
+          int panel = way * (panels / 48) + min(way, panels % 48) + row / 48;
+          panel += int(a.rank) * (panels / 48);
+          m = (panel < panels ? panel : panel - panels) * 256;
+          n = (id / span) * 128;
+        } else {
+          m = physical(m, e.m);
+        }
         n = weight_column(a, m, n, N);
       } else if constexpr (M == 2 * I && N == H) {
         // dW1 has 18 x 40 output tiles. Traverse two N columns at a
@@ -312,8 +329,11 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
         m = (j / 2 % kRowTiles) * 256;
         n = (j / (2 * kRowTiles) * 2 + j % 2) * 128;
       }
-      PG::tma_tile<false, Remote ? PG::PeerStore : 3, true>(e, m, n, smem, cursor, maps.map[0],
-                                                            maps.map[1], 0, sf);
+      PG::tma_tile<false,
+                   Striped  ? PG::PeerMatrixStore
+                   : Remote ? PG::PeerStore
+                            : 3,
+                   true>(e, m, n, smem, cursor, maps.map[0], maps.map[1], 0, sf);
     }
   }
   if constexpr (Remote) {
@@ -327,6 +347,7 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
     dense<__VA_ARGS__>(a, maps, smem);             \
   }
 DENSE_ENTRY(nvte_mega_moe_fwd_scatter, H, I, 0, true)
+DENSE_ENTRY(nvte_mega_moe_fwd_scatter_striped, H, I, 0, true, true)
 DENSE_ENTRY(nvte_mega_moe_dgrad_scatter, H, 2 * I, 0, true)
 DENSE_ENTRY(mx_dw1, H, 0, 2 * I)
 DENSE_ENTRY(mx_dw2, I, 0, H)

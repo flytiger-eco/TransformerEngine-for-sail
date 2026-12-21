@@ -839,7 +839,16 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
       std::memcpy(setup.maps[2], &map, sizeof(map));
       create_2D_tensor_map(map, words, 256, 256, 4, 32, 256, 0, 32, CU_TENSOR_MAP_SWIZZLE_128B);
       std::memcpy(setup.maps[3], &map, sizeof(map));
-      kernel.vector_mode = kV900MxDw48;
+      // Large routed weights have many full K panels. Launch the B scale
+      // transfer beside B before issuing A. A separate RTC key preserves the
+      // existing K48 schedule for dense, shorter and unrelated projections.
+      constexpr int kV900MoEDw48 = 13;
+      const bool expert =
+          groups == 6 && k >= 12288 &&
+          ((uniform_m == 4608 && uniform_n == 5120) || (uniform_m == 5120 && uniform_n == 2304));
+      const char* early = std::getenv("NVTE_V900_MOE_DW_EARLY_B");
+      const bool enabled = !early || (early[0] == '1' && early[1] == '\0');
+      kernel.vector_mode = expert && enabled ? kV900MoEDw48 : kV900MxDw48;
     }
     kernel.dual_m = v900_dual_m(chosen, tma, kernel.vector_mode);
     const int64_t uniform_k = transb ? setup.a.common_first : setup.a.common_last;

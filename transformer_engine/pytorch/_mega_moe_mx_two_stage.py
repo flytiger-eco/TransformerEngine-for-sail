@@ -24,7 +24,7 @@ def _row(q):
     return q._rowwise_data, q._rowwise_scale_inv
 
 
-def _column(tensor, scales=None, *, tiles=0, offsets=0, parallel=False):
+def _column(tensor, scales=None, *, tiles=0, offsets=0, parallel=False, one_tile=False):
     """Pack columns in K-major order, decoding the dispatched MXFP8 dY if needed."""
     m, n = tensor.shape
     values = tensor.new_empty((n, m), dtype=torch.uint8)
@@ -39,12 +39,16 @@ def _column(tensor, scales=None, *, tiles=0, offsets=0, parallel=False):
         and os.getenv("NVTE_V900_MOE_WARP_COL") == "1"
     ):
         kernel = "mx_pack_dy_warp"
-    # The transpose uses only warp-local synchronization. Two 141-CTA
-    # waves shorten the dY repack without changing the order of any reduction.
+    # A persistent grid works well alongside dispatch. During the fused
+    # SwiGLU gradient, use short-lived CTAs so dY and dZ can share the SMs
+    # without a long tail of striding warps. The X repack stays unchanged.
     parallel = parallel and kernel == "mx_pack_dy_warp"
+    grid = 282 if parallel else 141
+    if parallel and one_tile:
+        grid = (m // 32) * (n // 32) // 8  # 8 warps per CTA
     launch(
         kernel,
-        grid=282 if parallel else 141,
+        grid=grid,
         cooperative=not parallel,
         input=tensor,
         tiles=tiles,
@@ -177,6 +181,35 @@ def _fused_activation(z, prob, tiles, offsets):
     return row, col, sr, sc
 
 
+def _fused_grad(dh, z, prob, tiles, offsets):
+    """Preserve the original FP32 probability reduction and skip the BF16 dZ workspace."""
+    m = z.size(0)
+    dp = torch.empty_like(prob)
+    partial = prob.new_empty((m, 128))
+    row = z.new_empty((m * 2 * _WIDTH,), dtype=torch.uint8)
+    col = torch.empty_like(row)
+    sr = row.new_empty((row.numel() // 32,))
+    sc = torch.empty_like(sr)
+    launch(
+        "mx_swiglu_grad_quantize",
+        input=z,
+        route=prob,
+        ready=dh,
+        prefix=partial,
+        data=row,
+        out=col,
+        sa=sr,
+        sb=sc,
+        tiles=tiles,
+        offsets=offsets,
+        grid=(m // 32) * 8,
+        threads=128,
+        cooperative=False,
+    )
+    launch("mx_reduce_prob", input=partial, out=dp, grid=m // 4, threads=128, cooperative=False)
+    return row, col, sr, sc, dp
+
+
 def _scatter(plan, route, peers, operand, weight, *, backward=False, tiles=None):
     """Project a rowwise MXFP8 operand into peer slots. Barrier before combine."""
     a, sa = operand
@@ -195,8 +228,18 @@ def _scatter(plan, route, peers, operand, weight, *, backward=False, tiles=None)
         grid=128,
         threads=128,
     )
+    name = "nvte_mega_moe_dgrad_scatter" if backward else "nvte_mega_moe_fwd_scatter"
+    if (
+        not backward
+        and tiles is not None
+        and plan.cap == 16384
+        and b.numel() == 6 * _WIDTH * _HIDDEN
+        and os.getenv("NVTE_V900_MOE_FC2_STRIPED", "1") == "1"
+    ):
+        name += "_striped"
     launch(
-        "nvte_mega_moe_dgrad_scatter" if backward else "nvte_mega_moe_fwd_scatter",
+        name,
+        rank=plan.group.rank(),
         sa=sa,
         sb=sb,
         out=destinations,
@@ -385,14 +428,24 @@ class MXSourceTrain(torch.autograd.Function):
             dh, (g, sg) = _first(
                 plan, route, z, peers, (t2, s2), backward=True, tiles=tiles, links=links
             )
+            fused = (
+                ctx.optimized
+                and plan.cap == 16384
+                and os.getenv("NVTE_V900_MOE_BWD_FUSED", "1") == "1"
+            )
             aux.wait_stream(cur)
             with torch.cuda.stream(aux):
-                cg, csg = _column(g, sg, tiles=tiles, offsets=offsets, parallel=ctx.optimized)
-            dz, dp = torch.empty_like(z), torch.empty_like(prob)
-            _activation_grad[(dh.size(0),)](
-                dh, z, prob, None, dz, dp, _WIDTH, 4096, LIMIT=ctx.clamp
-            )
-            qdz, cdz, rdz, sdz = tex._v900_mxfp8_quantize_transpose(dz, splits)
+                cg, csg = _column(
+                    g, sg, tiles=tiles, offsets=offsets, parallel=ctx.optimized, one_tile=fused
+                )
+            if fused:
+                qdz, cdz, rdz, sdz, dp = _fused_grad(dh, z, prob, tiles, offsets)
+            else:
+                dz, dp = torch.empty_like(z), torch.empty_like(prob)
+                _activation_grad[(dh.size(0),)](
+                    dh, z, prob, None, dz, dp, _WIDTH, 4096, LIMIT=ctx.clamp
+                )
+                qdz, cdz, rdz, sdz = tex._v900_mxfp8_quantize_transpose(dz, splits)
             _scatter(plan, route, peers, (qdz, rdz), (t1, s1), backward=True, tiles=tiles)
             del qdz, rdz
             cur.wait_stream(aux)

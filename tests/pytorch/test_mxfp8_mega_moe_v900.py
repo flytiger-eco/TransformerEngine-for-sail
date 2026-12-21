@@ -313,6 +313,38 @@ def test_v900_mx_swiglu_quantize():
             assert torch.equal(a, b)
 
 
+def test_v900_mx_swiglu_quantize_grad():
+    """Check both dZ orientations and the exact FP32 probability reduction."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch._mega_moe_mx_two_stage import _fused_grad
+    from transformer_engine.pytorch._mega_moe_train import _activation_grad
+
+    with torch.cuda.device(int(os.getenv("LOCAL_RANK", "0"))):
+        torch.manual_seed(410)
+        sizes = [256, 512, 0, 512, 1024, 0]
+        splits = torch.tensor(sizes, device="cuda")
+        offsets = F.pad(splits.cumsum(0), (1, 0)).int()
+        tiles = torch.tensor(
+            [e for e, rows in enumerate(sizes) for _ in range(rows // 256)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        m = sum(sizes)
+        z = torch.randn(m, 4608, dtype=torch.bfloat16, device="cuda") * 6.0
+        prob = torch.rand(m, device="cuda")
+        dh = torch.randn(m, 2304, dtype=z.dtype, device="cuda")
+        prob[:32] = 0
+        z[32:64] = 0
+        z[64:96] = 10
+        z[96:128] = -10
+        dz, dp = torch.empty_like(z), torch.empty_like(prob)
+        _activation_grad[(m,)](dh, z, prob, None, dz, dp, 2304, 4096, LIMIT=10.0)
+        expected = (*tex._v900_mxfp8_quantize_transpose(dz, splits), dp)
+        got = _fused_grad(dh, z, prob, tiles, offsets)
+        for actual, ref in zip(got, expected, strict=True):
+            assert torch.equal(actual, ref)
+
+
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
 @pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 24576, 32768])
 def test_v900_mx_source_ep8(monkeypatch, ep8_group, tokens):
@@ -366,8 +398,12 @@ def test_v900_mx_source_ep8(monkeypatch, ep8_group, tokens):
     monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", "512")
     monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "0")
     ref = step(False, False, "_MXTrainBackward")
+    for flag in ("FC2_STRIPED", "BWD_FUSED", "DW_EARLY_B"):
+        monkeypatch.setenv("NVTE_V900_MOE_" + flag, "0")
     monkeypatch.setenv("NVTE_V900_MOE_OPTIMIZED", "0")
     baseline = step(True, True, "MXSourceTrainBackward")
+    for flag in ("FC2_STRIPED", "BWD_FUSED", "DW_EARLY_B"):
+        monkeypatch.setenv("NVTE_V900_MOE_" + flag, "1")
     monkeypatch.setenv("NVTE_V900_MOE_OPTIMIZED", "1")
     monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", "160")
     monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "1")
@@ -381,6 +417,9 @@ def test_v900_mx_source_ep8(monkeypatch, ep8_group, tokens):
     assert sum(c.args[0] == "mx_pack_dy_warp" for c in calls) == 2
     assert all(torch.equal(a, b) for a, b in zip(got, baseline, strict=True))
     names = [c.args[0] for c in calls]
+    assert names.count("nvte_mega_moe_fwd_scatter_striped") == int(tokens == 16384)
+    assert names.count("mx_swiglu_grad_quantize") == int(tokens == 16384)
+    assert names.count("mx_reduce_prob") == int(tokens == 16384)
     assert names.count("mx_pull_slots") == names.count("mx_pull_links") == 1
     assert names.count("nvte_mega_moe_fwd_pull_mx_160_unique") == 1
     assert names.count("nvte_mega_moe_dgrad_pull_160_unique") == 1
