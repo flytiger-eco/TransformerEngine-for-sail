@@ -15,6 +15,7 @@
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
 #include "../util/rtc.h"
+#include "../util/system.h"
 #include "mega_moe_grad_args.h"
 #include "string_code_mega_moe_backward_cu.h"
 #include "string_code_mega_moe_backward_gemm_cu.h"
@@ -117,14 +118,14 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
   // In these full pointer windows the two Qwen gradient shapes have a fixed
   // number of tasks per expert. Index their tiles directly for the observed
   // 1024..1280 padded rows per expert, while reading each expert's live K.
-  const bool direct_tiles =
+  const bool qwen_tiles =
       wgrad && !fp16 && !fp32_out && !p.accumulate && !p.reserve_sms && p.reduction_rows &&
       p.groups == p.kMaxExperts && mean >= 1024 && mean <= 1280 &&
       ((p.output_width == 1024 && n == 2048) || (p.output_width == 2048 && n == 512));
-  const int common_n = fixed || fixed_wgrad || ragged_columns || direct_tiles ? n : 0;
+  const int common_n = fixed || fixed_wgrad || ragged_columns || qwen_tiles ? n : 0;
   const int common_k =
       fixed_wgrad ? mean : (fixed ? (recompute ? p.input_width : p.output_width) : 0);
-  const int weight_rows = fixed_wgrad || ragged_columns || direct_tiles ? p.output_width : 0;
+  const int weight_rows = fixed_wgrad || ragged_columns || qwen_tiles ? p.output_width : 0;
   const bool four_columns =
       fixed_wgrad && mean == 512 && n % 1024 == 0 &&
       int64_t(p.output_width / 256) * (n / 1024) * p.groups >= cuda::sm_count() * 2;
@@ -144,6 +145,13 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     dense = dense && aligned;
     compact_wgrad = compact_wgrad && aligned;
   }
+  // The prefetch handoff keeps the input ring live across a register-only store.
+  // Use the dense path's alignment checks for both K3 projections.
+  const bool k3_tiles =
+      dense && !p.reserve_sms &&
+      ((weight_rows == 6144 && n == 3584) || (weight_rows == 3584 && n == 3072)) &&
+      transformer_engine::getenv<bool>("NVTE_MOE_K3_STREAM_WGRAD", true);
+  const bool direct_tiles = qwen_tiles || k3_tiles;
   // Give the 32-expert long ring its own RTC cache key. Smaller groups keep mode 2.
   const bool long_w1_columns =
       ragged_columns && !fp16 && !dense && p.groups == 32 && p.output_width == 1024 && n == 2048;

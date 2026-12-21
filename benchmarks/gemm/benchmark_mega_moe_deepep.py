@@ -160,7 +160,9 @@ def error(actual, expected):
 
 
 class DeepEPForward:
-    def __init__(self, group, tokens, hidden, experts, scaled_swiglu, w1, w2, num_sms):
+    def __init__(
+        self, group, tokens, hidden, experts, scaled_swiglu, w1, w2, num_sms, *, situ=False
+    ):
         from transformer_engine.pytorch.cpp_extensions.gemm import general_grouped_gemm
 
         self.buffer = self.make_buffer(group, tokens, hidden, num_sms)
@@ -168,6 +170,7 @@ class DeepEPForward:
         self.scaled_swiglu = scaled_swiglu
         self.w1, self.w2 = w1, w2
         self.experts, self.num_sms = experts, num_sms
+        self.situ = situ
 
     @staticmethod
     def make_buffer(group, tokens, hidden, num_sms):

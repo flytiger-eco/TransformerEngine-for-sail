@@ -120,6 +120,54 @@ __device__ __forceinline__ float *sigmoid_table() {
 constexpr unsigned kSigmoidMin = 0x32c0u;
 constexpr unsigned kSigmoidMax = kSigmoidMin + 4095u;
 
+#if TRAIN_SITU_LUT
+// Rounded BF16 projections give exact indices, with no interpolation.
+// Keep both signs of 4*tanh(g/4)*sigmoid(g) and only positive 25*tanh(u/25).
+// In the tiny linear region, division by 25 and multiplication by 25
+// still round separately. For normal quotients the rounding pattern
+// repeats at every exponent. Keep one full mantissa interval for it.
+// Keep all inputs below 0x0300 verbatim to cover subnormal quotients.
+constexpr unsigned kUpTiny = 0x0300u;
+constexpr unsigned kUpBase = 0x3700u;
+constexpr unsigned kUpOffset = kUpBase - kUpTiny;
+constexpr unsigned kUpMax = kUpOffset + 4095u;
+
+__device__ __forceinline__ void fill_situ_table() {
+  float *table = sigmoid_table();
+  // Persistent CTAs reuse these values across all their tiles.
+#pragma unroll 1
+  for (unsigned i = threadIdx.x; i < 4096; i += blockDim.x) {
+    const float g = __uint_as_float((kSigmoidMin + i) << 16);
+    const unsigned up_bits = i < kUpTiny ? i : kUpOffset + i;
+    const float u = __uint_as_float(up_bits << 16);
+    const float a = 4.f * tanhf(g / 4.f);
+    table[i] = __fmul_rn(a, arithmetic_sigmoid(g));
+    table[4096 + i] = __fmul_rn(-a, arithmetic_sigmoid(-g));
+    table[8192 + i] = 25.f * tanhf(u / 25.f);
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ float situ_gate(float g) {
+  const unsigned bits = __float_as_uint(g) >> 16;
+  const unsigned mag = bits & 0x7fffu;
+  const unsigned slot = min(max(mag, kSigmoidMin), kSigmoidMax) - kSigmoidMin;
+  const float v = sigmoid_table()[slot + ((bits & 0x8000u) >> 3)];
+  // Below this range sigmoid rounds to 0.5 and tanh is linear in FP32.
+  const float y = mag < kSigmoidMin ? __fmul_rn(g, 0.5f) : v;
+  return mag > 0x7f80u ? g : y;
+}
+
+__device__ __forceinline__ float situ_up(float u) {
+  const unsigned bits = __float_as_uint(u);
+  const unsigned mag = (bits >> 16) & 0x7fffu;
+  const unsigned shift = mag >= kUpTiny && mag < kUpBase ? kUpBase - (mag & 0x7f80u) : 0u;
+  const unsigned slot = mag < kUpTiny ? mag : min(mag + shift, kUpMax) - kUpOffset;
+  const unsigned v = __float_as_uint(sigmoid_table()[8192 + slot]) - (shift << 16);
+  return mag > 0x7f80u ? u : __uint_as_float(v | (bits & 0x80000000u));
+}
+#endif
+
 __device__ __forceinline__ void fill_sigmoid_table() {
   // The table covers both signs. Its endpoints already round to 0.5
   // and 0 or 1 in arithmetic_sigmoid, including the scaled reciprocal tail.
@@ -185,9 +233,18 @@ struct ActivationEpilogue {
           gate_out[k] = gate[k];
           up_out[k] = up[k];
           const float g = static_cast<float>(gate[k]), u = static_cast<float>(up[k]);
+#if TRAIN_SITU_LUT
+          const float h = __fmul_rn(situ_gate(g), situ_up(u));
+#elif TRAIN_SITU
+          // SiTU-GLU with the two soft caps from Kimi K3. Round projections first.
+          const float a = 4.f * tanhf(g / 4.f);
+          const float b = 25.f * tanhf(u / 25.f);
+          const float h = __fmul_rn(__fmul_rn(a, training_sigmoid(g)), b);
+#else
           const float h = (TRAIN_FAST_FC1 && !live)
                               ? 0.f
                               : __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+#endif
           // Padding rows stay neutral for FC2/wgrad, matching the masked save path.
           // raw is only stored when requested; backward recomputes h from z otherwise.
           raw_out[k] = live ? h : 0.f;
@@ -437,12 +494,51 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
 
 #if TRAIN_ACTIVATION
 #if TRAIN_VECTOR_FC1
+#if TRAIN_SITU_LUT
+// Rounded BF16 inputs in the central interval index both tables directly.
+// Handle the rare scaled, saturated and non-finite values in the scalar path.
+using SituVector = cutlass::AlignedArray<B, 8>;
+__device__ __forceinline__ bool try_situ_vector(const SituVector &gate, const SituVector &up,
+                                                float prob, SituVector &y) {
+  unsigned outside = 0;
+  CUTLASS_PRAGMA_UNROLL
+  for (int j = 0; j < 8; ++j) {
+    const unsigned g = (__float_as_uint(static_cast<float>(gate[j])) >> 16) & 0x7fffu;
+    const unsigned u = (__float_as_uint(static_cast<float>(up[j])) >> 16) & 0x7fffu;
+    // Each index must fit in 12 bits. The low part of the up table is
+    // reserved for tiny inputs, so also reject u below kUpBase.
+    outside |= (g - kSigmoidMin) | (u - kUpOffset) | ((u - kUpBase) & 0x80000000u);
+  }
+  if (__builtin_expect(outside < 4096u, 1)) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const unsigned gb = __float_as_uint(static_cast<float>(gate[j])) >> 16;
+      const unsigned ub = __float_as_uint(static_cast<float>(up[j])) >> 16;
+      const unsigned gi = (gb & 0x7fffu) - kSigmoidMin + ((gb & 0x8000u) >> 3);
+      const unsigned ui = (ub & 0x7fffu) - kUpOffset;
+      const float g = sigmoid_table()[gi];
+      const float u = sigmoid_table()[8192 + ui];
+      const float h = __fmul_rn(g, __uint_as_float(__float_as_uint(u) | ((ub & 0x8000u) << 16)));
+      y[j] = B(__fmul_rn(h, prob));
+    }
+    return true;
+  }
+  // Padded rows already have the required +0 output. Check all three bit
+  // patterns so negative zero, NaNs and valid zero-weight routes stay exact.
+  const auto g = __builtin_bit_cast(uint4, gate);
+  const auto u = __builtin_bit_cast(uint4, up);
+  return (g.x | g.y | g.z | g.w | u.x | u.y | u.z | u.w | __float_as_uint(prob)) == 0;
+}
+#endif
+
 // A paired MMA tile contains the gate and up halves of the same 128 columns.
 // Stage its rounded accumulators so each warp writes contiguous BF16 vectors.
 __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p, int start,
                                                        int column, const B *stage) {
   using Vec = cutlass::AlignedArray<B, 8>;
   constexpr int width = TRAIN_N / 2;
+  // The paired tile reuses the drained MMA storage below the lookup tables.
+  static_assert(256 * kReturnStride * sizeof(B) <= Gemm::SharedStorageSize);
   for (int item = threadIdx.x; item < 256 * 16; item += 512) {
     const int local = item / 16, row = start + local;
     const int offset = item % 16 * 8, col = column * 128 + offset;
@@ -455,10 +551,21 @@ __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p
     Vec y{};
     if (!TRAIN_FC1_MASK || static_cast<const int64_t *>(p.route)[row] >= 0) {
       const float prob = p.prob[row];
+#if TRAIN_SITU_LUT
+      if (try_situ_vector(gate, up, prob, y)) {
+        *reinterpret_cast<Vec *>(static_cast<B *>(p.y) + int64_t(row) * width + col) = y;
+        continue;
+      }
+#endif
       CUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < 8; ++j) {
         const float g = static_cast<float>(gate[j]);
-        const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), static_cast<float>(up[j]));
+        const float u = static_cast<float>(up[j]);
+#if TRAIN_SITU_LUT
+        const float h = __fmul_rn(situ_gate(g), situ_up(u));
+#else
+        const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+#endif
         y[j] = B(__fmul_rn(h, prob));
       }
     }
@@ -861,10 +968,49 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     // Warm up a prefix using all CTAs, then overlap the remaining peer reads
     // with FC1 or dgrad2 on the rows that are already local. Dgrad2 has half
     // as many output tiles, so it uses more producers and a longer prefix.
-    constexpr int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
-    constexpr int prefix_divisor = NVTE_GG_TRANS_B ? 4 : 3;
+    int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
+    int prefix = p.tiles / (NVTE_GG_TRANS_B ? 4 : 3);
+    if constexpr (TRAIN_FANOUT && TRAIN_TOPK == 16 && TRAIN_K == 3584) {
+      // Each K3 route head fills later rows on this rank. Fewer peer reads
+      // remain after the prefix, so start projecting sooner with more CTAs.
+      if (ctas == 39 && p.peer[8] == nullptr && (p.capacity == 4096 || p.capacity == 8192)) {
+        if constexpr (!NVTE_GG_TRANS_B) {
+          // K3 dgrad2 has twelve column tiles per row block. For 4K, 32
+          // consumers cover 24 and 40 blocks in 9 and 15 full waves. For 8K,
+          // 31 consumers cover 31 and 67 blocks in 12 and 26 waves.
+          const bool small = p.capacity == 4096;
+          const int first = small ? 24 : 31;
+          const int middle = small ? 64 : 98;
+          const int producers = small ? 7 : 8;
+          if (p.tiles >= middle) {
+            // The low byte counts the first batch. Producers need no wait
+            // before pulling the next batch since fanout only writes forward.
+            constexpr int unit = 1 << 8;
+            pull_rows(p, cta, ctas, 0, first);
+            if (!threadIdx.x) atomicAdd(p.ready, 1);
+            if (cta < producers) {
+              pull_rows(p, cta, producers, first, middle);
+              if (!threadIdx.x) atomicAdd(p.ready, unit);
+              pull_rows(p, cta, producers, middle, p.tiles);
+            } else {
+              if (!threadIdx.x) wait_first_batch(p.ready, ctas);
+              __syncthreads();
+              project_rows(p, cta - producers, ctas - producers, 0, first, smem);
+              if (!threadIdx.x) fused_moe::wait_epoch(p.ready, ctas + producers * unit);
+              __syncthreads();
+              project_rows(p, cta - producers, ctas - producers, first, middle, smem);
+            }
+            grid_barrier(p.ready + 1);
+            project_rows(p, cta, ctas, middle, p.tiles, smem);
+            return;
+          }
+        }
+        copy_ctas = NVTE_GG_TRANS_B ? 4 : 6;
+        prefix = p.tiles * (NVTE_GG_TRANS_B ? 15 : 23) / 100;
+      }
+    }
     const int producers = min(copy_ctas, ctas - 1);
-    const int first_tiles = producers ? max(1, p.tiles / prefix_divisor) : p.tiles;
+    const int first_tiles = producers ? max(1, prefix) : p.tiles;
     pull_rows(p, cta, ctas, 0, first_tiles);
     grid_barrier(p.ready);
     if (cta < producers)
@@ -890,7 +1036,9 @@ extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainAr
 #else
 extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainArgs p) {
   extern __shared__ char smem[];
-#if TRAIN_FAST_FC1
+#if TRAIN_SITU_LUT
+  fill_situ_table();
+#elif TRAIN_FAST_FC1
   fill_sigmoid_table();
 #endif
   if constexpr (TRAIN_PULL) {

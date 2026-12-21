@@ -13,11 +13,36 @@ mkdir -p "$out/deepep"
 "$scratch/head-venv/bin/python" -m pip install --only-binary=:all: 'matplotlib>=3.7,<4'
 while read -r world file call name extra; do
     [[ -z "$world" || "$world" == \#* ]] && continue
-    [[ "$world" =~ ^[1-8]$ && "$file" =~ ^[a-zA-Z0-9_-]+\.tags$ && -n "$call" && "$name" =~ ^[a-zA-Z0-9_.-]+$ && -z "$extra" ]] || exit 2
+    [[ "$world" =~ ^[1-8]$ && -n "$call" && "$name" =~ ^[a-zA-Z0-9_.-]+$ && -z "$extra" ]] || exit 2
+    launch=(-m torch.distributed.run --standalone --nproc-per-node="$world")
+    if [[ "$file" == synthetic-swiglu || "$file" == synthetic-situglu ]]; then
+        [[ "$world" == 8 && "$call" == kimi-k3-ep8-random-8192-s73 ]] || exit 2
+        activation=${file#synthetic-}
+        control=base
+        if [[ "$activation" == situglu ]]; then
+            # A wheel predating the activation argument can only run SwiGLU.
+            control=$("$scratch/base-venv/bin/python" -c '
+import inspect
+from transformer_engine.pytorch import bf16_mega_moe
+print("base" if "activation" in inspect.signature(bf16_mega_moe).parameters else "arithmetic")')
+        fi
+        echo "$name $world $call $activation $control" >> "$out/cases.txt"
+        k3=("$source_dir/qa/L0_pytorch_mega_moe_rtc/replay_k3.py" "$out" "$name" "$call"
+            --activation "$activation" --control "$control")
+        # Bracket the two head/DeepEP sweeps with the actual merge-base wheel.
+        if [[ "$control" == base ]]; then
+            "$scratch/base-venv/bin/python" "${launch[@]}" "${k3[@]}" --base-sweep 0
+        fi
+        "$scratch/head-venv/bin/python" "${launch[@]}" "${k3[@]}"
+        if [[ "$control" == base ]]; then
+            "$scratch/base-venv/bin/python" "${launch[@]}" "${k3[@]}" --base-sweep 1
+        fi
+        continue
+    fi
+    [[ "$file" =~ ^[a-zA-Z0-9_-]+\.tags$ ]] || exit 2
     log="$source_dir/qa/L0_pytorch_mega_moe_rtc/tags/$file"
     if [[ ! -f "$log" ]]; then log="${MEGA_MOE_CI_CAPTURES:-/mnt/wl_nas/te-ci/mega-moe/captures}/$file"; fi
     echo "$name $world $call" >> "$out/cases.txt"
-    launch=(-m torch.distributed.run --standalone --nproc-per-node="$world")
     for sweep in 0 1; do
         flags=()
         if (( sweep == 0 )); then flags+=(--profile-stages); fi

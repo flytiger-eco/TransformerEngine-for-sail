@@ -3,3 +3,6 @@
 8 dpskv41-megamoe-ep8.tags 20261126-155637-u109-megamoe-r1_reindex-s2048-SDDP/0/74/0.1.2.3.4.5.6.7/0 DeepSeek-V4.1-call-0
 8 dpskv41-megamoe-ep8.tags 20261126-155637-u109-megamoe-r1_reindex-s2048-SDDP/0/74/0.1.2.3.4.5.6.7/1 DeepSeek-V4.1-call-1
 8 qwen35b-a3b-megamoe-ep8.tags 20261126-165739-capture-U0Ro/0/79/0.1.2.3.4.5.6.7/3 Qwen35B-A3B-call-3
+# Shared K3 inputs, 8192 tokens per rank, 896 experts, top-16, seed 73.
+8 synthetic-swiglu kimi-k3-ep8-random-8192-s73 Kimi-K3-SwiGLU-random-8K
+8 synthetic-situglu kimi-k3-ep8-random-8192-s73 Kimi-K3-SiTU-random-8K

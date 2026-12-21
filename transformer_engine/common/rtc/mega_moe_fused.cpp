@@ -7,6 +7,7 @@
 #include <set>
 
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
+#include "../util/cuda_runtime.h"
 #include "../util/rtc.h"
 #include "mega_moe.h"
 #include "mega_moe_fused_args.h"
@@ -112,7 +113,14 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   // The table indexes rounded BF16 gates, independent of FC1 dimensions and EP size.
   // Only the general epilogue also saves the unweighted FP32 activation.
   const bool fast_fc1 = activation && p.raw == nullptr;
-  const bool vector_fc1 = fast_fc1 && p.k == 5120 && p.n == 4608;
+  // The K3 SiTU epilogue uses 192 KiB of GEMM storage and 48 KiB of tables.
+  // Keep the arithmetic path for smaller devices, raw saves and A/B tests.
+  constexpr int situ_smem = 196608 + 12288 * sizeof(float);
+  const bool situ_lut = fast_fc1 && p.situ && p.k == 3584 && p.n == 6144 &&
+                        cuda::max_shared_memory_per_block_optin() >= situ_smem &&
+                        partition_sms("NVTE_MOE_SITU_FC1_LUT", 1, 0, 1);
+  const bool vector_fc1 = (fast_fc1 && !p.situ && p.k == 5120 && p.n == 4608) ||
+                          (situ_lut && partition_sms("NVTE_MOE_K3_VECTOR_FC1", 1, 0, 1));
   // The fused training backend requires 224 KiB of opt-in shared memory.
   const int sms = cuda::sm_count();
   // Unused peer slots are zero. Slot 8 distinguishes EP8 from EP16.
@@ -124,13 +132,15 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
   const bool half_scatter = split_scatter && transpose;
   const bool narrow_scatter = split_scatter && !transpose;
   // Dgrad uses 144 KiB of GEMM scratch alongside the previous 68 KiB result.
-  const int smem = narrow_scatter ? 217088 : 196608 + (fast_fc1 ? 8192 * sizeof(float) : 0);
-  const auto label =
-      concat_strings(name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
-                     p.links ? "_fanout" : "", activation ? "_activation" : "",
-                     fast_fc1 ? "_fast_table" : "", fast_fc1 && p.mask_padding ? "_mask" : "",
-                     vector_fc1 ? "_vec8" : "", half_scatter ? "_m128" : "",
-                     narrow_scatter ? "_n128" : "", full_suffix ? "_full_suffix" : "");
+  const int smem = situ_lut
+                       ? situ_smem
+                       : (narrow_scatter ? 217088 : 196608 + (fast_fc1 ? 8192 * sizeof(float) : 0));
+  const auto label = concat_strings(
+      name, "_k", p.k, "_n", p.n, "_topk", p.topk, scatter_only ? "_direct" : "",
+      p.links ? "_fanout" : "", activation ? "_activation" : "", fast_fc1 ? "_fast_table" : "",
+      fast_fc1 && p.mask_padding ? "_mask" : "", vector_fc1 ? "_vec8" : "", p.situ ? "_situ" : "",
+      situ_lut ? "_lut" : "", half_scatter ? "_m128" : "", narrow_scatter ? "_n128" : "",
+      full_suffix ? "_full_suffix" : "");
   static std::mutex mutex;
   static std::set<std::pair<int, std::string>> configured;
   {
@@ -146,6 +156,8 @@ void mega_moe_train_linear(const MegaMoETrainArgs &p, bool pull, bool transpose,
            concat_strings("-DTRAIN_FANOUT=", static_cast<int>(p.links != nullptr)),
            concat_strings("-DTRAIN_ACTIVATION=", static_cast<int>(activation)),
            concat_strings("-DTRAIN_FAST_FC1=", static_cast<int>(fast_fc1)),
+           concat_strings("-DTRAIN_SITU=", p.situ),
+           concat_strings("-DTRAIN_SITU_LUT=", static_cast<int>(situ_lut)),
            concat_strings("-DTRAIN_VECTOR_FC1=", static_cast<int>(vector_fc1)),
            concat_strings("-DTRAIN_FC1_MASK=", static_cast<int>(fast_fc1 && p.mask_padding)),
            concat_strings("-DTRAIN_SCATTER_ONLY=", static_cast<int>(scatter_only)),

@@ -126,8 +126,15 @@ def check_admission(rank, device):
     from torch._subclasses.fake_tensor import FakeTensorMode
     import transformer_engine.pytorch as te
     from transformer_engine.pytorch import _mega_moe_peer as peer
+    from transformer_engine.pytorch._mega_moe_train_route import prepare
 
     group = dist.group.WORLD
+    # The link encoding is part of the cross-rank route payload.
+    with patch.dict(os.environ, NVTE_MOE_K3_FANOUT=str(rank % 2)):
+        inputs = torch.empty((2048, 3584), dtype=torch.bfloat16, device=device)
+        routes = torch.zeros((2048, 16), dtype=torch.int32, device=device)
+        with pytest.raises(ValueError, match="NVTE_MOE_K3_FANOUT"):
+            prepare(inputs, routes, routes.float(), 112, 3072, True, group, situ=True)
     x, ids, probs = make_case(8, rank, 71, device)
     w1, w2 = make_weights(512, 256, 2, device, 73)
     fp16 = rank == 0
@@ -144,6 +151,13 @@ def check_admission(rank, device):
         )
     with torch.set_grad_enabled(rank != 0), pytest.raises(ValueError, match="grad mode"):
         te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
+    for grad in (False, True):
+        with torch.set_grad_enabled(grad), pytest.raises(ValueError, match="activation must match"):
+            te.bf16_mega_moe(
+                x, ids, probs, w1, w2, ep_group=group, activation="situglu" if rank else "swiglu"
+            )
+    with pytest.raises(NotImplementedError, match="EP8 training"):
+        te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group, activation="situglu")
     with FakeTensorMode() as mode:
         out = te.bf16_mega_moe(
             mode.from_tensor(x),
@@ -378,8 +392,20 @@ def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
     real_fc1, reference_activation = train.tex._mega_moe_train_fc1, train._save_activation
 
     def old_fc1(
-        a, w, route, expert, peers, rank, capacity, prob, topk=8, links=None, mask_padding=False
+        a,
+        w,
+        route,
+        expert,
+        peers,
+        rank,
+        capacity,
+        prob,
+        topk=8,
+        links=None,
+        mask_padding=False,
+        situ=False,
     ):
+        assert not situ
         z = train.tex._mega_moe_train_linear(
             a, w, route, expert, peers, rank, capacity, True, True, topk=topk, links=links
         )

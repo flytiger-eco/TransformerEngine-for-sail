@@ -211,7 +211,8 @@ static rtc::MegaMoETrainArgs train_args(const Tensor &a, const Weights &w, const
                                        int capacity, bool pull, bool transpose,
                                        bool scatter_only, int topk,
                                        const std::optional<Tensor> &links) {
-  TORCH_CHECK(topk == 6 || topk == 8, "Unsupported MegaMoE training top-k");
+  TORCH_CHECK(topk == 6 || topk == 8 || (topk == 16 && peers.size() == 8 && w.size() == 112),
+              "Unsupported MegaMoE training top-k");
   TORCH_CHECK(!scatter_only || !pull, "Scatter-only mode needs a return operation");
   TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.dim() == 2 &&
                   a.scalar_type() == at::kBFloat16 && !w.empty() &&
@@ -327,10 +328,12 @@ static std::tuple<Tensor, Weights> train_dgrad(const Tensor &a, const Weights &w
 }
 
 // FC1 pull with the activation computed inside the paired-B epilogue.
-static std::tuple<Tensor, Tensor, Tensor> train_fc1(
-    const Tensor &a, const Weights &w, const Tensor &route, const Tensor &expert,
-    const Weights &peers, int rank, int capacity, const Tensor &prob, int topk,
-    const std::optional<Tensor> &links, bool mask_padding, bool save_raw) {
+static std::tuple<Tensor, Tensor, Tensor> train_fc1(const Tensor &a, const Weights &w,
+                                                    const Tensor &route, const Tensor &expert,
+                                                    const Weights &peers, int rank, int capacity,
+                                                    const Tensor &prob, int topk,
+                                                    const std::optional<Tensor> &links,
+                                                    bool mask_padding, bool save_raw, bool situ) {
   auto p = train_args(a, w, route, expert, peers, rank, capacity, true, true, false, topk, links);
   TORCH_CHECK(prob.device() == a.device() && prob.scalar_type() == at::kFloat &&
                   prob.is_contiguous() && prob.dim() == 1 && prob.numel() == a.size(0),
@@ -352,6 +355,7 @@ static std::tuple<Tensor, Tensor, Tensor> train_fc1(
   p.raw = save_raw ? raw.data_ptr<float>() : nullptr;
   p.y = y.data_ptr();
   p.mask_padding = mask_padding ? 1 : 0;
+  p.situ = situ ? 1 : 0;
   p.ready = flags.data_ptr<int>();
   rtc::mega_moe_train_linear(p, true, true, at::cuda::getCurrentCUDAStream());
   return {z, raw, y};
@@ -363,7 +367,7 @@ void init_mega_moe_fused_bindings(pybind11::module &m) {
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("prob"),
         pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
         pybind11::arg("mask_padding") = false, pybind11::arg("save_raw") = false,
-        pybind11::call_guard<pybind11::gil_scoped_release>());
+        pybind11::arg("situ") = false, pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_mega_moe_train_dgrad", &train_dgrad, pybind11::arg("a"), pybind11::arg("w"),
         pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("topk"),

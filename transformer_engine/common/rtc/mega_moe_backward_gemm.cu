@@ -146,11 +146,16 @@ __device__ __forceinline__ void dense_wgrad(const Args &p, char *smem) {
 #if NVTE_MOE_DIRECT_WGRAD
 __device__ void direct_wgrad(const Args &p, char *smem) {
   constexpr int m = NVTE_MOE_WEIGHT_ROWS, n = NVTE_MOE_COMMON_N;
-  static_assert((m == 1024 && n == 2048) || (m == 2048 && n == 512));
+  constexpr bool k3 = (m == 6144 && n == 3584) || (m == 3584 && n == 3072);
+  static_assert(k3 || (m == 1024 && n == 2048) || (m == 2048 && n == 512));
   // Both projections have complete output tiles. K is the live reduction
   // length and can differ between successive tasks on the same CTA.
   constexpr int cols = n / 256;
   constexpr int tiles = (m / 256) * cols;
+  // Stripe each K3 projection over a whole number of row bands. Adjacent
+  // CTAs reuse the same input columns. Qwen retains row-major traversal.
+  constexpr int band = k3 ? (m == 6144 ? 8 : 7) : 1;
+  static_assert((m / 256) % band == 0);
   auto fetch = [&](int task) {
     const int g = task / tiles;
     const int begin = min(max(0, p.offsets[g]), p.rows);
@@ -160,12 +165,16 @@ __device__ void direct_wgrad(const Args &p, char *smem) {
         reinterpret_cast<uint64_t>(p.a) + static_cast<int64_t>(begin) * m * sizeof(Element);
     const auto b =
         reinterpret_cast<uint64_t>(p.b) + static_cast<int64_t>(begin) * n * sizeof(Element);
-    return RaggedGemm::OutputTile{
-        a, b, reinterpret_cast<uint64_t>(p.expert[g]), task % cols, task % tiles / cols, k};
+    const int local = task % tiles;
+    const int row = local / (band * cols) * band + local % band;
+    const int col = local / band % cols;
+    return RaggedGemm::OutputTile{a, b, reinterpret_cast<uint64_t>(p.expert[g]), col, row, k};
   };
-  if constexpr (n == 2048) {
+  if constexpr (k3 || n == 2048) {
+    // The last pointer window of a 112-expert owner has only 16 entries.
+    const int groups = k3 ? p.groups : Args::kMaxExperts;
     RaggedGemm::run_stream<m, n>(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x),
-                                 Args::kMaxExperts * tiles, fetch, smem);
+                                 groups * tiles, fetch, smem);
   } else {
     for (int task = blockIdx.x; task < Args::kMaxExperts * tiles; task += gridDim.x) {
       const auto t = fetch(task);
