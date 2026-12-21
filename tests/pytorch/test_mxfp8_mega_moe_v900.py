@@ -282,29 +282,64 @@ def test_v900_mx_weight_list_guards():
             tex._v900_mxfp8_multi_quantize(invalid)
 
 
+@torch.no_grad()
+def test_v900_mx_swiglu_quantize():
+    """Compare row/column E4M3 and E8M0 bytes, including empty experts and clipping."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch._mega_moe_mx_two_stage import _fused_activation
+    from transformer_engine.pytorch._mega_moe_train import _save_activation
+
+    with torch.cuda.device(int(os.getenv("LOCAL_RANK", "0"))):
+        torch.manual_seed(1337)
+        sizes = [256, 512, 0, 512, 1024, 0]
+        splits = torch.tensor(sizes, device="cuda")
+        offsets = F.pad(splits.cumsum(0), (1, 0)).int()
+        tiles = torch.tensor(
+            [i for i, m in enumerate(sizes) for _ in range(m // 256)],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        z = torch.randn(sum(sizes), 4608, dtype=torch.bfloat16, device="cuda") * 6.0
+        p = torch.rand(sum(sizes), device="cuda")
+        p[:32] = 0.0
+        z[32:64] = 0.0
+        z[64:96] = 10.0
+        z[96:128] = -10.0
+        y = z.new_empty((sum(sizes), 2304))
+        _save_activation(z, p, None, y, clamp_value=10.0)
+        expected = tex._v900_mxfp8_quantize_transpose(y, splits)
+        actual = _fused_activation(z, p, tiles, offsets)
+        for a, b in zip(actual, expected, strict=True):
+            assert torch.equal(a, b)
+
+
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-def test_v900_mx_source_ep8(monkeypatch, ep8_group):
+@pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 24576, 32768])
+def test_v900_mx_source_ep8(monkeypatch, ep8_group, tokens):
     """Verify six local experts, FP32 wgrad and collective source-layout fallback."""
     rank, device = ep8_group
     torch.manual_seed(410 + rank)
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
     monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
-    local = 6
+    local, width = 6, 2304
+    monkeypatch.setenv("NVTE_V900_MOE_PREFETCH", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_WARP_COL", "1")
+    monkeypatch.setenv("NVTE_V900_EARLY_COLUMN", "1")
 
     def sample(m, n):
         return torch.randn(m, n, dtype=torch.bfloat16, device=device)
 
-    x = sample(4096, 5120).requires_grad_()
-    dy = sample(4096, 5120)
-    ids = torch.rand(4096, 48, device=device).topk(6).indices.int()
-    probs = torch.rand(4096, 6, device=device).softmax(-1).requires_grad_()
+    x = sample(tokens, 5120).requires_grad_()
+    dy = sample(tokens, 5120)
+    ids = torch.rand(tokens, 48, device=device).topk(6).indices.int()
+    probs = torch.rand(tokens, 6, device=device).softmax(-1).requires_grad_()
     weights = [
         torch.nn.Parameter(0.012 * sample(n, k))
-        for n, k in [(4608, 5120), (5120, 2304)]
+        for n, k in [(2 * width, 5120), (5120, width)]
         for _ in range(local)
     ]
 
-    def step(enabled, source, expected):
+    def step(enabled, source, expected, cache=None):
         monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
         monkeypatch.setenv("NVTE_MOE_MX_SOURCE", "1" if source else "0")
         for w in weights:
@@ -318,6 +353,7 @@ def test_v900_mx_source_ep8(monkeypatch, ep8_group):
             probs,
             weights[:local],
             weights[local:],
+            weight_cache=cache,
             ep_group=dist.group.WORLD,
             clamp_value=10.0,
         )
@@ -326,8 +362,57 @@ def test_v900_mx_source_ep8(monkeypatch, ep8_group):
         assert all(w.grad_added_to_main_grad for w in weights)
         return (y.detach(), x.grad, probs.grad, *(w.main_grad for w in weights))
 
+    # Keep the original wire format as the oracle even when the fast path is enabled.
+    monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", "512")
+    monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "0")
     ref = step(False, False, "_MXTrainBackward")
-    got = step(True, True, "MXSourceTrainBackward")
+    monkeypatch.setenv("NVTE_V900_MOE_OPTIMIZED", "0")
+    baseline = step(True, True, "MXSourceTrainBackward")
+    monkeypatch.setenv("NVTE_V900_MOE_OPTIMIZED", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", "160")
+    monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "1")
+    cache = {}
+    from transformer_engine.pytorch import _mega_moe_mx_two_stage as stage
+
+    with patch.object(stage, "launch", wraps=stage.launch) as launch:
+        got = step(True, True, "MXSourceTrainBackward", cache)
+    calls = launch.call_args_list
+    assert sum(c.args[0] == "mx_swiglu_quantize" for c in calls) == 1
+    assert sum(c.args[0] == "mx_pack_dy_warp" for c in calls) == 2
+    assert all(torch.equal(a, b) for a, b in zip(got, baseline, strict=True))
+    names = [c.args[0] for c in calls]
+    assert names.count("mx_pull_slots") == names.count("mx_pull_links") == 1
+    assert names.count("nvte_mega_moe_fwd_pull_mx_160_unique") == 1
+    assert names.count("nvte_mega_moe_dgrad_pull_160_unique") == 1
+    del baseline, calls, launch
+
+    if tokens == 4096:
+        # A disagreement must keep source MXFP8, changing only the scale stride.
+        # The owner can independently disable its local copy list.
+        for layout, dedup, suffix in [
+            ("160", False, "_160"),
+            ("256", True, "_256_unique"),
+            ("256", False, "_256"),
+            ("512", True, "_unique"),
+            ("256" if rank == 7 else "160", rank != 7, "" if rank == 7 else "_unique"),
+        ]:
+            monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", layout)
+            monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "1" if dedup else "0")
+            with patch.object(stage, "launch", wraps=stage.launch) as launch:
+                alt = step(True, True, "MXSourceTrainBackward", cache)
+            names = [c.args[0] for c in launch.call_args_list]
+            assert names.count("mx_pull_slots") == names.count("mx_pull_links") == int(dedup)
+            assert "nvte_mega_moe_fwd_pull_mx" + suffix in names
+            assert "nvte_mega_moe_dgrad_pull" + suffix in names
+            assert all(torch.equal(a, b) for a, b in zip(alt, got, strict=True))
+            del alt, launch
+        monkeypatch.setenv("NVTE_V900_MOE_SCALE_BYTES", "160")
+        monkeypatch.setenv("NVTE_V900_MOE_DEDUP", "1")
+    assert set(cache) == {"fc1", "fc2"}
+    first = cache.copy()
+    again = step(True, True, "MXSourceTrainBackward", cache)
+    assert all(cache[k] is first[k] for k in first)
+    assert all(torch.equal(a, b) for a, b in zip(got, again, strict=True))
     # One disagreeing rank must make every owner use ordinary RTC.
     fallback = step(True, rank != 7, "_MXTrainBackward")
     for i, (actual, expected, ordinary) in enumerate(zip(got, ref, fallback, strict=True)):
@@ -337,3 +422,19 @@ def test_v900_mx_source_ep8(monkeypatch, ep8_group):
         else:
             error = (actual - expected).norm() / expected.norm().clamp_min(1e-30)
             assert error < 1e-3, (i, error.item())
+
+    # A normal in-place edit invalidates just the affected projection.
+    with torch.no_grad():
+        weights[0].mul_(0.5)
+    updated = step(True, True, "MXSourceTrainBackward", cache)
+    assert cache["fc1"] is not first["fc1"] and cache["fc2"] is first["fc2"]
+    fresh = step(True, True, "MXSourceTrainBackward")
+    assert all(torch.equal(a, b) for a, b in zip(updated, fresh, strict=True))
+    # Refresh the entire window after an optimizer write through a separate view.
+    cache.clear()
+    with torch.no_grad():
+        weights[local].detach().mul_(0.5)
+    updated = step(True, True, "MXSourceTrainBackward", cache)
+    assert cache["fc2"] is not first["fc2"]
+    fresh = step(True, True, "MXSourceTrainBackward")
+    assert all(torch.equal(a, b) for a, b in zip(updated, fresh, strict=True))

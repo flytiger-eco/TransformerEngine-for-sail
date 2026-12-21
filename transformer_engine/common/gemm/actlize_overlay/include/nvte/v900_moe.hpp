@@ -84,9 +84,10 @@ __device__ __forceinline__ int physical(int i, int rows) {
 #define ENTRY(name)                                                 \
   extern "C" __global__ __launch_bounds__(288, 1) void name(Args a, \
                                                             const __grid_constant__ Maps maps)
-// Stage dY directly into the peer-visible region; unpacked scale order
-// lets the receiver fetch 160 E8M0 scales as one aligned 512-byte warp load.
-// The value and padded scale regions fit inside the original BF16 source slot.
+// Both X and dY use the same source representation. In the tight
+// layout keep 128-byte vectors aligned, then append the remaining 32 bytes
+// per token as a separate plane inside the existing symmetric allocation.
+template <int ScaleBytes>
 __device__ __forceinline__ void source_mx(const Args& a) {
   int cap = a.cap;
   auto* values = reinterpret_cast<const uint4*>(a.input);
@@ -97,14 +98,24 @@ __device__ __forceinline__ void source_mx(const Args& a) {
     Byte exp;
     U q = encode8(values[i], exp);
     data[i] = q;
-    if ((i & 3) == 0) scales[(i / (H / 8)) * 512 + (i % (H / 8)) / 4] = exp;
+    if ((i & 3) == 0) {
+      const int row = i / (H / 8), col = (i % (H / 8)) / 4;
+      if constexpr (ScaleBytes == 160) {
+        scales[col < 128 ? row * 128 + col : cap * 128 + row * 32 + col - 128] = exp;
+      } else {
+        scales[row * ScaleBytes + col] = exp;
+      }
+    }
   }
   flush();
 }
 
-ENTRY(mx_source_x) { source_mx(a); }
-ENTRY(mx_source_dy) { source_mx(a); }
-
+ENTRY(mx_source_x) { source_mx<512>(a); }
+ENTRY(mx_source_dy) { source_mx<512>(a); }
+ENTRY(mx_source_x_256) { source_mx<256>(a); }
+ENTRY(mx_source_dy_256) { source_mx<256>(a); }
+ENTRY(mx_source_x_160) { source_mx<160>(a); }
+ENTRY(mx_source_dy_160) { source_mx<160>(a); }
 // The arithmetic warps store into one logical N-wide output. Only the
 // TMA producer addresses a row of the stacked expert weights and scales.
 __device__ __forceinline__ int weight_column(const Args& a, int m, int n, int width) {
@@ -112,10 +123,51 @@ __device__ __forceinline__ int weight_column(const Args& a, int m, int n, int wi
   return n + reinterpret_cast<const int*>(a.tiles)[m / 256] * width;
 }
 
-// Each dispatch warp reads one source token per owner row. The source
-// uses the warp-striped TIRx layout for X, and rowwise MXFP8 plus a
-// 512-byte scale panel for dY. Mask padded routes before publishing.
-template <bool Back, bool Warp>
+// Invert the owner-local route. Each (peer, source slot) occurs at
+// most once here, including when several slots name the same expert.
+// Store the pull order, not the expert-major row number.
+ENTRY(mx_pull_slots) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= a.rows) return;
+  const int r = physical(i, a.rows);
+  const int64_t key = reinterpret_cast<const int64_t*>(a.route)[r];
+  if (key >= 0) {
+    const unsigned slot = static_cast<unsigned>(key);
+    reinterpret_cast<int*>(a.out)[(key >> 32) * a.cap * 6 + slot] = i;
+  } else {
+    reinterpret_cast<int*>(a.data)[r] = 0;
+  }
+}
+
+// Pick the earliest ready panel as the sole producer for this source token.
+// It writes all copies before publishing the batch ready counter. Other
+// panels can depend on earlier producers but never on a later panel.
+ENTRY(mx_pull_links) {
+  const int token = blockIdx.x * blockDim.x + threadIdx.x;
+  if (token >= 8 * a.cap) return;
+  const int* slots = reinterpret_cast<const int*>(a.input) + token * 6;
+  int* links = reinterpret_cast<int*>(a.out);
+  int order[6], first = 0x7fffffff;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const int position = slots[i];
+    order[i] = position;
+    if (position >= 0) first = min(position, first);
+  }
+  if (first == 0x7fffffff) return;
+  int next = 0;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    if (order[i] >= 0 && order[i] != first) {
+      const int r = physical(order[i], a.rows);
+      links[r] = ~next;
+      next = r + 1;
+    }
+  }
+  links[physical(first, a.rows)] = next;
+}
+
+template <bool Back, bool Warp, int ScaleBytes = 512, bool Dedup = false>
 __device__ __forceinline__ void transfer_fast(const Args& a, int start, int n, int worker,
                                               int workers) {
   if constexpr (Back) {
@@ -128,30 +180,57 @@ __device__ __forceinline__ void transfer_fast(const Args& a, int start, int n, i
     const int panels = n / 256;
     for (int j = wid; j < n; j += total) {
       int row = physical(start + j % panels * 256 + j / panels, a.rows);
-      int64_t key = route[row];
-      int peer = key < 0 ? static_cast<int>(a.rank) : static_cast<int>(key >> 32);
-      int token = key < 0 ? 0 : static_cast<int>(static_cast<unsigned>(key) / 6);
+      const auto* links = reinterpret_cast<const int*>(a.input);
+      int next = Dedup ? links[row] : 0;
+      if (next < 0) continue;
+      const int64_t key = route[row];
+      const int peer = key < 0 ? static_cast<int>(a.rank) : static_cast<int>(key >> 32);
+      const int token = key < 0 ? 0 : static_cast<int>(static_cast<unsigned>(key) / 6);
       const Byte* src = reinterpret_cast<const Byte*>(a.peers[peer]);
-      auto* from = src + token * H;
-      auto* from_sf = src + static_cast<int>(a.cap) * H + token * 512;
-      uint4 q[10], sc;
-      if (peer == static_cast<int>(a.rank)) {
-        sc = __ppu_global_ldcg_bulk_b32x4(from_sf);
+      const Byte* from = src + token * H;
+      const Byte* scales = src + static_cast<int>(a.cap) * H;
+      const Byte* from_sf = scales + token * (ScaleBytes == 160 ? 128 : ScaleBytes);
+      const bool local = peer == static_cast<int>(a.rank);
+      uint4 q[10];
+      unsigned lo, hi = 0;
+      if constexpr (ScaleBytes == 160) {
+        lo = reinterpret_cast<const volatile unsigned*>(from_sf)[lane];
+        if (lane < 8) {
+          const Byte* tail = scales + a.cap * 128 + token * 32;
+          hi = reinterpret_cast<const volatile unsigned*>(tail)[lane];
+        }
+        __syncwarp();
+      } else if constexpr (ScaleBytes == 256) {
+        const uint2 sc =
+            local ? __ppu_global_ldcg_bulk_b32x2(from_sf) : __ppu_remote_load_bulk_b32x2(from_sf);
+        lo = sc.x;
+        hi = sc.y;
+      } else {
+        const uint4 sc =
+            local ? __ppu_global_ldcg_bulk_b32x4(from_sf) : __ppu_remote_load_bulk_b32x4(from_sf);
+        lo = sc.x;
+        hi = sc.y;
+      }
+      if (local) {
 #pragma unroll
         for (int t = 0; t < 10; t++) q[t] = __ppu_global_ldcg_bulk_b32x4(from + t * 512);
       } else {
-        sc = __ppu_remote_load_bulk_b32x4(from_sf);
 #pragma unroll
         for (int t = 0; t < 10; t++) q[t] = __ppu_remote_load_bulk_b32x4(from + t * 512);
       }
+      for (;;) {
 #pragma unroll
-      for (int t = 0; t < 10; t++) {
-        auto val = key < 0 ? make_uint4(0, 0, 0, 0) : q[t];
-        __ppu_global_store_bulk_volatile_b32x4(reinterpret_cast<Byte*>(dst) + row * H + t * 512,
-                                               val);
+        for (int t = 0; t < 10; t++) {
+          auto val = key < 0 ? make_uint4(0, 0, 0, 0) : q[t];
+          __ppu_global_store_bulk_volatile_b32x4(reinterpret_cast<Byte*>(dst) + row * H + t * 512,
+                                                 val);
+        }
+        sf[scale_off(row, lane * 128, H) / 4] = key < 0 ? 0 : lo;
+        if (lane < 8) sf[scale_off(row, (lane + 32) * 128, H) / 4] = key < 0 ? 0 : hi;
+        if (!Dedup || !next) break;
+        row = next - 1;
+        next = ~links[row];
       }
-      sf[scale_off(row, lane * 128, H) / 4] = key < 0 ? 0 : sc.x;
-      if (lane < 8) sf[scale_off(row, (lane + 32) * 128, H) / 4] = key < 0 ? 0 : sc.y;
     }
     return;
   }
@@ -259,7 +338,7 @@ ENTRY(mx_prep_x) { transfer_fast<false, false>(a, 0, a.prefix, blockIdx.x, gridD
 // warps publish disjoint input slices, one monotone counter per 2048 rows.
 // Only the TMA leader waits for the next slice. The existing full barriers
 // communicate TMA completion to the math warps. No grid-wide barrier per tile.
-template <bool Back, bool SourceMX = Back>
+template <bool Back, bool SourceMX = Back, int ScaleBytes = 512, bool Dedup = false>
 __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem) {
   constexpr int N = Back ? I : 2 * I;
   const int rows = static_cast<int>(a.rows), pre = static_cast<int>(a.prefix),
@@ -271,7 +350,7 @@ __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem
     const int count = gridDim.x * pw;
     const int wid = blockIdx.x * pw + static_cast<int>(threadIdx.x / 32) - 9;
     for (int row = pre, g = 0; row < rows; row += batch, ++g) {
-      transfer_fast<SourceMX, true>(a, row, min(batch, rows - row), wid, count);
+      transfer_fast<SourceMX, true, ScaleBytes, Dedup>(a, row, min(batch, rows - row), wid, count);
       __threadfence_system();
       flush();
       __syncwarp();
@@ -317,6 +396,32 @@ __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem
 PIPE_ENTRY(nvte_mega_moe_fwd_pull, false)
 PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx, false, true)
 PIPE_ENTRY(nvte_mega_moe_dgrad_pull, true)
+
+ENTRY(mx_prep_dy_unique) {
+  transfer_fast<true, false, 512, true>(a, 0, a.prefix, blockIdx.x, gridDim.x);
+}
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx_unique, false, true, 512, true)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull_unique, true, true, 512, true)
+ENTRY(mx_prep_dy_160) {
+  transfer_fast<true, false, 160, false>(a, 0, a.prefix, blockIdx.x, gridDim.x);
+}
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx_160, false, true, 160, false)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull_160, true, true, 160, false)
+ENTRY(mx_prep_dy_256) {
+  transfer_fast<true, false, 256, false>(a, 0, a.prefix, blockIdx.x, gridDim.x);
+}
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx_256, false, true, 256, false)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull_256, true, true, 256, false)
+ENTRY(mx_prep_dy_160_unique) {
+  transfer_fast<true, false, 160, true>(a, 0, a.prefix, blockIdx.x, gridDim.x);
+}
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx_160_unique, false, true, 160, true)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull_160_unique, true, true, 160, true)
+ENTRY(mx_prep_dy_256_unique) {
+  transfer_fast<true, false, 256, true>(a, 0, a.prefix, blockIdx.x, gridDim.x);
+}
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx_256_unique, false, true, 256, true)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull_256_unique, true, true, 256, true)
 
 // Convert [m,n] BF16 to K-major [n,m] MXFP8. Scale groups follow expert
 // order (not source-token order), always including exactly 32 owner rows.
@@ -376,3 +481,62 @@ ENTRY(mx_pack_dy_col) {
                reinterpret_cast<Byte*>(a.sb), reinterpret_cast<const int*>(a.tiles),
                reinterpret_cast<const int*>(a.offsets));
 }
+
+// Every warp dequantizes a 32x32 E4M3 tile and repacks its columns.
+// Four lanes per column reduce an exact 32-row E8M0 scale on the owner.
+__device__ __forceinline__ void warp_repack(const Args& a) {
+  constexpr int R = 8;
+  constexpr int C = 32 / R;
+  const int lane = threadIdx.x & 31, w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int total = gridDim.x * (blockDim.x / 32), m = a.rows, n = a.k;
+  const auto* in = reinterpret_cast<const __nv_fp8_e4m3*>(a.input);
+  const auto* sf = reinterpret_cast<const Byte*>(a.sb);
+  auto *scales = reinterpret_cast<Byte*>(a.sa), *out = reinterpret_cast<Byte*>(a.data);
+  for (int i = w; i < (m / 32) * (n / 32); i += total) {
+    int row = (i / (n / 32)) * 32, col = i % (n / 32) * 32 + (lane % R) * C;
+    int y = row + lane / R * R;
+    int expert = reinterpret_cast<const int*>(a.tiles)[row / 256];
+    const int* offsets = reinterpret_cast<const int*>(a.offsets);
+    const int base = offsets[expert], rows = offsets[expert + 1] - base;
+    B data[R][C];
+    float mx[C] = {0};
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+      Byte e = sf[scale_off(y + j, col, n)];
+      float mul = __uint_as_float((static_cast<unsigned>(e) + (e == 0)) << 23);
+      auto q = *reinterpret_cast<const unsigned*>(in + (y + j) * n + col);
+#pragma unroll
+      for (int t = 0; t < C; t += 2) {
+        unsigned short val = reinterpret_cast<unsigned short*>(&q)[t / 2];
+        unsigned pair;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"(val));
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          auto v = reinterpret_cast<const __half*>(&pair)[k];
+          data[j][t + k] = B(static_cast<float>(v) * mul);
+          mx[t + k] = fmaxf(mx[t + k], fabsf(static_cast<float>(data[j][t + k])));
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < C; ++t) {
+#pragma unroll
+      for (int b = R; b < 32; b *= 2) mx[t] = fmaxf(mx[t], __shfl_xor_sync(0xffffffff, mx[t], b));
+      Byte e = exponent(mx[t]);
+      if (lane < R) scales[base * (n / 32) + scale_off(col + t, row - base, rows)] = e;
+      float s = __uint_as_float((254u - static_cast<unsigned>(e)) << 23);
+      U packed{};
+#pragma unroll
+      for (int j = 0; j < R; j += 2) {
+        float x = static_cast<float>(data[j][t]) * s, yy = static_cast<float>(data[j + 1][t]) * s;
+        unsigned short result;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(result) : "f"(x), "f"(yy));
+        reinterpret_cast<unsigned short*>(&packed)[j / 2] = result;
+      }
+      *reinterpret_cast<U*>(out + base * n + (col + t) * rows + y - base) = packed;
+    }
+  }
+}
+ENTRY(mx_pack_dy_warp) { warp_repack(a); }
+
+#include <nvte/v900_moe_swiglu.hpp>

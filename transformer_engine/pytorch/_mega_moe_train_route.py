@@ -5,6 +5,7 @@
 """Build stable expert-major training rows from source slots on the training EP group."""
 
 from dataclasses import dataclass
+import os
 from weakref import finalize
 
 import torch
@@ -17,6 +18,8 @@ from ._mega_moe_peer import _workspace
 
 
 _MAX_LOCAL_EXPERTS = 48
+# Validated EP8 source shapes with six local experts and Top-6.
+MX_COMPACT_TOKENS = (16384,)
 
 
 @triton.jit
@@ -128,9 +131,15 @@ def _bases(
         # All peers must use the same source representation, even if a
         # single rank has an unsupported layout or disabled the fast path.
         mode = (flags >> 3) & 3
-        tl.store(
-            report + WORLD + 4, tl.where(tl.min(mode, 0) == tl.max(mode, 0), tl.min(mode, 0), 0)
-        )
+        agreed = tl.where(tl.min(mode, 0) == tl.max(mode, 0), tl.min(mode, 0), 0)
+        # Both source staging kernels read cap input rows. Defer to the
+        # normal route if a shorter rank cannot supply all those rows.
+        agreed = tl.where(tl.min(tokens, 0) == cap, agreed, 0)
+        # Pick one scale layout for both directions. Disagreement keeps
+        # source quantization and falls back to the original 512-byte panel.
+        layout = (flags >> 5) & 3
+        agreed_layout = tl.where(tl.min(layout, 0) == tl.max(layout, 0), tl.min(layout, 0), 0)
+        tl.store(report + WORLD + 4, agreed | (agreed_layout << 2))
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
         # padding has zero input and adds no contributions to either weight gradient.
@@ -308,14 +317,15 @@ class TrainingRoute:
     dropped: bool
     any_dropped: bool
     two_stage: int = 0  # 0 regular, 1 BF16 X, 2 source MXFP8 X and dY
+    sf_suffix: str = ""
 
 
-def stage_source(local, source, cap, topk, dropped, *, two_stage=False):
+def stage_source(local, source, cap, topk, dropped, *, two_stage=False, sf_suffix=""):
     tokens, hidden = source.shape
     if two_stage == 2:
         from ._mega_moe_mx_rtc import launch
 
-        launch("mx_source_x", input=source, data=local, cap=cap, grid=128)
+        launch("mx_source_x" + sf_suffix, input=source, data=local, cap=cap, grid=128)
     elif two_stage:
         from ._mega_moe_mx_rtc import stage_source as pack_source
 
@@ -379,6 +389,10 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         bins,
         256,
     )
+    layout = 0
+    if two_stage == 2 and experts == 6:
+        default_bytes = "160" if tokens in MX_COMPACT_TOKENS else "512"
+        layout = {"256": 1, "160": 2}.get(os.getenv("NVTE_V900_MOE_SCALE_BYTES", default_bytes), 0)
     scan_blocks = blocks if blocks <= 4096 else 1
     _scan_blocks[(bins + 2,)](
         hist,
@@ -391,7 +405,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         tokens,
         k,
         # Two-stage MXFP8, BF16, grad enabled, local route eligibility.
-        (int(two_stage) << 3) | 4 | 2 | int(eligible),
+        (layout << 5) | (int(two_stage) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -412,6 +426,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped, agreed = host[world:]
+    sf_suffix = ("", "_256", "_160")[agreed >> 2]
+    agreed &= 3
     if status == 4:
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if status == 5:
@@ -424,6 +440,10 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         return None
     # Empty owners cannot launch a cooperative GEMM. Fall back collectively
     # before staging X, including on ranks which have nonempty local routes.
+    # All ranks see the same padded owner sizes. A heavily skewed large batch
+    # must not overflow the two-stage kernel's signed 32-bit element offsets.
+    if agreed == 2 and max(host[:world]) * max(hidden, width * 2) > 2147483647:
+        return None
     two_stage = agreed if min(host[:world]) > 0 else 0
     rows = host[rank]
     # For at most two dgrad2 output-column tiles, routing overhead is small
@@ -437,7 +457,9 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         # Both workspace completion events are queued before this cross-rank barrier.
         # It protects the previous generation's local reads of routes and output slots.
         scratch.handle.barrier(channel=0)
-        output_slots = stage_source(peers[rank], x, cap, k, bool(dropped), two_stage=two_stage)
+        output_slots = stage_source(
+            peers[rank], x, cap, k, bool(dropped), two_stage=two_stage, sf_suffix=sf_suffix
+        )
         if slots:
             _push[(blocks,)](
                 ids,
@@ -473,7 +495,16 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
-    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped), two_stage)
+    plan = TrainingRoute(
+        group,
+        cap,
+        tokens,
+        k,
+        bool(dropped),
+        bool(any_dropped),
+        sf_suffix=sf_suffix,
+        two_stage=two_stage,
+    )
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 

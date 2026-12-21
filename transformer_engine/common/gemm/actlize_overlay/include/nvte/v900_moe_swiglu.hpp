@@ -1,0 +1,165 @@
+// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// See LICENSE for license information.
+
+#pragma once
+
+// Specialization of common/cast/mxfp8/v900_quantize.cu for an expert-tiled
+// source. Keep the rounded BF16 activation in registers for both orientations.
+namespace moe_swiglu {
+// Absolute BF16 magnitudes are ordered as unsigned integers. Ignore NaNs
+// like maxNum(x, 0). Adding 127 sets the high bit iff a lane exceeds
+// 0x7f80 (infinity), without a carry into its neighbour.
+__device__ __forceinline__ unsigned magnitude(unsigned v) {
+  unsigned a = v & 0x7fff7fffu;
+  unsigned nan = (a + 0x007f007fu) & 0x80008000u;
+  return a & ~(nan - (nan >> 15));
+}
+
+__device__ __forceinline__ unsigned amax2(unsigned a, unsigned b) {
+  unsigned c;
+  asm("max.u16x2 %0, %1, %2;" : "=r"(c) : "r"(a), "r"(b));
+  return c;
+}
+
+__device__ __forceinline__ unsigned scale_pair(float a, float b) {
+  unsigned short s;
+  asm("cvt.rp.satfinite.ue8m0x2.f32 %0, %2, %1;"
+      : "=h"(s)
+      : "f"(a * (1.f / 448.f)), "f"(b * (1.f / 448.f)));
+  return s;
+}
+
+__device__ __forceinline__ float inv(Byte e) {
+  return __uint_as_float(e == 255 ? 0x7fffffffu : e == 254 ? 0x400000u : (254u - e) << 23);
+}
+
+__device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
+  unsigned short out;
+  unsigned f = (__float_as_uint(s0) >> 16) | (__float_as_uint(s1) & 0xffff0000u);
+  asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
+      "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
+      "fma.rn.f32.bf16 x, a, s, 0f00000000; "
+      "fma.rn.f32.bf16 y, b, t, 0f00000000; "
+      "cvt.rn.satfinite.e4m3x2.f32 %0, y, x; }"
+      : "=h"(out)
+      : "r"(v), "r"(f));
+  return out;
+}
+
+__device__ __forceinline__ uint4 activation(const B* src, float prob) {
+  const uint4 gate = *reinterpret_cast<const uint4*>(src);
+  const uint4 up = *reinterpret_cast<const uint4*>(src + I);
+  uint4 result;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float g = fminf(float(reinterpret_cast<const B*>(&gate)[j]), 10.f);
+    const float u = fmaxf(-10.f, fminf(float(reinterpret_cast<const B*>(&up)[j]), 10.f));
+    // Match tl.sigmoid: replacing exp2(log2(e) * x) with __expf(x)
+    // changes BF16 ties and, in turn, the two sets of MXFP8 values.
+    const float s = __fdividef(1.f, 1.f + exp2f(-g * 1.4426950408889634f));
+    reinterpret_cast<B*>(&result)[j] = B(g * s * u * prob);
+  }
+  return result;
+}
+
+// One warp per 32 x 32 square. The peer protocol already provides the
+// 256-row tile to expert map, including repeated offsets for empty experts.
+extern "C" __global__ __launch_bounds__(128) void mx_swiglu_quantize(
+    Args args, const __grid_constant__ Maps maps) {
+  constexpr int cols = I;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int x0 = ((blockIdx.x % (I / 128)) * 4 + warp) * 32;
+  const int y0 = blockIdx.x / (I / 128) * 32;
+  const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
+  const auto* gate = reinterpret_cast<const B*>(args.input);
+  const auto* probs = reinterpret_cast<const float*>(args.route);
+  const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
+  const auto* offsets = reinterpret_cast<const int*>(args.offsets);
+  const int first = offsets[expert], height = offsets[expert + 1] - first;
+  const int base = first * cols, local_y = y0 - first;
+  auto* row = reinterpret_cast<Byte*>(args.data);
+  auto* col = reinterpret_cast<Byte*>(args.out);
+  auto* sr = reinterpret_cast<Byte*>(args.sa);
+  auto* sc = reinterpret_cast<Byte*>(args.sb);
+  const int start = y * cols + x;
+  uint4 in[4], mag[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) in[i] = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 v = in[i];
+    mag[i] = make_uint4(magnitude(v.x), magnitude(v.y), magnitude(v.z), magnitude(v.w));
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    uint4 v = in[i];
+    const uint4 m4 = mag[i];
+    unsigned a = amax2(amax2(m4.x, m4.y), amax2(m4.z, m4.w));
+    a = amax2(a, __shfl_xor_sync(0xffffffff, a, 1));
+    a = amax2(a, __shfl_xor_sync(0xffffffff, a, 2));
+    const float m = __uint_as_float(amax2(a, __byte_perm(a, a, 0x1032)) & 0x7fff0000u);
+    const Byte e = scale_pair(m, 0);
+    const float f = inv(e);
+    if ((lane & 3) == 0) {
+      const int idx = scale_off(y + i, x, cols);
+      sr[idx] = e;
+    }
+    uint2 packed = make_uint2(convert(v.x, f, f) | (convert(v.y, f, f) << 16),
+                              convert(v.z, f, f) | (convert(v.w, f, f) << 16));
+    *reinterpret_cast<uint2*>(row + start + i * cols) = packed;
+  }
+
+  uint2 result[4] = {};
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    unsigned a = reinterpret_cast<unsigned*>(&mag[0])[j];
+#pragma unroll
+    for (int i = 1; i < 4; i++) a = amax2(a, reinterpret_cast<unsigned*>(&mag[i])[j]);
+#pragma unroll
+    for (int d = 4; d < 32; d *= 2) a = amax2(a, __shfl_xor_sync(0xffffffff, a, d));
+    const unsigned e =
+        scale_pair(__uint_as_float((a << 16) & 0x7fff0000u), __uint_as_float(a & 0x7fff0000u));
+    if (lane < 4) {
+#pragma unroll
+      for (int k = 0; k < 2; k++) {
+        const int c = x + 2 * j + k;
+        const int idx = base / 32 + scale_off(c, local_y, height);
+        sc[idx] = e >> (8 * k);
+      }
+    }
+    const float s0 = inv(e), s1 = inv(e >> 8);
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      reinterpret_cast<unsigned*>(&result[i])[j / 2] |=
+          convert(reinterpret_cast<unsigned*>(&in[i])[j], s0, s1) << (16 * (j % 2));
+  }
+
+  // Transpose each 4x4 quadrant in registers. Padding the shared
+  // pitch lets lanes exchange their packed words before coalesced stores.
+  __shared__ unsigned tile[4][32][9];
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    unsigned a = reinterpret_cast<unsigned*>(&result[0])[j];
+    unsigned b = reinterpret_cast<unsigned*>(&result[1])[j];
+    unsigned c = reinterpret_cast<unsigned*>(&result[2])[j];
+    unsigned d = reinterpret_cast<unsigned*>(&result[3])[j];
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      unsigned ab = __byte_perm(a, b, 0x5140 + k * 0x2222);
+      unsigned cd = __byte_perm(c, d, 0x5140 + k * 0x2222);
+      int r = (lane % 4) * 8 + 4 * j + 2 * k;
+      tile[warp][r][lane / 4] = __byte_perm(ab, cd, 0x5410);
+      tile[warp][r + 1][lane / 4] = __byte_perm(ab, cd, 0x7632);
+    }
+  }
+  __syncwarp();
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int r = i * 4 + lane / 8;
+    const int dst = base + (x0 + r) * height + local_y + lane % 8 * 4;
+    *reinterpret_cast<unsigned*>(col + dst) = tile[warp][r][lane % 8];
+  }
+}
+}  // namespace moe_swiglu

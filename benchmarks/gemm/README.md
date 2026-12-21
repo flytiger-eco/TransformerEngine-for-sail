@@ -203,6 +203,43 @@ all ranks fall back. Quantizing X before packing K-major data for dW1
 can change rounding. The EP8 tests below exercise both source layouts
 and mixed-rank fallback.
 
+For six local experts with H=5120, I=2304, Top-6 and clamp=10, the source
+path fuses weighted SwiGLU with FC2 input quantization. Each warp computes
+independent row and column scales for a 32 by 32 tile after rounding the
+activation to BF16. The backward pass reduces dX on the auxiliary stream
+after the peer barrier while the main stream accumulates FC1 and FC2 dW.
+Both streams join before the peer workspace can be reused. With
+`NVTE_V900_MOE_WARP_COL=1`, the two column repacks use regular 282-CTA
+launches. The pull and scatter GEMMs keep cooperative launches.
+
+Set `NVTE_V900_MOE_OPTIMIZED=0` to restore separate activation and quantization,
+cooperative column repacks and serial dX reduction. This owner-local switch
+does not change the source wire format or the collective fallback protocol.
+Deploy the updated Python sources and RTC overlay headers together.
+
+For the six-local-expert source path, transport can be selected separately
+from activation fusion. Deduplication and 160-byte scales default to on for
+16,384 tokens per rank. Other token counts retain the original pulls and
+512-byte scale panels. The short FC1 prefix defaults to on when eligible.
+The settings below apply to X and dY. Expert outputs
+and dX retain their original BF16 representation.
+
+| Variable | Behavior |
+| --- | --- |
+| `NVTE_V900_MOE_DEDUP` | Set to `1` to pull each source rank and token once per destination rank. Set to `0` for one pull per selected expert. |
+| `NVTE_V900_MOE_SCALE_BYTES` | Request `160` for two packed scale planes (128 + 32 bytes per token), `256` for aligned half panels or `512` for the original panel. |
+| `NVTE_V900_MOE_SHORT_PREFETCH` | With deduplication, 160-byte scales and `NVTE_V900_MOE_PREFETCH=1`, set to `1` for a 1/16 FC1 prefix at 16,384 tokens per rank. Set to `0` for 1/4. The dH prefix stays at 1/2. |
+
+The source layout is agreed through the existing route collective. Disagreement
+about scale bytes or an unsupported value selects 512 bytes. Unequal token counts
+use the ordinary path. Install matching versions of the TE and RTC sources on
+every rank. Each owner constructs a copy list in striped panel order before
+FC1, then reuses it for dH. Each destination expert retains an independent
+probability, row and gradient slot. All scale bytes use the same E8M0 encoding.
+
+Set `NVTE_V900_MOE_DEDUP=0 NVTE_V900_MOE_SCALE_BYTES=512` to restore the original
+transfer path without changing the activation or weight gradient schedule.
+
 Use the V900 PPU SDK, its CUDA-compatible NVRTC and the Python
 `cuda.bindings` package. Build with the V900 CUTLASS 1.7 headers described
 above. Set `CUDA_HOME` to the SDK's CUDA root. An existing

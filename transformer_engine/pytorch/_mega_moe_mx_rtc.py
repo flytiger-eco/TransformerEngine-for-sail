@@ -125,7 +125,7 @@ def _map(tensor, rows, cols, height):
     )
 
 
-def launch(name, *, peers=(), maps=(), grid=141, threads=256, **fields):
+def launch(name, *, peers=(), maps=(), grid=141, threads=256, cooperative=True, **fields):
     """Pass both descriptors by value. Cooperative residency is required by the producer warps."""
     args = _Args(
         **{key: v.data_ptr() if isinstance(v, torch.Tensor) else v for key, v in fields.items()}
@@ -139,6 +139,11 @@ def launch(name, *, peers=(), maps=(), grid=141, threads=256, **fields):
     smem = _SMEM if maps else 0
     func = _kernel(torch.cuda.current_device(), name, smem)
     stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+    if not cooperative:
+        _checked(
+            cu.cuLaunchKernel(func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv), 0)
+        )
+        return
     _checked(
         cu.cuLaunchCooperativeKernel(
             func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv)

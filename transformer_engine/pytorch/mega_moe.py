@@ -294,6 +294,7 @@ def mxfp8_mega_moe(
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
     clamp_value: Optional[float] = None,
+    weight_cache: Optional[dict] = None,
 ) -> Tensor:
     """V900 eager MegaMoE with MXFP8 E4M3 expert GEMMs and BF16 activations.
 
@@ -305,12 +306,17 @@ def mxfp8_mega_moe(
     layouts and forms dW2 from row-quantized dY. See benchmarks/gemm/README.md
     for shape constraints and the resulting rounding difference.
     If clamp_value=L, apply min(gate,L) and clamp(up,-L,L) before SwiGLU.
+    For source-quantized EP8, a per-layer weight_cache can reuse both MXFP8
+    layouts during one gradient accumulation window. The caller must clear
+    it on the first microbatch and after any out-of-band parameter writes.
     """
     from .utils import is_ppu_device
 
     _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, torch.bfloat16)
-    if not x.is_cuda or torch.cuda.get_device_capability(x.device) != (9, 0) or not is_ppu_device(
-        x.device
+    if (
+        not x.is_cuda
+        or torch.cuda.get_device_capability(x.device) != (9, 0)
+        or not is_ppu_device(x.device)
     ):
         raise NotImplementedError("MXFP8 MegaMoE requires a V900 PPU")
     width = fc2_weights[0].size(1)
@@ -322,7 +328,14 @@ def mxfp8_mega_moe(
         raise ValueError("clamp_value must be finite and positive")
     with torch.cuda.device(x.device):
         return mx_forward(
-            x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, clamp_value
+            x,
+            expert_ids,
+            routing_weights,
+            fc1_weights,
+            fc2_weights,
+            ep_group,
+            clamp_value,
+            weight_cache=weight_cache,
         )
 
 

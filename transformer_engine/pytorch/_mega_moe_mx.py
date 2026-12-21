@@ -24,8 +24,16 @@ from .tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 
 
 @triton.jit
-def _transfer(route, values, peers, cap, H: tl.constexpr, TOPK: tl.constexpr,
-              PULL: tl.constexpr, BLOCK: tl.constexpr):
+def _transfer(
+    route,
+    values,
+    peers,
+    cap,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    PULL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0)
     key = tl.load(route + row)
     valid = key >= 0
@@ -305,8 +313,12 @@ class _MXTrain(torch.autograd.Function):
         return dx, None, dp, None, None, None, *dw1, *dw2
 
 
-def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
-    if group is not None and group.size() in (8, 16) and _mega_moe_peer._peer_supported(group, x.device):
+def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None):
+    if (
+        group is not None
+        and group.size() in (8, 16)
+        and _mega_moe_peer._peer_supported(group, x.device)
+    ):
         state = _workspace(group)
         if state.training_supported:
             aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (*w1, *w2))
@@ -321,7 +333,11 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
                     os.getenv("NVTE_MOE_MX_FUSION") == "two"
                     and group.size() == 8
                     and (len(w1) == 1 or (source_mx and len(w1) == 6))
-                    and x.shape == (4096, 5120)
+                    and x.size(1) == 5120
+                    and (
+                        x.size(0) == 4096
+                        or (source_mx and x.size(0) in (1024, 2048, 8192, 16384, 24576, 32768))
+                    )
                     and x.is_contiguous()
                     and x.data_ptr() % 16 == 0
                     and ids.size(1) == 6
@@ -339,7 +355,9 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
                         if peer[0].two_stage == 2:
                             from ._mega_moe_mx_two_stage import MXSourceTrain
 
-                            return MXSourceTrain.apply(x, probs, peer, clamp_value, *w1, *w2)
+                            return MXSourceTrain.apply(
+                                x, probs, peer, clamp_value, weight_cache, *w1, *w2
+                            )
                         if peer[0].two_stage:
                             from ._mega_moe_mx_two_stage import MXTwoStage
 

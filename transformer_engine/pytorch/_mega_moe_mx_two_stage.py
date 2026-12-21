@@ -3,6 +3,8 @@
 
 """Two-stage MXFP8 dispatch and combine for V900 EP8 training."""
 
+import os
+
 import torch
 import transformer_engine_torch as tex
 
@@ -10,7 +12,7 @@ from ._mega_moe_mx import _weights
 from ._mega_moe_mx_rtc import launch
 from ._mega_moe_peer import _workspace
 from ._mega_moe_train import _activation_grad, _save_activation
-from ._mega_moe_train_route import return_grad
+from ._mega_moe_train_route import MX_COMPACT_TOKENS, return_grad
 
 
 _HIDDEN = 5120
@@ -22,13 +24,28 @@ def _row(q):
     return q._rowwise_data, q._rowwise_scale_inv
 
 
-def _column(tensor, scales=None, *, tiles=0, offsets=0):
+def _column(tensor, scales=None, *, tiles=0, offsets=0, parallel=False):
     """Pack columns in K-major order, decoding the dispatched MXFP8 dY if needed."""
     m, n = tensor.shape
     values = tensor.new_empty((n, m), dtype=torch.uint8)
     sf = tensor.new_empty((n, m // 32), dtype=torch.uint8)
+    kernel = "mx_pack_col" if scales is None else "mx_pack_dy_col"
+    if (
+        scales is not None
+        and isinstance(tiles, torch.Tensor)
+        and isinstance(offsets, torch.Tensor)
+        and n == _HIDDEN
+        and tensor.data_ptr() % 4 == 0
+        and os.getenv("NVTE_V900_MOE_WARP_COL") == "1"
+    ):
+        kernel = "mx_pack_dy_warp"
+    # The transpose uses only warp-local synchronization. Two 141-CTA
+    # waves shorten the dY repack without changing the order of any reduction.
+    parallel = parallel and kernel == "mx_pack_dy_warp"
     launch(
-        "mx_pack_col" if scales is None else "mx_pack_dy_col",
+        kernel,
+        grid=282 if parallel else 141,
+        cooperative=not parallel,
         input=tensor,
         tiles=tiles,
         offsets=offsets,
@@ -43,7 +60,33 @@ def _column(tensor, scales=None, *, tiles=0, offsets=0):
     return values, sf
 
 
-def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None):
+def _pull_links(plan, route):
+    """Build a destination-local copy list once and reuse it for X and dY."""
+    slots = route.new_full((8 * plan.cap * 6,), -1, dtype=torch.int32)
+    links = torch.empty_like(route, dtype=torch.int32)
+    launch(
+        "mx_pull_slots",
+        route=route,
+        data=links,
+        out=slots,
+        rows=route.numel(),
+        cap=plan.cap,
+        grid=route.numel() // 256,
+        cooperative=False,
+    )
+    launch(
+        "mx_pull_links",
+        input=slots,
+        out=links,
+        cap=plan.cap,
+        rows=route.numel(),
+        grid=(8 * plan.cap + 255) // 256,
+        cooperative=False,
+    )
+    return links
+
+
+def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None, links=None):
     """Dispatch X or dY, then overlap the tail with FC1 or dH."""
     m, h = route.numel(), _HIDDEN
     n = _WIDTH if backward else 2 * _WIDTH
@@ -53,11 +96,34 @@ def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None):
     sa = a.new_empty((m, h // 32))
     # Only prefetch complete 256-row panels. Two extra warps per CTA
     # publish the remaining 2048-row batches to the TMA producer.
+    batch = _BATCH
     prefix = (m // 256 * 3 // 4) * 256
+    if tiles is not None and plan.cap == 8192 and os.getenv("NVTE_V900_MOE_PREFETCH") == "1":
+        # FC1 has twice as many output channels as dH and can hide more transfer.
+        prefix = (m // 256 * (3 if backward else 1) // 8) * 256
+        batch = 4096
+    if (
+        tiles is not None
+        and plan.cap in (16384, 24576, 32768)
+        and os.getenv("NVTE_V900_MOE_PREFETCH") == "1"
+    ):
+        prefix = (m // 256 * (4 if backward else 2) // 8) * 256
+        batch = 8192
+        # Fewer unique reads let the first FC1 panels overlap more of the pull.
+        # Keep dH's larger prefix. Its N is half as large.
+        if (
+            not backward
+            and plan.cap == 16384
+            and links is not None
+            and plan.sf_suffix == "_160"
+            and os.getenv("NVTE_V900_MOE_SHORT_PREFETCH", "1") == "1"
+        ):
+            prefix = m // (16 * 256) * 256
+    suffix = plan.sf_suffix + ("_unique" if links is not None else "")
     params = dict(
         peers=peers,
         route=route,
-        input=0 if backward or tiles is not None else packed,
+        input=links if links is not None else (0 if backward or tiles is not None else packed),
         tiles=0 if tiles is None else tiles,
         data=a,
         sa=sa,
@@ -66,18 +132,19 @@ def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None):
         rows=m,
         cap=plan.cap,
         prefix=prefix,
-        batch=_BATCH,
+        batch=batch,
         rank=plan.group.rank(),
     )
     if prefix:
-        launch("mx_prep_dy" if backward or tiles is not None else "mx_prep_x", **params)
-    ready = route.new_zeros(((m - prefix + _BATCH - 1) // _BATCH,), dtype=torch.int32)
+        launch(("mx_prep_dy" if backward or tiles is not None else "mx_prep_x") + suffix, **params)
+    ready = route.new_zeros(((m - prefix + batch - 1) // batch,), dtype=torch.int32)
     launch(
         (
             "nvte_mega_moe_dgrad_pull"
             if backward
             else ("nvte_mega_moe_fwd_pull_mx" if tiles is not None else "nvte_mega_moe_fwd_pull")
-        ),
+        )
+        + suffix,
         **params,
         ready=ready,
         maps=[(a, m, h, 256), (b, b.numel() // h, h, 128)],
@@ -86,15 +153,37 @@ def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None):
     return (out, (a, sa)) if backward or tiles is not None else out
 
 
-def _second(plan, route, x, peers, weight, *, backward=False, tiles=None, splits=None):
-    """Project directly into source slots. The caller barriers before combine."""
-    m, k = x.shape
+def _fused_activation(z, prob, tiles, offsets):
+    """Form both MXFP8 orientations from the same BF16-rounded SwiGLU output."""
+    m = z.size(0)
+    row = z.new_empty((m * _WIDTH,), dtype=torch.uint8)
+    col = torch.empty_like(row)
+    sr = row.new_empty((row.numel() // 32,))
+    sc = torch.empty_like(sr)
+    launch(
+        "mx_swiglu_quantize",
+        input=z,
+        route=prob,
+        data=row,
+        out=col,
+        sa=sr,
+        sb=sc,
+        tiles=tiles,
+        offsets=offsets,
+        grid=(m // 32) * (_WIDTH // 128),
+        threads=128,
+        cooperative=False,
+    )
+    return row, col, sr, sc
+
+
+def _scatter(plan, route, peers, operand, weight, *, backward=False, tiles=None):
+    """Project a rowwise MXFP8 operand into peer slots. Barrier before combine."""
+    a, sa = operand
     b, sb = weight
+    m = route.numel()
+    k = 2 * _WIDTH if backward else _WIDTH
     destinations = torch.empty_like(route)
-    if tiles is not None:
-        a, col, sa, cs = tex._v900_mxfp8_quantize_transpose(x, splits)
-    else:
-        a, sa = _row(_weights([x], False)[0])
     launch(
         "mx_pointer",
         peers=peers,
@@ -116,8 +205,11 @@ def _second(plan, route, x, peers, weight, *, backward=False, tiles=None, splits
         threads=288,
         maps=[(a, m, k, 256), (b, b.numel() // k, k, 128)],
     )
-    if tiles is not None:
-        return col, cs
+
+
+def _second(plan, route, x, peers, weight, *, backward=False):
+    operand = _row(_weights([x], False)[0])
+    _scatter(plan, route, peers, operand, weight, backward=backward)
 
 
 def _stage_dy(state, plan, dy):
@@ -130,7 +222,7 @@ def _stage_dy(state, plan, dy):
     dy = dy.contiguous()
     if dy.data_ptr() % 16:
         dy = dy.clone()
-    launch("mx_source_dy", input=dy, data=local, cap=plan.cap, grid=128)
+    launch("mx_source_dy" + plan.sf_suffix, input=dy, data=local, cap=plan.cap, grid=128)
     if plan.dropped:
         slots.zero_()
     state.handle.barrier(channel=1)
@@ -218,24 +310,52 @@ class MXTwoStage(torch.autograd.Function):
         return dx, dp_out, None, None, dw1, dw2
 
 
+def _source_weights(weights, cache, slot):
+    """Reuse only within the caller's accumulation window on the original stream."""
+    if cache is None:
+        return tex._v900_mxfp8_multi_quantize(weights)
+    # The optimizer can write via other views without bumping the version.
+    # Step invalidation is mandatory even with these extra guards.
+    stream = torch.cuda.current_stream(weights[0].device).cuda_stream
+    key = (stream, tuple((id(w), w.data_ptr(), w.shape, w._version) for w in weights))
+    hit = cache.get(slot)
+    if hit is None or hit[0] != key:
+        hit = (key, tex._v900_mxfp8_multi_quantize(weights))
+        cache[slot] = hit
+    return hit[1]
+
+
 class MXSourceTrain(torch.autograd.Function):
     """Two-stage EP8. Pull E4M3 + E8M0 X/dY, write BF16 FC2/dX to peer slots."""
 
     @staticmethod
-    def forward(ctx, x, probs, peer, clamp, *weights):
+    def forward(ctx, x, probs, peer, clamp, cache, *weights):
         plan, route, tiles, offsets, prob, (peers, slots), _, _ = peer
         splits = offsets.diff().long()
         e = len(weights) // 2
-        a, t1, s, s1 = tex._v900_mxfp8_multi_quantize(weights[:e])
-        z, (qx, sx) = _first(plan, route, x, peers, (a, s), tiles=tiles)
-        y = x.new_empty((route.numel(), _WIDTH))
-        _save_activation(z, prob, None, y, clamp_value=clamp)
-        b, t2, sb, s2 = tex._v900_mxfp8_multi_quantize(weights[e:])
-        cy, sy = _second(plan, route, y, peers, (b, sb), tiles=tiles, splits=splits)
+        a, t1, s, s1 = _source_weights(weights[:e], cache, "fc1")
+        links = None
+        dedup_default = "1" if plan.cap in MX_COMPACT_TOKENS else "0"
+        if e == 6 and os.getenv("NVTE_V900_MOE_DEDUP", dedup_default) == "1":
+            links = _pull_links(plan, route)
+        z, (qx, sx) = _first(plan, route, x, peers, (a, s), tiles=tiles, links=links)
+        # This switch only changes owner-local work. Both paths publish
+        # exactly the same peer format, slots and barrier sequence.
+        ctx.optimized = (
+            e == 6 and clamp == 10.0 and os.getenv("NVTE_V900_MOE_OPTIMIZED", "1") == "1"
+        )
+        if ctx.optimized:
+            qy, cy, ry, sy = _fused_activation(z, prob, tiles, offsets)
+        else:
+            y = x.new_empty((route.numel(), _WIDTH))
+            _save_activation(z, prob, None, y, clamp_value=clamp)
+            qy, cy, ry, sy = tex._v900_mxfp8_quantize_transpose(y, splits)
+        b, t2, sb, s2 = _source_weights(weights[e:], cache, "fc2")
+        _scatter(plan, route, peers, (qy, ry), (b, sb), tiles=tiles)
         _workspace(plan.group).handle.barrier(channel=2)
         ctx.plan, ctx.clamp, ctx.e = plan, clamp, e
         ctx.save_for_backward(
-            qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, *weights
+            qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, links, *weights
         )
         return tex.mega_moe_combine(slots)
 
@@ -243,42 +363,56 @@ class MXSourceTrain(torch.autograd.Function):
     def backward(ctx, dy):
         from ._mega_moe_mx import _wgrad as grouped_dw
 
-        qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, *w = (
+        qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, links, *w = (
             ctx.saved_tensors
         )
         plan = ctx.plan
         state = _workspace(plan.group)
         with state.lock:
-            peers, slots = _stage_dy(state, plan, dy)
+            # Saved owner-local qx/sx do not alias the symmetric peer workspace.
+            # Begin their columnwise repack while dY crosses the two peer barriers.
+            early = os.getenv("NVTE_V900_EARLY_COLUMN") == "1"
+            if not early:
+                peers, slots = _stage_dy(state, plan, dy)
             if not hasattr(state, "mx_aux"):
                 state.mx_aux = torch.cuda.Stream(device=dy.device)
             aux, cur = state.mx_aux, torch.cuda.current_stream(dy.device)
             aux.wait_stream(cur)
             with torch.cuda.stream(aux):
-                cx, csx = _column(qx, sx, tiles=tiles, offsets=offsets)
-            dh, (g, sg) = _first(plan, route, z, peers, (t2, s2), backward=True, tiles=tiles)
+                cx, csx = _column(qx, sx, tiles=tiles, offsets=offsets, parallel=ctx.optimized)
+            if early:
+                peers, slots = _stage_dy(state, plan, dy)
+            dh, (g, sg) = _first(
+                plan, route, z, peers, (t2, s2), backward=True, tiles=tiles, links=links
+            )
             aux.wait_stream(cur)
             with torch.cuda.stream(aux):
-                cg, csg = _column(g, sg, tiles=tiles, offsets=offsets)
+                cg, csg = _column(g, sg, tiles=tiles, offsets=offsets, parallel=ctx.optimized)
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
             _activation_grad[(dh.size(0),)](
                 dh, z, prob, None, dz, dp, _WIDTH, 4096, LIMIT=ctx.clamp
             )
-            cdz, sdz = _second(
-                plan, route, dz, peers, (t1, s1), backward=True, tiles=tiles, splits=splits
-            )
+            qdz, cdz, rdz, sdz = tex._v900_mxfp8_quantize_transpose(dz, splits)
+            _scatter(plan, route, peers, (qdz, rdz), (t1, s1), backward=True, tiles=tiles)
+            del qdz, rdz
             cur.wait_stream(aux)
             aux.wait_stream(cur)
             with torch.cuda.stream(aux):
                 state.handle.barrier(channel=2)
                 dp_out = return_grad(dp, route, plan)
                 dp_out.record_stream(cur)
+                if ctx.optimized:
+                    # The peer barrier above publishes all dX slots. Only
+                    # dW needs the column buffers, so reduce dX alongside it.
+                    dx = tex.mega_moe_combine(slots)
+                    dx.record_stream(cur)
             # Consume the auxiliary column buffers on the main stream before
             # reusing them. Both source operands are grouped by destination expert.
             dw1 = grouped_dw(cx, cdz, w[: ctx.e], splits, csx, sdz)
             dw2 = grouped_dw(cy, cg, w[ctx.e :], splits, sy, csg)
             aux.wait_stream(cur)
             cur.wait_stream(aux)
-            dx = tex.mega_moe_combine(slots)
+            if not ctx.optimized:
+                dx = tex.mega_moe_combine(slots)
             state.done.record(cur)
-        return dx, dp_out, None, None, *dw1, *dw2
+        return dx, dp_out, None, None, None, *dw1, *dw2
