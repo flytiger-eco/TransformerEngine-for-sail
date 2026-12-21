@@ -302,11 +302,22 @@ def training_forward(x, ids, probs, w1, w2, group, situ=False, clamp_value=0.0):
     state = _workspace(group)
     # Keep the payload exclusively staged until forward records its completion event.
     with state.lock:
+        grad = torch.is_grad_enabled()
         with torch.no_grad():
-            result = prepare(x, ids, probs, len(w1), i, aligned, group, situ=situ)
+            result = prepare(
+                x,
+                ids,
+                probs,
+                len(w1),
+                i,
+                aligned,
+                group,
+                situ=situ,
+                clamp_value=clamp_value,
+                grad=grad,
+            )
         if result is None:
             return None
-        result[0].clamp_value = clamp_value
         try:
             return _Train.apply(x, probs, *result, *w1, *w2)
         finally:

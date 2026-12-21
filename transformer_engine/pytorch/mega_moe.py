@@ -4,14 +4,16 @@
 
 """Routed BF16 and FP16 gated experts on the PPU RTC backend."""
 
-from functools import lru_cache
+import ctypes
 import os
 import sys
+from functools import lru_cache
 from typing import Optional, Sequence
 
 import torch
 from torch import Tensor
 from torch._subclasses.fake_tensor import is_fake
+from torch.nn import functional as F
 import transformer_engine_torch as tex
 
 from ._mega_moe_routing import dispatch, redispatch, return_routes
@@ -44,6 +46,45 @@ def _pack(x, ids, probs, experts, group):
 def _restore(values, order, plan):
     received = torch.empty_like(values).index_copy_(0, order, values)
     return return_routes(received, plan)
+
+
+def _clamped_experts(x, probs, splits, limit, weights):
+    """Eager reference for shapes outside the fused route. Keep empty experts in the graph."""
+    n = len(splits)
+    outputs = []
+    for rows, scores, w1, w2 in zip(
+        x.split(splits), probs.split(splits), weights[:n], weights[n:], strict=True
+    ):
+        gate, up = F.linear(rows, w1).float().chunk(2, dim=-1)
+        hidden = F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+        outputs.append(F.linear((hidden * scores[:, None]).to(x.dtype), w2))
+    return torch.cat(outputs)
+
+
+class _ClampedFallback(torch.autograd.Function):
+    """Use the existing variable-size dispatch and its inverse for first-order gradients."""
+
+    @staticmethod
+    def forward(ctx, x, ids, probs, group, limit, *weights):
+        x, probs, offsets, order, plan = _pack(x, ids, probs, len(weights) // 2, group)
+        ctx.plan, ctx.limit, ctx.splits = plan, limit, offsets.diff().tolist()
+        ctx.save_for_backward(x, probs, order, *weights)
+        routed = _clamped_experts(x, probs, ctx.splits, limit, weights)
+        return tex.mega_moe_combine(_restore(routed, order, plan))
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, probs, order, *weights = ctx.saved_tensors
+        plan = ctx.plan
+        routed_dy = redispatch(dy[:, None, :].expand(-1, plan.topk, -1), plan)
+        # Recompute only local GEMMs. All ranks enter the same inverse exchanges,
+        # including owners with no rows and sources with all routes dropped.
+        with torch.enable_grad():
+            inputs = [v.detach().requires_grad_() for v in (x, probs, *weights)]
+            routed = _clamped_experts(*inputs[:2], ctx.splits, ctx.limit, inputs[2:])
+            dx, dp, *dw = torch.autograd.grad(routed, inputs, routed_dy.index_select(0, order))
+        dx = tex.mega_moe_combine(_restore(dx, order, plan))
+        return dx, None, _restore(dp, order, plan), None, None, *dw
 
 
 def _rtc_forward(
@@ -152,8 +193,16 @@ def _mega_moe(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group
 
 
 def _run_mega_moe(
-    x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, dtype, forward,
-    situ=False, clamp_value=0.0,
+    x,
+    expert_ids,
+    routing_weights,
+    fc1_weights,
+    fc2_weights,
+    ep_group,
+    dtype,
+    forward,
+    situ=False,
+    clamp_value=0.0,
 ):
     if x.ndim != 2 or x.dtype != dtype:
         raise ValueError(f"x must have dtype {dtype} and shape [T,H]")
@@ -183,22 +232,27 @@ def _run_mega_moe(
         not torch.compiler.is_compiling()
         and not is_fake(x)
         and ep_group is not None
-        and ep_group.size() in (8, 16)
+        and ep_group.size() > 1
         and x.is_cuda
     ):
         from ._mega_moe_peer import _peer_supported, _workspace
 
         with torch.cuda.device(x.device):
             state = _workspace(ep_group)
-            if _peer_supported(ep_group, x.device) and state.training_supported:
-                bf16, grad = dtype == torch.bfloat16, torch.is_grad_enabled()
+            bf16, grad = dtype == torch.bfloat16, torch.is_grad_enabled()
+            if (
+                ep_group.size() in (8, 16)
+                and _peer_supported(ep_group, x.device)
+                and state.training_supported
+            ):
                 # Order the admission collective after outstanding peer work, including
                 # a training call on another stream that only recorded state.done.
                 if state.fused is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.fused.done)
                 if state.done is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.done)
-                if bf16 and grad:
+                # Use identical arithmetic for eval and both passes of reentrant checkpointing.
+                if bf16 and (grad or clamp_value):
                     from ._mega_moe_train import training_forward
 
                     output = training_forward(
@@ -216,9 +270,23 @@ def _run_mega_moe(
                 else:
                     from ._mega_moe_train_route import agree_fallback_mode
 
-                    agree_fallback_mode(x, ep_group, bf16, grad, situ=situ)
+                    agree_fallback_mode(x, ep_group, bf16, grad, situ=situ, clamp_value=clamp_value)
+            else:
+                # Without the symmetric route there is no admission header. Check before
+                # choosing between peer inference and variable-size expert dispatch.
+                mode = x.new_tensor([bf16, grad, situ, clamp_value], dtype=torch.float32)
+                modes = mode.new_empty((ep_group.size(), mode.numel()))
+                torch.distributed.all_gather_into_tensor(modes.view(-1), mode, group=ep_group)
+                same = (modes == mode).all(dim=0).tolist()
+                if not all(same[:3]):
+                    raise ValueError("Expert dtype, grad mode and activation must agree")
+                if not same[3]:
+                    raise ValueError("SwiGLU clamp must match on every rank")
     if clamp_value:
-        raise NotImplementedError("Clamped SwiGLU requires the fused BF16 EP training path")
+        group = "" if ep_group is None else ep_group.group_name
+        return _ClampedFallback.apply(
+            x, expert_ids, routing_weights, group, clamp_value, *fc1_weights, *fc2_weights
+        )
     if situ:
         raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
     return forward(
@@ -257,6 +325,11 @@ def bf16_mega_moe(
     and at least 2048 tokens on one rank. SiTU-GLU requires this path and raises
     NotImplementedError if it is unavailable.
 
+    For SwiGLU, an optional positive FP32 clamp_value L applies min(gate, L)
+    and clamp(up, -L, L) before activation. Use the same limit on all ranks.
+    Clamped eager calls use the training epilogue even under no_grad, with
+    variable-size dispatch and local BF16 GEMMs for unsupported shapes.
+
     The PPU runtime compiles the expert kernels for the input precision. On
     peer-accessible EP groups, tokens and results travel through symmetric buffers.
     Inference batches with K <= 8 on two or eight SM89 PPUs use three kernels after workspace
@@ -290,11 +363,21 @@ def bf16_mega_moe(
     variable-split all-to-all for backward dispatch and return.
     """
     if clamp_value is not None:
-        if activation != "swiglu" or not 0 < clamp_value < float("inf"):
-            raise ValueError("Expected a finite positive SwiGLU clamp")
+        if activation != "swiglu":
+            raise ValueError("clamp_value only supports the swiglu activation")
+        clamp_value = ctypes.c_float(float(clamp_value)).value
+        if not 0 < clamp_value < float("inf"):
+            raise ValueError("Expected a finite positive FP32 SwiGLU clamp")
         return _run_mega_moe(
-            x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group,
-            torch.bfloat16, _bf16_forward, clamp_value=float(clamp_value),
+            x,
+            expert_ids,
+            routing_weights,
+            fc1_weights,
+            fc2_weights,
+            ep_group,
+            torch.bfloat16,
+            _bf16_forward,
+            clamp_value=clamp_value,
         )
     if activation == "situglu":
         return _run_mega_moe(

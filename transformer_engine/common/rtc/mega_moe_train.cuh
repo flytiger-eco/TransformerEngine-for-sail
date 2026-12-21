@@ -200,6 +200,12 @@ __device__ __forceinline__ float training_swiglu(float g, float u, float limit) 
   if (limit > 0.f) {
     g = g > limit ? limit : g;
     u = u > limit ? limit : (u < -limit ? -limit : u);
+#if TRAIN_FAST_FC1
+    // A clipped FP32 gate need not lie on the BF16 grid used by the lookup table.
+    if ((__float_as_uint(g) & 0xffffu) != 0u) {
+      return __fmul_rn(__fmul_rn(g, arithmetic_sigmoid(g)), u);
+    }
+#endif
   }
   return __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
 }

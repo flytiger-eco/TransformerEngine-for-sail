@@ -46,7 +46,7 @@ def _inputs(ids, dtype, experts, hidden=37, intermediate=19):
     return x, probs, w1, w2, dy
 
 
-def _reference(ids, x, probs, w1, w2, dy):
+def _reference(ids, x, probs, w1, w2, dy, clamp_value=None):
     """FP32 CPU GEMMs with rounding at the routed operator's storage boundaries."""
     dtype = x.dtype
     x, probs, *weights = [t.float().detach().requires_grad_() for t in (x, probs, *w1, *w2)]
@@ -55,6 +55,9 @@ def _reference(ids, x, probs, w1, w2, dy):
         rows, slots = torch.where(ids == expert)
         routed_x = x[rows].to(dtype).float()  # Each route returns its dX in the input dtype.
         gate, up = (routed_x @ fc1.T).to(dtype).float().chunk(2, dim=1)
+        if clamp_value is not None:
+            gate = gate.clamp(max=clamp_value)
+            up = up.clamp(-clamp_value, clamp_value)
         hidden = (F.silu(gate) * up * probs[rows, slots, None]).to(dtype).float()
         routed = (hidden @ fc2.T).to(dtype).float()
         result = result.index_add(0, rows, routed)
@@ -79,10 +82,11 @@ def _check(
     expert_slice=slice(None),
     group=None,
     hidden=37,
-    intermediate=19
+    intermediate=19,
+    clamp_value=None,
 ):
     x, probs, w1, w2, dy = _inputs(ids, dtype, experts, hidden, intermediate)
-    y_ref, (dx, dp, *dw) = _reference(ids, x, probs, w1, w2, dy)
+    y_ref, (dx, dp, *dw) = _reference(ids, x, probs, w1, w2, dy, clamp_value)
     local_dx = dx[token_slice]
     local_dp = dp[token_slice]
     local_dw = dw[:experts][expert_slice] + dw[experts:][expert_slice]
@@ -90,7 +94,12 @@ def _check(
     local_p = _device(probs[token_slice], grad=True)
     local_w1 = [_device(w, grad=True) for w in w1[expert_slice]]
     local_w2 = [_device(w, grad=True) for w in w2[expert_slice]]
-    y = _run(dtype)(local_x, _device(ids[token_slice]), local_p, local_w1, local_w2, ep_group=group)
+    args = local_x, _device(ids[token_slice]), local_p, local_w1, local_w2
+    options = {} if clamp_value is None else {"clamp_value": clamp_value}
+    y = _run(dtype)(*args, ep_group=group, **options)
+    if clamp_value is not None:
+        with torch.no_grad():
+            assert torch.equal(y, _run(dtype)(*args, ep_group=group, **options))
     grads = torch.autograd.grad(
         y, (local_x, local_p, *local_w1, *local_w2), _device(dy[token_slice])
     )
@@ -150,6 +159,20 @@ def test_bf16_activation_selection():
         te.bf16_mega_moe(*args, activation="unknown")
     with pytest.raises(NotImplementedError, match="EP8 training"):
         te.bf16_mega_moe(*args, activation="situglu")
+    with pytest.raises(ValueError, match="only supports"):
+        te.bf16_mega_moe(*args, activation="situglu", clamp_value=10)
+    for limit in (0, -1, 1e-50, 1e50, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="FP32"):
+            te.bf16_mega_moe(*args, clamp_value=limit)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_clamped_fallback(empty):
+    _require_sm89()
+    ids = torch.tensor([[0, -1], [1, 1], [-1, -1], [1, 0]], dtype=torch.int32)
+    if empty:
+        ids.fill_(-1)
+    _check(ids, torch.bfloat16, 3, clamp_value=0.375)
 
 
 def _require_sm89():
