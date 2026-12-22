@@ -815,6 +815,7 @@ def _grouped_gemm_unaligned_bf16(
         [None] * len(out_parts),
         out_parts[0].dtype,
         layout=layout,
+        m_splits=[part.size(0) for part in b_parts],
         accumulate=accumulate,
         use_split_accumulator=use_split_accumulator,
     )

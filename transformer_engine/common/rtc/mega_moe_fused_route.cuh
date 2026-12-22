@@ -15,9 +15,10 @@ enum RouteControl {
   kEntryClaim = 0,
   kRetiring = 1,
   kInvalid = 2,
-  kEntered = 8,        // one mailbox per sender
-  kRouted = 16,        // one mailbox per sender
-  kPeerHeader = 64,    // seven fields per sender
+  kEntered = 8,  // one mailbox per sender
+  kRouted = 16,  // one mailbox per sender
+  kPeerHeader = 64,
+  kHeaderWords = 9,
   kClaimCounts = 256,  // world * kMaxExperts, local scratch
 };
 
@@ -150,7 +151,7 @@ extern "C" __global__ void nvte_mega_moe_fused_pre_dispatch(
   }
   if (threadIdx.x == 0) {
     for (int dst = 0; dst < p.world; ++dst) {
-      int *header = p.control[dst] + kPeerHeader + 7 * p.rank;
+      int *header = p.control[dst] + kPeerHeader + kHeaderWords * p.rank;
       __stbl(header, p.eligible);
       __stbl(header + 1, p.hidden);
       __stbl(header + 2, p.intermediate);
@@ -158,6 +159,8 @@ extern "C" __global__ void nvte_mega_moe_fused_pre_dispatch(
       __stbl(header + 4, p.tokens);
       __stbl(header + 5, local[kInvalid]);
       __stbl(header + 6, p.topk);
+      __stbl(header + 7, p.mode);
+      __stbl(header + 8, p.clamp_bits);
     }
   }
   release_warp_writes();
@@ -167,8 +170,11 @@ extern "C" __global__ void nvte_mega_moe_fused_pre_dispatch(
     for (int src = 0; src < p.world; ++src) wait_epoch(local + kRouted + src, p.epoch);
     int max_tokens = 0;
     bool allocation_failed = false, unsupported = false, needs_capacity = false, invalid = false;
+    bool mode_mismatch = false, clamp_mismatch = false;
     for (int src = 0; src < p.world; ++src) {
-      const int *header = local + kPeerHeader + 7 * src;
+      const int *header = local + kPeerHeader + kHeaderWords * src;
+      mode_mismatch |= __ldbl(header + 7) != p.mode;
+      clamp_mismatch |= __ldbl(header + 8) != p.clamp_bits;
       int mode = __ldbl(header);
       allocation_failed |= mode == p.kOutputAllocationFailed;
       unsupported |= mode == p.kUnsupported || __ldbl(header + 1) != p.hidden ||
@@ -179,7 +185,11 @@ extern "C" __global__ void nvte_mega_moe_fused_pre_dispatch(
       max_tokens = max(max_tokens, __ldbl(header + 4));
     }
     int status = 0;
-    if (allocation_failed) {
+    if (mode_mismatch) {
+      status = 5;
+    } else if (clamp_mismatch) {
+      status = 6;
+    } else if (allocation_failed) {
       status = 4;
     } else if (unsupported || max_tokens < 2048) {
       status = 1;

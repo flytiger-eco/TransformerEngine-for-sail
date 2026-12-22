@@ -48,7 +48,7 @@ class FusedWorkspace:
         self.payload = _mapping(group, payload)
         self.capacity, self.local, self.shape = capacity, local, shape
 
-    def forward(self, x, ids, probs, fc1, fc2, group):
+    def forward(self, x, ids, probs, fc1, fc2, group, mode=0, clamp_bits=0):
         stream = torch.cuda.current_stream(self.control[0].device)
         stream.wait_event(self.done)
         shape = (x.size(1), fc2[0].size(1), len(fc1), group.size(), ids.size(1))
@@ -68,6 +68,8 @@ class FusedWorkspace:
                 group.rank(),
                 self.capacity if configured else 0,
                 self.epoch,
+                mode,
+                clamp_bits,
             )
             self.done.record(stream)
             if status == 0:
@@ -78,6 +80,10 @@ class FusedWorkspace:
                 raise ValueError("Expected expert IDs in range or -1")
             if status == 4:
                 raise torch.OutOfMemoryError("A rank could not allocate its MegaMoE output")
+            if status == 5:
+                raise ValueError("Expert dtype, grad mode and activation must agree")
+            if status == 6:
+                raise ValueError("SwiGLU clamp must match on every rank")
             if status != 3:
                 raise RuntimeError(f"Unexpected MegaMoE pre-dispatch status {status}")
             # All ranks finished the previous epoch and requested the same

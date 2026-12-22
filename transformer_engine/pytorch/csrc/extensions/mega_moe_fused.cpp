@@ -92,8 +92,8 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
                                            const Weights &fc1, const Weights &fc2,
                                            const Weights &control, const Weights &payload,
                                            const std::optional<Tensor> &scratch,
-                                           FusedStatus &mailbox, int rank, int capacity,
-                                           int epoch) {
+                                           FusedStatus &mailbox, int rank, int capacity, int epoch,
+                                           int mode, int clamp_bits) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && ids.dim() == 2 && ids.device() == x.device() &&
                   ids.scalar_type() == at::kInt && ids.size(0) == x.size(0) && ids.size(1) > 0 &&
                   ids.size(1) <= INT_MAX && probs.sizes() == ids.sizes() &&
@@ -117,6 +117,8 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
   p.world = control.size();
   p.topk = ids.size(1);
   p.epoch = epoch;
+  p.mode = mode;
+  p.clamp_bits = clamp_bits;
   p.capacity = capacity;
   p.x = x.data_ptr();
   p.ids = ids.data_ptr<int>();
@@ -137,10 +139,12 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
   p.status = p.control[rank] + MegaMoEFusedArgs::kControlWords - 4;
   p.host_status = mailbox.mapped;
 
-  bool eligible = x.device() == control[rank].device() && x.scalar_type() == at::kBFloat16 &&
-                  p.topk <= 8 && p.hidden > 0 && p.intermediate > 0 && p.hidden % 256 == 0 &&
-                  p.intermediate % 256 == 0 && p.experts <= p.kMaxExperts &&
-                  p.tokens < (INT_MAX - 8192) / (p.world * p.topk);
+  // Nonstandard activations still participate in admission, but cannot use the plain layers.
+  constexpr int kSiTU = 8;
+  bool eligible = !clamp_bits && !(mode & kSiTU) && x.device() == control[rank].device() &&
+                  x.scalar_type() == at::kBFloat16 && p.topk <= 8 && p.hidden > 0 &&
+                  p.intermediate > 0 && p.hidden % 256 == 0 && p.intermediate % 256 == 0 &&
+                  p.experts <= p.kMaxExperts && p.tokens < (INT_MAX - 8192) / (p.world * p.topk);
   for (int e = 0; eligible && e < p.experts; ++e) {
     auto usable = [&](const Tensor &w, int rows, int cols) {
       return w.sizes() == at::IntArrayRef({rows, cols}) && w.device() == x.device() &&

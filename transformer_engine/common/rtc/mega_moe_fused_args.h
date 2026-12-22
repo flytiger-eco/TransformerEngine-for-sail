@@ -55,6 +55,7 @@ struct MegaMoEFusedArgs {
   int *work_count;  // FC1 work queue cursor
   int *status;      // Device [decision, max_tokens] used by both speculative layers
   int tokens, hidden, intermediate, experts, rank, world, topk, capacity, epoch, eligible;
+  int mode, clamp_bits;  // EP2 admission, including ranks that need the grouped fallback.
   long long x_stride0, x_stride1, id_stride0, id_stride1, prob_stride0, prob_stride1;
   int *slot_rows;  // Local source slot -> ordinal within the source expert list
 };
