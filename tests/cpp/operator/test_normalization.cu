@@ -4,6 +4,7 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -326,6 +327,48 @@ INSTANTIATE_TEST_SUITE_P(
     NormTestSuite::ParamType{false, RMSNorm, DType::kBFloat16, DType::kFloat8E4M3,
                              {2048, 768}, true, false, false}));
 
+// An optional amax pointer is not part of the cached normalization plan key.
+// Exercise both output variants at each width with a shared plan.
+TEST(RMSNormTest, OptionalAmaxOnCachedPlan) {
+  cudaDeviceProp prop;
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
+  constexpr size_t rows = 257;
+  for (size_t hidden : {512, 1024, 1536, 3584, 7168}) {
+    SCOPED_TRACE(hidden);
+    const std::vector<size_t> shape{rows, hidden};
+    constexpr auto dtype = DType::kBFloat16;
+    Tensor x("x", shape, dtype), gamma("gamma", std::vector<size_t>{hidden}, dtype);
+    Tensor plain("plain", shape, dtype), tracked("tracked", shape, dtype);
+    Tensor rs("rs", std::vector<size_t>{rows}, DType::kFloat32);
+    Tensor peak("peak", std::vector<size_t>{1}, DType::kFloat32);
+    fillUniform(&x);
+    fillUniform(&gamma);
+    fillCase<float>(&peak, zeros);
+    TensorWrapper with_amax(tracked.rowwise_dptr(), shape, dtype,
+                            static_cast<float *>(peak.rowwise_dptr()));
+    auto forward = [&](NVTETensor output, Tensor &workspace) {
+      nvte_rmsnorm_fwd(x.data(), gamma.data(), 1e-5f, output, rs.data(), workspace.data(),
+                       prop.multiProcessorCount, false, 0);
+    };
+    Tensor query;
+    forward(plain.data(), query);
+    Tensor workspace("workspace", query.rowwise_shape(), query.dtype());
+    forward(plain.data(), workspace);
+    forward(with_amax.data(), workspace);
+    plain.to_cpu();
+    tracked.to_cpu();
+    peak.to_cpu();
+    const auto *values = plain.rowwise_cpu_dptr<bf16>();
+    EXPECT_EQ(std::memcmp(values, tracked.rowwise_cpu_dptr<bf16>(), rows * hidden * sizeof(bf16)), 0);
+    float expected = 0.f;
+    for (size_t i = 0; i < rows * hidden; ++i) {
+      expected = std::max(expected, std::abs(static_cast<float>(values[i])));
+    }
+    EXPECT_GT(expected, 0.f);
+    EXPECT_EQ(*peak.rowwise_cpu_dptr<float>(), expected);
+  }
+}
+
 // Tuned-bucket suite: Te backend, RMSNorm, matched in/out dtypes only (the tuned
 // table registers matched WTYPE/ITYPE/OTYPE triples; mixed dtypes stay on the
 // general path and are already covered above). Both plain Backward and fused
@@ -339,6 +382,17 @@ INSTANTIATE_TEST_SUITE_P(
       for (const auto& shape : tuned_test_cases) {
         for (const bool fused_bwd_add : {false, true}) {
           v.emplace_back(false, NormType::RMSNorm, dt, dt, shape, false, false, fused_bwd_add);
+        }
+      }
+      if (dt == DType::kBFloat16) {
+        // Low-rank Q, latent experts and residual stream. Include partial row tiles.
+        for (size_t hidden : {1536, 3584, 7168}) {
+          for (size_t rows : {1, 129, 4096}) {
+            for (bool add : {false, true}) {
+              v.emplace_back(false, NormType::RMSNorm, dt, dt, std::make_pair(rows, hidden),
+                             rows == 129, false, add);
+            }
+          }
         }
       }
     }

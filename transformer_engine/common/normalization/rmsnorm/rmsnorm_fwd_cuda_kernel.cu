@@ -240,6 +240,11 @@ REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 1024, fp32, fp32, fp32, fp32, 1,
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 1024, fp16, fp16, fp16, fp32, 1, 4, 1, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 1024, bf16, bf16, bf16, fp32, 1, 4, 1, 16);
 
+// Exact BF16 tiles for the Q projection, latent MoE and decoder residual stream.
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 1536, bf16, bf16, bf16, fp32, 1, 1, 2, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 3584, bf16, bf16, bf16, fp32, 1, 1, 4, 8);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 7168, bf16, bf16, bf16, fp32, 1, 1, 4, 16);
+
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 2048, bf16, bf16, fp8e4m3, fp32, 1, 4, 1, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 2048, fp16, fp16, fp8e4m3, fp32, 1, 4, 1, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, tuned, 2048, fp32, fp32, fp8e4m3, fp32, 1, 4, 1, 16);

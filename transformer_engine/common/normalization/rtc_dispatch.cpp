@@ -189,15 +189,20 @@ void register_launcher(const RowStripKernels& kernels,
                        int threads_per_cta, int dynamic_smem_bytes, int ctas_per_row,
                        bool needs_cooperative, int barrier_bytes_per_col,
                        int workspace_bytes_per_col, int dgamma_part_bytes_per_col,
-                       StaticFallback<ParamsT> static_fallback, size_t required_row_multiple) {
+                       StaticFallback<ParamsT> static_fallback, size_t required_row_multiple,
+                       KernelEntry no_amax = {}, int rows_per_cta = 1) {
   auto closure = [kernels, rtc_source, filename, threads_per_cta, dynamic_smem_bytes,
                   ctas_per_row, needs_cooperative, barrier_bytes_per_col, workspace_bytes_per_col,
-                  dgamma_part_bytes_per_col, static_fallback](LaunchParams<ParamsT>& launch_params,
-                                                              const bool configure_params) {
+                  dgamma_part_bytes_per_col, static_fallback, no_amax, rows_per_cta](
+                     LaunchParams<ParamsT>& launch_params, const bool configure_params) {
     if (try_static_fallback(static_fallback, launch_params, configure_params)) {
       return;
     }
-    const auto& [label, kernel_expr] = kernels.select(launch_params.params.rows);
+    // amax is not part of the cached plan key. Recheck the output at execution.
+    const auto& params = launch_params.params;
+    const auto& [label, kernel_expr] = !no_amax.label.empty() && params.amax == nullptr
+                                           ? no_amax
+                                           : kernels.select(params.rows);
     auto& mgr = rtc::KernelManager::instance();
     if (!mgr.is_compiled(label)) {
       compile_norm_kernel(mgr, label, kernel_expr, rtc_source, filename);
@@ -209,6 +214,11 @@ void register_launcher(const RowStripKernels& kernels,
       launch_params.params.ctas_per_row = ctas_per_row;
       launch_params.params.ctas_per_col =
           launch_params.multiprocessorCount * ctas_per_sm / ctas_per_row;
+      if (!no_amax.label.empty() && params.rows > 0) {
+        // Single-CTA rows need no workspace. Both variants can use the same grid.
+        launch_params.params.ctas_per_col =
+            std::min(params.ctas_per_col, 1 + (params.rows - 1) / rows_per_cta);
+      }
       if (ctas_per_row > 1) {
         launch_params.barrier_bytes = barrier_bytes_per_col * launch_params.params.ctas_per_col;
         launch_params.workspace_bytes = workspace_bytes_per_col * launch_params.params.ctas_per_col;
@@ -342,8 +352,14 @@ void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
                      ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden,
                      ",cr=", cr, ",wm=", wm, ",wn=", wn, ",bl=", bl);
   const std::string traits_expr = kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl);
-  const auto kernels = rmsnorm_row_strips(
-      label, "&::transformer_engine::normalization::rmsnorm_fwd_tuned_kernel<" + traits_expr, wm, wn);
+  const std::string prefix =
+      "&::transformer_engine::normalization::rmsnorm_fwd_tuned_kernel<" + traits_expr;
+  const auto kernels = rmsnorm_row_strips(label, prefix, wm, wn);
+  KernelEntry no_amax;
+  if (cr == 1 && (wm == 1 || wn == 1) && wt == DType::kBFloat16 && it == wt && ot == wt &&
+      (hidden == 512 || hidden == 1024 || hidden == 1536 || hidden == 3584 || hidden == 7168)) {
+    no_amax = {label + ",no_amax", prefix + ", false, false>"};
+  }
   const int threads_per_cta = wm * wn * 32;
   const int smem_bytes = stats_smem_bytes(ct, wm, wn);
   const int sizeof_stats_t = (ct == DType::kFloat32) ? 8 : 4;
@@ -352,7 +368,7 @@ void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   register_launcher<ForwardKernelParams>(
       kernels, string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu,
       "rmsnorm_fwd_kernel.cu", key, threads_per_cta, smem_bytes, cr, /*needs_cooperative=*/cr > 1,
-      barrier_per_col, workspace_per_col, 0, static_fallback, 1);
+      barrier_per_col, workspace_per_col, 0, static_fallback, 1, no_amax, wm);
 }
 
 void register_rmsnorm_fwd_pipe(DType wt, DType it, DType ot, DType ct, int hidden, int cr, int wm,

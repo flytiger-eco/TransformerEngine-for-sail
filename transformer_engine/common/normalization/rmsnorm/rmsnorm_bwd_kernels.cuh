@@ -254,9 +254,9 @@ __global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_fi
   for (uint32_t col = c, col_out = c_out; col < Kernel_traits::COLS;
        col += COL_STRIDE, col_out += COL_STRIDE / 2) {
     // Each thread sums over NUM_ELT columns.
-    Vec<compute_t, NUM_ELT> dbeta_local, dgamma_local;
+    Vec<compute_t, NUM_ELT> dgamma_local;
     memset(&dgamma_local, 0, sizeof(dgamma_local));
-    for (uint32_t row = warp; row < params.ctas_per_col; row += Kernel_traits::ROWS_PER_CTA) {
+    auto accumulate = [&](uint32_t row) {
       index_t idx = row * Kernel_traits::COLS + col;
 
       Vec<compute_t, NUM_ELT> dgamma_part;
@@ -265,6 +265,22 @@ __global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_fi
       for (int it = 0; it < NUM_ELT; it++) {
         dgamma_local.data.elt[it] += dgamma_part.data.elt[it];
       }
+    };
+    // Narrow BF16 rows leave too few column blocks to hide the latency of
+    // reading partial gradients. Issue multiple loads in parallel, keeping
+    // each lane's FP32 additions in the original order.
+    constexpr int stride = Kernel_traits::ROWS_PER_CTA;
+    constexpr int cols = Kernel_traits::HIDDEN_SIZE;
+    if constexpr (detail::is_same_v<weight_t, bf16> &&
+                  (cols == 512 || cols == 1024 || cols == 1536)) {
+      if (params.ctas_per_col <= stride) {
+        if (warp < params.ctas_per_col) accumulate(warp);
+      } else {
+#pragma unroll 8
+        for (uint32_t row = warp; row < params.ctas_per_col; row += stride) accumulate(row);
+      }
+    } else {
+      for (uint32_t row = warp; row < params.ctas_per_col; row += stride) accumulate(row);
     }
 
     void *smem_gamma = smem_;

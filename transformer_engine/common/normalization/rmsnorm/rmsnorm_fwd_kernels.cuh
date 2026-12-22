@@ -36,7 +36,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <typename Ktraits, bool MaskPartialStrip = false>
+template <typename Ktraits, bool MaskPartialStrip = false, bool MayComputeAmax = true>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_kernel(
     ForwardKernelParams params) {
   enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
@@ -56,8 +56,13 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
   using Ovec = typename Ktraits::Ovec;
   using Wvec = typename Ktraits::Wvec;
 
-  using Stats = typename Ktraits::Stats;
-  using stats_t = typename Stats::stats_t;
+  // These exact BF16 tiles replace general kernels, which use sum(x*x) in FP32.
+  // Preserve the two-pass statistics used by the other tuned configurations.
+  constexpr bool direct_rms = detail::is_same_v<output_t, bf16> &&
+                              (Ktraits::COLS == 1536 || Ktraits::COLS == 3584 ||
+                               Ktraits::COLS == 7168);
+  using Stats = detail::conditional_t<direct_rms, Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>,
+                                      typename Ktraits::Stats>;
 
   extern __shared__ char smem_[];
 
@@ -93,7 +98,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
     scale = *reinterpret_cast<compute_t *>(params.scale);
   }
   compute_t amax = 0;
-  const bool requires_amax = params.amax != nullptr;
+  const bool requires_amax = MayComputeAmax && params.amax != nullptr;
 
   auto visit_row = [&](auto row, bool row_valid) {
     Ivec x[LDGS];
@@ -108,21 +113,33 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
       idx += VEC_COLS_PER_LDG;
     }
 
-    // 保持基线的两趟统计和归约顺序，不能用代数等价替代逐字节一致。
-    // 每趟从 packed x[] 精确转换，避免额外保留整行 FP32 中间数组。
-    stats_t s = stats.template compute_from<LDGS, NUM_ELTS>(
-        [&](int it, compute_t (&v)[NUM_ELTS]) {
+    compute_t rs;
+    if constexpr (direct_rms) {
+      compute_t sum_sq = 0;
 #pragma unroll
-          for (int jt = 0; jt < NUM_ELTS; jt++) {
-            v[jt] = compute_t(x[it].data.elt[jt]);
-          }
-        },
-        rn);
+      for (int it = 0; it < LDGS; ++it) {
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; ++jt) {
+          const compute_t v = x[it].data.elt[jt];
+          sum_sq += v * v;
+        }
+      }
+      rs = rsqrtf(stats.allreduce(sum_sq, Sum<compute_t>{}) * rn + params.epsilon);
+    } else {
+      using stats_t = typename Stats::stats_t;
+      stats_t s = stats.template compute_from<LDGS, NUM_ELTS>(
+          [&](int it, compute_t (&v)[NUM_ELTS]) {
+#pragma unroll
+            for (int jt = 0; jt < NUM_ELTS; jt++) {
+              v[jt] = compute_t(x[it].data.elt[jt]);
+            }
+          },
+          rn);
+      compute_t mu = Get<0>::of<stats_t, compute_t>(s);
+      compute_t m2 = Get<1>::of<stats_t, compute_t>(s);
+      rs = rsqrtf(rn * m2 + mu * mu + params.epsilon);
+    }
     if (!row_valid) return;
-
-    compute_t mu = Get<0>::of<stats_t, compute_t>(s);
-    compute_t m2 = Get<1>::of<stats_t, compute_t>(s);
-    compute_t rs = rsqrtf(rn * m2 + mu * mu + params.epsilon);
 
     if (bidn == 0 && warp_n == 0 && lane == 0) {
       rs_ptr[row] = rs;
