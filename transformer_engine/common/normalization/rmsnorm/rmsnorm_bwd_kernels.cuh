@@ -537,6 +537,425 @@ __launch_bounds__(WARPS_M *WARPS_N *THREADS_PER_WARP) void rmsnorm_bwd_finalize_
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// V900-specific RMSNorm backward kernels (dispatched only when
+// cuda::sm_arch() == 90 && is_ppu_device()).
+// ---------------------------------------------------------------------------
+template <typename Ktraits, bool FusedAdd, bool MaskPartialStrip = false>
+__global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_v900_tuned_kernel(
+    BackwardKernelParams params) {
+  enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
+  enum { WARPS_M = Ktraits::WARPS_M };
+  enum { WARPS_N = Ktraits::WARPS_N };
+  enum { THREADS_PER_ROW = Ktraits::THREADS_PER_ROW };
+  enum { COLS = Ktraits::COLS };
+  enum { BYTES_PER_ROW = Ktraits::BYTES_PER_ROW };
+  enum { LDGS = Ktraits::LDGS };
+  enum { NUM_ELTS = Ktraits::NUM_ELTS };
+  enum { THREADS_PER_WARP = Ktraits::THREADS_PER_WARP };
+  enum { CTAS_PER_ROW = Ktraits::CTAS_PER_ROW };
+
+  using compute_t = typename Ktraits::compute_t;
+  using index_t = typename Ktraits::index_t;
+  using weight_t = typename Ktraits::weight_t;
+  using Ivec = typename Ktraits::Ivec;
+  using Ovec = typename Ktraits::Ovec;
+  using Wvec = typename Ktraits::Wvec;
+  using Cvec = typename Ktraits::Cvec;
+  using ScalarReducer = transformer_engine::Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>;
+
+  extern __shared__ char smem_[];
+
+  const index_t tidx = threadIdx.x;
+  const index_t bidn = blockIdx.x % CTAS_PER_ROW;
+  const index_t bidm = blockIdx.x / CTAS_PER_ROW;
+  const index_t lane = tidx % THREADS_PER_WARP;
+  const index_t warp = tidx / THREADS_PER_WARP;
+  const index_t warp_m = warp / Ktraits::WARPS_N;
+  const index_t warp_n = warp % Ktraits::WARPS_N;
+  const index_t tid_r = warp_n * THREADS_PER_WARP + lane;
+
+  const index_t r = bidm * Ktraits::ROWS_PER_CTA + warp_m;
+  const index_t c = bidn * THREADS_PER_ROW + warp_n * THREADS_PER_WARP + lane;
+
+  static_assert(COLS == THREADS_PER_ROW * LDGS * NUM_ELTS * CTAS_PER_ROW);
+
+  // Stage gamma in static SMEM for high-LDGS single-row CTAs within a safe 32 KiB budget
+  // to relieve register pressure and improve SM occupancy.
+  constexpr bool USE_GAMMA_SMEM =
+      (WARPS_M == 1 && CTAS_PER_ROW == 1 && LDGS >= 4 && (COLS * sizeof(weight_t) <= 32 * 1024));
+  __shared__ weight_t smem_gamma[USE_GAMMA_SMEM ? COLS : 1];
+
+  Cvec dzy_sum[LDGS];
+#pragma unroll
+  for (int it = 0; it < LDGS; it++) {
+    dzy_sum[it].clear();
+  }
+
+  constexpr size_t smem_wgrad_bytes =
+      (WARPS_M == 1 || CTAS_PER_ROW > 1) ? 0 : Ktraits::SMEM_BYTES_WGRAD;
+  compute_t *smem_wgrad = reinterpret_cast<compute_t *>(smem_);
+  char *smem_dgrad = smem_ + smem_wgrad_bytes;
+
+  ScalarReducer reducer(params, bidm, bidn, warp_m, warp_n, lane, smem_dgrad);
+  Sum<compute_t> sum;
+
+  constexpr compute_t rn = 1.f / static_cast<compute_t>(COLS);
+  const compute_t g_shift = params.zero_centered_gamma ? compute_t(1.0f) : compute_t(0.f);
+
+  Wvec gamma[USE_GAMMA_SMEM ? 1 : LDGS];
+  if constexpr (USE_GAMMA_SMEM) {
+    for (index_t v = tidx; v < Ktraits::VEC_COLS; v += Ktraits::THREADS_PER_CTA) {
+      Wvec gtmp;
+      gtmp.load_from(params.gamma, v);
+      gtmp.store_to(smem_gamma, v);
+    }
+    __syncthreads();
+  } else {
+    index_t idx = c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      gamma[it].load_from(params.gamma, idx);
+      idx += Ktraits::VEC_COLS_PER_LDG;
+    }
+  }
+
+  const int strip_offset = MaskPartialStrip ? static_cast<int>(warp_m) : 0;
+#pragma unroll 1
+  for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
+    const bool row_valid = !MaskPartialStrip || row < params.rows;
+    const compute_t rs_r =
+        row_valid ? static_cast<const compute_t *>(params.rs)[row] : compute_t(0.f);
+
+    Ivec x[LDGS];
+    Ovec dz[LDGS];
+    size_t idx = static_cast<size_t>(row) * Ktraits::VEC_COLS + c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      if (row_valid) {
+        dz[it].load_from(params.dz, idx);
+        x[it].load_from(params.x, idx);
+      }
+      idx += Ktraits::VEC_COLS_PER_LDG;
+    }
+    compute_t mdyy_local = 0.f;
+    if (row_valid) {
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        Wvec g_vec;
+        if constexpr (USE_GAMMA_SMEM) {
+          g_vec.load_from(smem_gamma, c + it * Ktraits::VEC_COLS_PER_LDG);
+        } else {
+          g_vec = gamma[it];
+        }
+        compute_t xf[NUM_ELTS], dzf[NUM_ELTS], gf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(x[it], xf);
+        rmsnorm_detail::unpack_vec_to_compute(dz[it], dzf);
+        rmsnorm_detail::unpack_vec_to_compute(g_vec, gf);
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          compute_t y_tmp = rs_r * xf[jt];
+          compute_t dy_tmp = (gf[jt] + g_shift) * dzf[jt];
+          mdyy_local = fmaf(dy_tmp, y_tmp, mdyy_local);
+          dzy_sum[it].data.elt[jt] = fmaf(dzf[jt], y_tmp, dzy_sum[it].data.elt[jt]);
+        }
+      }
+    }
+
+    mdyy_local = reducer.allreduce(row_valid ? mdyy_local : compute_t(0.f), sum);
+    if (!row_valid) continue;
+    const compute_t c2 = rs_r * (mdyy_local * rn);
+
+    idx = static_cast<size_t>(row) * Ktraits::VEC_COLS + c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      Wvec g_vec;
+      if constexpr (USE_GAMMA_SMEM) {
+        g_vec.load_from(smem_gamma, c + it * Ktraits::VEC_COLS_PER_LDG);
+      } else {
+        g_vec = gamma[it];
+      }
+      compute_t xf[NUM_ELTS], dzf[NUM_ELTS], gf[NUM_ELTS], dxf[NUM_ELTS];
+      rmsnorm_detail::unpack_vec_to_compute(x[it], xf);
+      rmsnorm_detail::unpack_vec_to_compute(dz[it], dzf);
+      rmsnorm_detail::unpack_vec_to_compute(g_vec, gf);
+      dx_add_t<Ivec, Ovec, FusedAdd> temp;
+      if constexpr (FusedAdd) {
+        temp.add.load_from(params.add, idx);
+        compute_t addf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(temp.add, addf);
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          dxf[jt] = rs_r * ((gf[jt] + g_shift) * dzf[jt] - c2 * xf[jt]) + addf[jt];
+        }
+      } else {
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          dxf[jt] = rs_r * ((gf[jt] + g_shift) * dzf[jt] - c2 * xf[jt]);
+        }
+      }
+      rmsnorm_detail::pack_compute_to_vec(dxf, temp.dx);
+      temp.dx.store_to(params.dx, idx);
+      idx += Ktraits::VEC_COLS_PER_LDG;
+    }
+  }  // end: grid stride loop
+
+  if constexpr (WARPS_M == 1) {
+    size_t idx = static_cast<size_t>(r) * Ktraits::VEC_COLS + c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      dzy_sum[it].store_to(params.dgamma_part, idx);
+      idx += Ktraits::VEC_COLS_PER_LDG;
+    }
+  } else {
+    static_assert(WARPS_M == 1 || Ktraits::CTAS_PER_ROW == 1,
+                  "Multiple rows per CTA not supported for Multi-CTA.");
+    enum { NUM_RES = COLS / Ktraits::THREADS_PER_CTA };
+    static_assert(NUM_RES * Ktraits::THREADS_PER_CTA == COLS, "");
+
+    index_t idx = warp_m * Ktraits::VEC_COLS + tid_r;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      dzy_sum[it].store_to(smem_wgrad, idx);
+      idx += Ktraits::VEC_COLS_PER_LDG;
+    }
+
+    __syncthreads();
+    compute_t cta_dzy_sum[NUM_RES];
+    memset(cta_dzy_sum, 0, sizeof(compute_t) * NUM_RES);
+    for (int it = 0, r_it = 0; it < WARPS_M; it++, r_it += COLS) {
+      for (int jt = 0; jt < NUM_RES; jt++) {
+        cta_dzy_sum[jt] += smem_wgrad[r_it + tidx + jt * Ktraits::THREADS_PER_CTA];
+      }
+    }
+
+    compute_t *dgamma_part = static_cast<compute_t *>(params.dgamma_part) +
+                             static_cast<size_t>(bidm) * COLS + tidx;
+    for (int jt = 0; jt < NUM_RES; jt++) {
+      *dgamma_part = cta_dzy_sum[jt];
+      dgamma_part += Ktraits::THREADS_PER_CTA;
+    }
+  }
+}
+
+// Fast 1-barrier padded-SMEM reduction with 2x-unrolled ILP for V900 backward finalize.
+template <typename Kernel_traits>
+__global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_v900_finalize_kernel(
+    BackwardKernelParams params) {
+  using compute_t = typename Kernel_traits::compute_t;
+  using weight_t = typename Kernel_traits::weight_t;
+
+  enum { NUM_ELT = Kernel_traits::ELTS_PER_LDG };
+  enum { THREADS_PER_WARP = Kernel_traits::THREADS_PER_WARP };
+  enum { ROWS_PER_CTA = Kernel_traits::ROWS_PER_CTA };
+
+  __shared__ compute_t smem_pad[ROWS_PER_CTA][THREADS_PER_WARP * NUM_ELT + 1];
+
+  const uint32_t bidn = blockIdx.x;
+  const uint32_t tidx = threadIdx.x;
+  const uint32_t warp = tidx / THREADS_PER_WARP;
+  const uint32_t lane = tidx % THREADS_PER_WARP;
+
+  const uint32_t c = bidn * THREADS_PER_WARP + lane;
+  constexpr uint32_t COL_STRIDE = Kernel_traits::CTAS * THREADS_PER_WARP;
+  const uint32_t num_rows = params.ctas_per_col;
+
+  for (uint32_t col = c; col < Kernel_traits::COLS; col += COL_STRIDE) {
+    Vec<compute_t, NUM_ELT> acc0, acc1;
+    acc0.clear();
+    acc1.clear();
+    uint32_t row = warp;
+    for (; row + ROWS_PER_CTA < num_rows; row += 2 * ROWS_PER_CTA) {
+      Vec<compute_t, NUM_ELT> p0, p1;
+      p0.load_from(params.dgamma_part, static_cast<size_t>(row) * Kernel_traits::COLS + col);
+      p1.load_from(params.dgamma_part,
+                   static_cast<size_t>(row + ROWS_PER_CTA) * Kernel_traits::COLS + col);
+#pragma unroll
+      for (int it = 0; it < NUM_ELT; it++) {
+        acc0.data.elt[it] += p0.data.elt[it];
+        acc1.data.elt[it] += p1.data.elt[it];
+      }
+    }
+    if (row < num_rows) {
+      Vec<compute_t, NUM_ELT> p0;
+      p0.load_from(params.dgamma_part, static_cast<size_t>(row) * Kernel_traits::COLS + col);
+#pragma unroll
+      for (int it = 0; it < NUM_ELT; it++) {
+        acc0.data.elt[it] += p0.data.elt[it];
+      }
+    }
+#pragma unroll
+    for (int it = 0; it < NUM_ELT; it++) {
+      smem_pad[warp][lane * NUM_ELT + it] = acc0.data.elt[it] + acc1.data.elt[it];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      Vec<weight_t, NUM_ELT> dgamma_out;
+#pragma unroll
+      for (int it = 0; it < NUM_ELT; it++) {
+        compute_t s = 0.f;
+#pragma unroll
+        for (int w = 0; w < ROWS_PER_CTA; w++) {
+          s += smem_pad[w][lane * NUM_ELT + it];
+        }
+        dgamma_out.data.elt[it] = static_cast<weight_t>(s);
+      }
+      dgamma_out.store_to(params.dgamma, col);
+    }
+    if (col + COL_STRIDE < Kernel_traits::COLS) {
+      __syncthreads();
+    }
+  }
+}
+
+// Sub-warp backward kernel for small hidden sizes on V900 (e.g. N=128 BF16/FP16).
+// 16 threads/row = 2 rows/warp, full 16B coalesced uint4 loads/stores,
+// packed bf162/half2 conversions, zero intra-loop __syncthreads().
+template <typename weight_t, typename input_t, typename output_t, typename compute_t,
+          typename index_t, uint32_t HIDDEN_SIZE, uint32_t THREADS_PER_ROW,
+          uint32_t THREADS_PER_CTA, uint32_t BYTES_PER_LDG, bool FusedAdd>
+__global__ __launch_bounds__(THREADS_PER_CTA) void rmsnorm_bwd_v900_subwarp_kernel(
+    BackwardKernelParams params) {
+  enum { NUM_ELTS = BYTES_PER_LDG / sizeof(input_t) };
+  enum { VEC_COLS = HIDDEN_SIZE / NUM_ELTS };
+  enum { LDGS = VEC_COLS / THREADS_PER_ROW };
+  enum { ROWS_PER_WARP = THREADS_PER_WARP / THREADS_PER_ROW };
+  enum { ROWS_PER_CTA = THREADS_PER_CTA / THREADS_PER_ROW };
+
+  static_assert(THREADS_PER_ROW > 0 && (THREADS_PER_ROW & (THREADS_PER_ROW - 1)) == 0);
+  static_assert(THREADS_PER_ROW <= THREADS_PER_WARP);
+  static_assert(LDGS * THREADS_PER_ROW * NUM_ELTS == HIDDEN_SIZE);
+  static_assert(THREADS_PER_CTA % THREADS_PER_WARP == 0);
+  static_assert(ROWS_PER_CTA * (HIDDEN_SIZE + 1) * sizeof(compute_t) <= 48 * 1024,
+                "Sub-warp backward wgrad shared memory exceeds 48 KiB limit");
+
+  using Ivec = Vec<input_t, NUM_ELTS>;
+  using Ovec = Vec<output_t, NUM_ELTS>;
+  using Wvec = Vec<weight_t, NUM_ELTS>;
+
+  const index_t tidx = threadIdx.x;
+  const index_t warp = tidx / THREADS_PER_WARP;
+  const index_t lane = tidx % THREADS_PER_WARP;
+  const index_t row_in_warp = lane / THREADS_PER_ROW;
+  const index_t row_in_cta = warp * ROWS_PER_WARP + row_in_warp;
+  const index_t col = lane % THREADS_PER_ROW;
+
+  const index_t warp_row0 = blockIdx.x * ROWS_PER_CTA + warp * ROWS_PER_WARP;
+  const index_t stride = params.ctas_per_col * ROWS_PER_CTA;
+
+  const compute_t g_shift = params.zero_centered_gamma ? compute_t(1.f) : compute_t(0.f);
+  compute_t g_f[LDGS][NUM_ELTS];
+#pragma unroll
+  for (int it = 0; it < LDGS; it++) {
+    Wvec gv;
+    gv.load_from(params.gamma, col + it * THREADS_PER_ROW);
+    rmsnorm_detail::unpack_vec_to_compute(gv, g_f[it]);
+#pragma unroll
+    for (int jt = 0; jt < NUM_ELTS; jt++) {
+      g_f[it][jt] += g_shift;
+    }
+  }
+
+  compute_t dzy_sum[LDGS][NUM_ELTS];
+#pragma unroll
+  for (int it = 0; it < LDGS; it++) {
+#pragma unroll
+    for (int jt = 0; jt < NUM_ELTS; jt++) {
+      dzy_sum[it][jt] = 0.f;
+    }
+  }
+
+  constexpr compute_t rn = 1.f / compute_t(HIDDEN_SIZE);
+  const compute_t *rs_ptr = static_cast<const compute_t *>(params.rs);
+
+  for (index_t base = warp_row0; base < params.rows; base += stride) {
+    const index_t row = base + row_in_warp;
+    const bool row_valid = row < params.rows;
+    const compute_t rs_r = row_valid ? rs_ptr[row] : compute_t(0.f);
+
+    Ivec xv[LDGS];
+    Ovec dzv[LDGS];
+    compute_t mdyy = 0.f;
+    if (row_valid) {
+      size_t idx = static_cast<size_t>(row) * VEC_COLS + col;
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        dzv[it].load_from(params.dz, idx);
+        xv[it].load_from(params.x, idx);
+        idx += THREADS_PER_ROW;
+        compute_t xf[NUM_ELTS], dzf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(xv[it], xf);
+        rmsnorm_detail::unpack_vec_to_compute(dzv[it], dzf);
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          compute_t y_tmp = rs_r * xf[jt];
+          compute_t dy_tmp = g_f[it][jt] * dzf[jt];
+          mdyy = fmaf(dy_tmp, y_tmp, mdyy);
+          dzy_sum[it][jt] = fmaf(dzf[jt], y_tmp, dzy_sum[it][jt]);
+        }
+      }
+    }
+
+#pragma unroll
+    for (int offset = THREADS_PER_ROW / 2; offset > 0; offset >>= 1) {
+      mdyy += __shfl_xor_sync(0xffffffff, mdyy, offset, THREADS_PER_ROW);
+    }
+
+    if (row_valid) {
+      const compute_t c2 = rs_r * (mdyy * rn);
+      size_t idx = static_cast<size_t>(row) * VEC_COLS + col;
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        compute_t xf[NUM_ELTS], dzf[NUM_ELTS], dxf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(xv[it], xf);
+        rmsnorm_detail::unpack_vec_to_compute(dzv[it], dzf);
+        dx_add_t<Ivec, Ovec, FusedAdd> temp;
+        if constexpr (FusedAdd) {
+          temp.add.load_from(params.add, idx);
+          compute_t addf[NUM_ELTS];
+          rmsnorm_detail::unpack_vec_to_compute(temp.add, addf);
+#pragma unroll
+          for (int jt = 0; jt < NUM_ELTS; jt++) {
+            dxf[jt] = rs_r * (g_f[it][jt] * dzf[jt] - c2 * xf[jt]) + addf[jt];
+          }
+        } else {
+#pragma unroll
+          for (int jt = 0; jt < NUM_ELTS; jt++) {
+            dxf[jt] = rs_r * (g_f[it][jt] * dzf[jt] - c2 * xf[jt]);
+          }
+        }
+        rmsnorm_detail::pack_compute_to_vec(dxf, temp.dx);
+        temp.dx.store_to(params.dx, idx);
+        idx += THREADS_PER_ROW;
+      }
+    }
+  }
+
+  __shared__ compute_t smem_wgrad[ROWS_PER_CTA][HIDDEN_SIZE + 1];
+#pragma unroll
+  for (int it = 0; it < LDGS; it++) {
+    const index_t base_col = (col + it * THREADS_PER_ROW) * NUM_ELTS;
+#pragma unroll
+    for (int jt = 0; jt < NUM_ELTS; jt++) {
+      smem_wgrad[row_in_cta][base_col + jt] = dzy_sum[it][jt];
+    }
+  }
+  __syncthreads();
+
+  compute_t *dgamma_part =
+      static_cast<compute_t *>(params.dgamma_part) + static_cast<size_t>(blockIdx.x) * HIDDEN_SIZE;
+  for (index_t c = tidx; c < HIDDEN_SIZE; c += THREADS_PER_CTA) {
+    compute_t acc = 0.f;
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_CTA; r++) {
+      acc += smem_wgrad[r][c];
+    }
+    dgamma_part[c] = acc;
+  }
+}
+
 }  // namespace normalization
 }  // namespace transformer_engine
 
