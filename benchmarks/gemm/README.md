@@ -468,10 +468,87 @@ The replay generates random routes with seed 73. For the original routing
 payloads use NumPy 2.1.0 on x86-64. Other builds can differ in top-k tie
 handling and FP32 sigmoid rounding. The replay verifies the output and all
 gradients against PyTorch all-to-all and autograd, and asserts fused dispatch.
-At 8K and 32K it alternates the default and `NVTE_MOE_K3_TUNED=1` paths in four
-sweeps, reversing the order each time. Each block has two warmups and ten
+For uniform scaled routing at 8K and 32K it alternates the default and
+`NVTE_MOE_K3_TUNED=1` paths in four sweeps, reversing the order each time.
+Each block has two warmups and ten
 timed steps. Output includes the maximum rank time per step and its median in
 milliseconds. When both settings select the default path, only that path is timed.
+
+### EP32 communication calibration
+
+Use `--fixed --calibrated` to keep T input rows per rank and a 16-way combine.
+Run the same commands on four hosts with eight consecutive ranks each. Set
+`NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT` as above. The first invocation
+covers all four targets. The other two reproduce the controls.
+
+```bash
+export NVTE_MOE_EP32_FUSED=1 NVTE_MOE_K3_FANOUT=1 NVTE_MOE_K3_TUNED=0
+export NVTE_USE_CUTLASS_GROUPED_GEMM=1 NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
+export NVTE_FORCE_RTC_NO_FALLBACK=1
+replay_ep32() {
+    torchrun --nnodes=4 --nproc-per-node=8 --node-rank="$NODE_RANK" \
+        --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+        benchmarks/gemm/replay_k3_multinode.py --target 8192 16384 32768 65536 "$@"
+}
+replay_ep32 --fixed --calibrated
+replay_ep32 --calibrated
+replay_ep32 --fixed
+```
+
+[The route generator](k3_routes.py) selects 16 of 896 virtual experts from
+independent normal logits for each token. It keeps the eight ranks on the
+source host and maps distinct off-host owners to distinct ranks among the 24
+off-host peers, independently for each token. The fixed case preserves slot
+order, normalized sigmoid weights, the expert index within each rank and all
+repeated owners. EP32 has 448 physical experts and averages 16T / 14 rows per
+expert in all three cases.
+
+The calibrated top-8 control packs each virtual row into two rows, keeping
+repeated owners together where possible and normalizing each row separately.
+It uses 2T input rows. Both calibrated cases use the default schedule. The
+uniform top-16 control selects directly from 448 experts. Calibration requires
+EP32 and excludes `--drop`. Rank zero prints one JSON record per target and
+schedule. Compare `route_sha` with the CSV to verify expert IDs and FP32
+weights across all 32 ranks. The CPU routing tests run with
+`python -m pytest -q tests/pytorch/test_k3_routes.py`.
+
+#### Four-host M890P results
+
+The [16 measurements](results/k3_ep32.csv) cover a single eager fused BF16
+MegaMoE SiTU-GLU layer on 32 M890P devices (39 CUs each), SDK 2.2.2, PyTorch
+2.13.0, PCCL 2.3.0, Triton 3.7.1 and NumPy 2.1.0 on x86-64. X and dY are
+contiguous normal BF16 matrices with 3584 columns. Each expert has BF16
+weights of shape [6144, 3584] and [3584, 3072] with variance 1 / fan-in.
+Routing weights are FP32. The default schedule uses input reuse by owner.
+
+The original harness recorded median forward + backward time in ms. The first three
+columns of timings share one experimental build and were measured in the order
+shown, sweeping all T values per column. The final column is a separate run of
+the PR build on the same devices with identical fixed top-16 calibrated inputs.
+
+| T | Calibrated K16 | Calibrated K8 | Uniform K16 | Calibrated K16 on `abf35d0` |
+| ---: | ---: | ---: | ---: | ---: |
+| 8K  | 88.81  | 89.64  | 89.34  | 88.94  |
+| 16K | 177.40 | 177.64 | 177.73 | 177.64 |
+| 32K | 363.54 | 362.32 | 362.35 | 362.72 |
+| 64K | 728.87 | 736.41 | 727.98 | 730.07 |
+
+Each run used four blocks of two warmups and ten timed steps. After a rank
+barrier, device events measured forward, backward and the full step separately.
+For each interval we took the maximum across ranks per step, then percentiles
+over 40 steps. Routing, reference checks and profiling were outside timing.
+The worst relative L2 error across Y, dX, dP, dW1 and dW2 was below 0.000472.
+TFLOP/s per rank counts 18 × 16T × 3584 × 3072 operations per step.
+
+Both calibrated cases matched exactly in cross-host slots and unique
+(source token, cross-host owner) pairs at each T. About 87.5% of slots crossed
+hosts and 10.22–10.24% of off-rank slots repeated an owner within a token.
+The payload estimate counts one BF16 X and dY per unique cross-host pair and
+one Y and dX per cross-host slot, excluding protocol overhead. It rose about
+22.5% over uniform K16 while median time changed by −0.60% to +0.33%.
+Against calibrated K8 the K16 median changed by −1.02% to +0.34%.
+Four hosts cannot reproduce eight-host link contention. These timings also
+leave the opt-in top-8 preset untested.
 
 ## Capturing and replaying a distributed MegaMoE call
 

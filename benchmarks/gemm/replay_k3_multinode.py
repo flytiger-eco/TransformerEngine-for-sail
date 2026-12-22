@@ -13,26 +13,10 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from k3_routes import LOCAL, PER_HOST, SEED, route_metrics, route_signature, routes
 
-HIDDEN, WIDTH, LOCAL, SEED = 3584, 3072, 14, 73
 
-
-def routes(world, rank, target, fixed):
-    """Preserve the EP64 workload of 16 * target route slots per source."""
-    topk = 16 if fixed else world // 4
-    tokens = 16 * target // topk
-    experts = world * LOCAL
-    rng = np.random.default_rng(np.random.SeedSequence([SEED + tokens, rank, experts, topk]))
-    ids = np.empty((tokens, topk), dtype=np.int32)
-    scores = np.empty_like(ids, dtype=np.float32)
-    for start in range(0, tokens, 512):
-        rows = slice(start, start + 512)
-        logits = rng.standard_normal((512, experts), dtype=np.float32)
-        top = np.argpartition(-logits, topk - 1, axis=1)[:, :topk]
-        ids[rows] = top
-        scores[rows] = np.take_along_axis(logits, top, axis=1)
-    weights = 1.0 / (1.0 + np.exp(-scores))
-    return ids, weights / weights.sum(axis=1, keepdims=True)
+HIDDEN, WIDTH = 3584, 3072
 
 
 def exchange(values, receive, send):
@@ -113,15 +97,24 @@ def check(actual, expected):
     return worst.max().item()
 
 
-def replay(target, fixed, drop, device):
+def replay(target, fixed, drop, device, calibrated=False):
     import transformer_engine.pytorch as te
     from replay_mega_moe import measure_steps
 
     rank, world = dist.get_rank(), dist.get_world_size()
     if world not in (16, 32):
         raise ValueError("Launch on 16 or 32 ranks")
-    ids, weights = routes(world, rank, target, fixed)
+    if calibrated and (
+        int(os.environ["LOCAL_WORLD_SIZE"]) != PER_HOST or rank % PER_HOST != device.index
+    ):
+        raise ValueError("Calibrated routing requires eight consecutive ranks per host")
+    ids, weights = routes(world, rank, target, fixed, calibrated)
     tokens, topk = ids.shape
+    traffic = {}
+    if not drop:
+        signatures = [None] * world
+        dist.all_gather_object(signatures, route_signature(ids, weights, rank))
+        traffic = route_metrics(signatures, ids.size, HIDDEN)
     # An omitted slot has zero contribution and no probability gradient.
     idx = torch.from_numpy(ids).to(device, copy=True)
     if drop and rank == 0:
@@ -154,40 +147,48 @@ def replay(target, fixed, drop, device):
     expected = reference(x, dy, ids, probs, w1, w2)
     if drop and rank == 0:
         expected[2][0, 0] = 0
-    tuned = not (fixed or drop) and target in (8192, 32768)
-    samples = {"default": [], "tuned": []}
+    # Keep the calibrated top-8 control on the same schedule as top-16.
+    tuned = not (fixed or drop or calibrated) and target in (8192, 32768)
     errors = {}
-    for arm in samples:
+    arms = ("default",) if calibrated else ("default", "tuned")
+    for arm in arms:
         with patch.dict(os.environ, NVTE_MOE_K3_TUNED=str(int(arm == "tuned"))):
             y = forward()
             assert type(y.grad_fn).__name__ == "_TrainBackward"
             plan = y.grad_fn.plan
-            assert plan.situ and plan.any_dropped == drop
+            assert plan.situ and plan.topk == topk and plan.any_dropped == drop
             assert plan.tuned_k3 == (arm == "tuned" and tuned)
             errors[arm] = check((y.detach(), *backward(y)), expected)
             del y
     del expected
     torch.cuda.empty_cache()
     # Measure only distinct configurations, reversing order on alternate sweeps.
-    if not tuned:
-        del samples["tuned"]
+    samples = {"default": []}
+    if tuned:
+        samples["tuned"] = []
     for sweep in range(4):
         for arm in reversed(samples) if sweep % 2 else samples:
             with patch.dict(os.environ, NVTE_MOE_K3_TUNED=str(int(arm == "tuned"))):
                 samples[arm].extend(measure_steps(forward, backward, True, device, 2, 10))
 
     if rank == 0:
+        slots_per_rank = ids.size - int(drop) / world
         for arm, values in samples.items():
-            medians = map(statistics.median, zip(*values))
+            forward_ms, backward_ms, total_ms = map(statistics.median, zip(*values))
             report = {
                 "world": world,
                 "target": target,
                 "tokens": tokens,
                 "topk": topk,
+                "route": "calibrated" if calibrated else "uniform",
+                "mpe": slots_per_rank / LOCAL,
+                **traffic,
                 "drop": drop,
                 "arm": arm,
                 "relative_l2": errors[arm],
-                "median_ms": dict(zip(("forward", "backward", "total"), medians)),
+                "median_ms": {"forward": forward_ms, "backward": backward_ms, "total": total_ms},
+                "p95_total_ms": float(np.percentile(np.asarray(values)[:, 2], 95)),
+                "tflops_per_rank": 18 * slots_per_rank * HIDDEN * WIDTH / (1e9 * total_ms),
                 "samples_ms": values,
             }
             print(json.dumps(report), flush=True)
@@ -195,14 +196,26 @@ def replay(target, fixed, drop, device):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", type=int, choices=(8192, 16384, 32768, 65536), default=8192)
-    parser.add_argument("--fixed", action="store_true", help="Keep the original top-16 routes")
-    parser.add_argument("--drop", action="store_true", help="Skip one slot on rank zero")
+    parser.add_argument(
+        "--target", type=int, nargs="+", choices=(8192, 16384, 32768, 65536), default=[8192]
+    )
+    parser.add_argument(
+        "--fixed", action="store_true", help="Use T tokens per rank with top-16 routing"
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--drop", action="store_true", help="Skip one slot on rank zero")
+    mode.add_argument(
+        "--calibrated",
+        action="store_true",
+        help="Map virtual EP64 routes to EP32 using the default schedule",
+    )
     args = parser.parse_args()
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     try:
-        replay(**vars(args), device=device)
+        for target in args.target:
+            replay(target, args.fixed, args.drop, device, args.calibrated)
+            torch.cuda.empty_cache()
     finally:
         dist.destroy_process_group()
