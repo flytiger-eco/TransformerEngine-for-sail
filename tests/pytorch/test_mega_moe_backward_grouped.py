@@ -180,16 +180,32 @@ def test_indexed_wgrad_uses_each_experts_reduction_length(m, n, monkeypatch):
         torch.testing.assert_close(grad[rows[:, None], cols], expected.to(x.dtype), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("tiles", [129, 130, 140, 146, 149, 150])
-def test_fc2_dgrad_wgrad_handoff(tiles):
-    """Cover both tail schedules and their fallbacks with local source rows."""
+@pytest.mark.parametrize(
+    ("tiles", "first_blocks"),
+    [
+        (129, 0),
+        (130, 0),
+        (130, 1),
+        (140, 4),
+        (146, 5),
+        (146, 6),
+        (149, 0),
+        (149, 5),
+        (149, 6),
+        (150, 0),
+    ],
+)
+def test_fc2_dgrad_wgrad_handoff(tiles, first_blocks):
+    """Exercise early Wgrad, the tail-only schedule and the unfused boundaries."""
     if torch.cuda.get_device_properties("cuda").multi_processor_count != 39:
         pytest.skip("Requires the 39-CTA training schedule")
     torch.manual_seed(163)
-    # One empty expert, ties in the sort and nonzero padding outside each reduction.
-    blocks = [0] + [tiles // 31 + int(j < tiles % 31) for j in range(31)]
+    # Only a nonempty first expert fitting in the five-tile prefix can run early.
+    # Keep ties in the remaining sort and nonzero padding outside the live rows.
+    rest = tiles - first_blocks
+    blocks = [first_blocks] + [rest // 31 + int(j < rest % 31) for j in range(31)]
     counts = [256 * b for b in blocks]
-    lengths = [max(0, n - 64 * (i % 4)) for i, n in enumerate(counts)]
+    lengths = [max(0, n - 64 * ((i + 1) % 4)) for i, n in enumerate(counts)]
     offsets = torch.tensor([0, *counts], device="cuda", dtype=torch.int32).cumsum(
         0, dtype=torch.int32
     )

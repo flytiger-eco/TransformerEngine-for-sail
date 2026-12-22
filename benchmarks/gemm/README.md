@@ -494,9 +494,14 @@ On SM89 with 39 SMs, the Qwen EP8 BF16 training path can reuse the pulled
 output gradient for both FC2 gradients. With 32 local experts, top-8 routing,
 capacity 4096, H=2048 and I=512, every rank must have 130–149 packed tiles
 of 256 rows. If any rank falls outside that range, the group runs separate
-Dgrad and Wgrad kernels. In the fused path each CTA starts computing weight
-gradients after its own input-gradient tiles finish. `--profile-stages`
-counts `nvte_mega_moe_dgrad_wgrad_pull` once in `dgrad_l2` and attributes
+Dgrad and Wgrad kernels. The fused path can compute all 16 weight-gradient
+tiles for the first expert early if it has live rows and its packed interval
+fits in the first five row tiles. Once those rows are ready, CTAs that finish
+their share of the next pull can take one output tile each. Nine CTAs keep
+pulling. After their own input-gradient tiles finish, CTAs process the
+remaining weight gradients, skipping any outputs assigned early. Each output
+retains its full reduction order. `--profile-stages` counts
+`nvte_mega_moe_dgrad_wgrad_pull` once in `dgrad_l2` and attributes
 the remaining weight-gradient kernel to `wgrad_l1`.
 
 For the Qwen EP16 training capture, start one torchrun agent on each of two

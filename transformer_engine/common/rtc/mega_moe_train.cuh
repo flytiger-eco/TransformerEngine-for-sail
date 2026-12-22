@@ -722,6 +722,25 @@ __device__ __forceinline__ void grid_barrier(int *counter) {
 
 __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta, int ctas,
                                              int first, int end, char *smem) {
+#if TRAIN_WGRAD
+  // FC2 dgrad has full 256-row tiles. A successor may use a different
+  // expert's weight, so look it up before issuing the next prologue.
+  static_assert(kQwenDgrad2 && kTileRows == 256 && TRAIN_N == 2 * kTileCols);
+  using DgradGemm = cutlass::gemm::kernel::NvteNativeGrouped<
+      Traits::CollectiveMainloop,
+      WgradRegisterEpilogue<Traits::CollectiveEpilogue, B, kTileRows, true>, false, TRAIN_N,
+      TRAIN_K>;
+  DgradGemm::run_stream<kTileRows, TRAIN_N>(
+      first * 2 + cta, ctas, end * 2,
+      [&](int task) {
+        const int tile = task / 2;
+        const uint64_t offset = uint64_t(tile) * kTileRows * sizeof(B);
+        return DgradGemm::OutputTile{reinterpret_cast<uint64_t>(p.a) + offset * TRAIN_K,
+                                     reinterpret_cast<uint64_t>(p.weight[p.expert[tile]]),
+                                     reinterpret_cast<uint64_t>(p.d) + offset * TRAIN_N, task % 2};
+      },
+      smem);
+#else
   constexpr int columns = TRAIN_N / 256;
   for (int task = first * columns + cta; task < end * columns; task += ctas) {
     int tile = task / columns, column = task % columns;
@@ -746,6 +765,7 @@ __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta,
     project_full_tile(x, weight, out, column, smem);
 #endif
   }
+#endif
 }
 
 // The next group may have incremented the high byte before this wait starts.
@@ -766,18 +786,43 @@ using WeightGemm = cutlass::gemm::kernel::NvteNativeGrouped<
     WgradRegisterEpilogue<WeightTraits::CollectiveEpilogue, B, 256>, false>;
 static_assert(WeightGemm::SharedStorageSize == Gemm::SharedStorageSize);
 
+// The two spare words before the aligned descriptor table are zeroed with
+// the pull counters. Claiming a ticket does not publish any input rows.
+constexpr int kNextTask = 2, kEarlyCount = 3;
+constexpr int kOutputs = (TRAIN_K / kTileRows) * (TRAIN_N / kTileCols);
+static_assert(kEarlyCount < MegaMoETrainArgs::kWgradStart && kOutputs == 16);
+
+// Disperse simultaneous loads across the source ranks in the packed rows.
+// The stride is coprime to the 60 * 256 rows in this batch.
+__device__ __forceinline__ void pull_bulk(const MegaMoETrainArgs &p, int cta, int workers,
+                                          int first, int end) {
+  constexpr int warps = Gemm::MaxThreadsPerBlock / 32;
+  const unsigned rows = (end - first) * kTileRows;
+  const unsigned shift = p.rank * (rows / 8);
+  for (unsigned i = cta * warps + threadIdx.x / 32; i < rows; i += workers * warps) {
+    const unsigned row = (i * 31 + shift) % rows;
+    pull_row<TRAIN_K / 256>(p, first * kTileRows + row);
+  }
+  fused_moe::release_warp_writes();
+  __syncthreads();
+}
+
 // Each of the first 32 prefix producers ranks one expert by its live reduction
 // length. The subsequent pull publishes the descriptors with the prefix.
 __device__ __forceinline__ void order_experts(const MegaMoETrainArgs &p, const MegaMoEGradArgs &w,
-                                              int cta) {
+                                              int cta, int prefix_tiles) {
   if (cta >= w.kMaxExperts || threadIdx.x >= 32) return;
   const int lane = threadIdx.x;
   const int begin = min(max(w.offsets[lane], 0), p.tiles * 256);
   const int end = min(max(w.offsets[lane + 1], begin), p.tiles * 256);
   const int k = min(end - begin, max(w.reduction_rows[lane], 0));
-  const int mine = __shfl_sync(0xffffffffu, k, cta);
-  const int order = __popc(__ballot_sync(0xffffffffu, k > mine || (k == mine && lane < cta)));
+  // Move a ready expert to the front without changing any other tie.
+  const bool prefix = lane == 0 && begin == 0 && k > 0 && end <= prefix_tiles * kTileRows;
+  const int key = prefix ? (1 << 16) : k;
+  const int mine = __shfl_sync(0xffffffffu, key, cta);
+  const int order = __popc(__ballot_sync(0xffffffffu, key > mine || (key == mine && lane < cta)));
   if (lane != cta) return;
+  if (prefix) atomicExch(p.ready + kEarlyCount, kOutputs);
   int *table = p.ready + p.kWgradStart;
   if constexpr (TRAIN_FULL_SUFFIX) {
     const auto ptr = reinterpret_cast<uint64_t>(w.expert[cta]);
@@ -789,66 +834,78 @@ __device__ __forceinline__ void order_experts(const MegaMoETrainArgs &p, const M
   }
 }
 
-__device__ __forceinline__ void weight_tile(const MegaMoETrainArgs &p, const MegaMoEGradArgs &w,
-                                            int task, char *smem) {
+// Each of the first 16 retiring CTAs claims a distinct output. Read the
+// expert from immutable inputs after the prefix release. The sorted table
+// is only consumed at the usual tail handoff.
+__device__ __forceinline__ void early_wgrad(const MegaMoETrainArgs &p, const MegaMoEGradArgs &w,
+                                            int ctas, char *smem) {
+  if (!threadIdx.x) *reinterpret_cast<int *>(smem) = atomicAdd(p.ready + kNextTask, 1);
+  __syncthreads();
+  const int task = *reinterpret_cast<volatile int *>(smem);
+  __syncthreads();
+  if (task >= kOutputs) return;
+  if (!threadIdx.x) wait_first_batch(p.ready, ctas);
+  __syncthreads();
+  if (!p.ready[kEarlyCount]) return;
+  cutlass::gemm::kernel::NativeExpert e{};
+  e.a = reinterpret_cast<uint64_t>(p.a);
+  e.b = reinterpret_cast<uint64_t>(w.b);
+  e.d = reinterpret_cast<uint64_t>(w.expert[0]);
+  e.m = TRAIN_K;
+  e.n = TRAIN_N;
+  e.k = min(w.reduction_rows[0], w.offsets[1]);
+  e.alpha = 1.f;
+  WeightGemm::run_tile<true, true>(e, task / 2, task % 2, smem);
+}
+
+__device__ __forceinline__ WeightGemm::OutputTile fetch_tile(const MegaMoETrainArgs &p,
+                                                             const MegaMoEGradArgs &w, int task) {
   const int *table = p.ready + p.kWgradStart;
   cutlass::gemm::kernel::NativeExpert e{};
   int begin;
   if constexpr (TRAIN_FULL_SUFFIX) {
-    const uint4 item = reinterpret_cast<const uint4 *>(table)[task / 16];
+    const uint4 item = reinterpret_cast<const uint4 *>(table)[task / kOutputs];
     begin = item.x;
     e.k = item.y;
     e.d = (uint64_t(item.w) << 32) | item.z;
   } else {
-    const uint32_t item = table[task / 16];
+    const uint32_t item = table[task / kOutputs];
     begin = item & 0xff00;
     e.k = item >> 16;
     e.d = reinterpret_cast<uint64_t>(w.expert[item & 31]);
   }
-  e.m = TRAIN_K;
-  e.n = TRAIN_N;
   e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(begin) * TRAIN_K * sizeof(B);
   e.b = reinterpret_cast<uint64_t>(w.b) + int64_t(begin) * TRAIN_N * sizeof(B);
-  WeightGemm::run_tile<true, true>(e, task / 2 % 8, task % 2, smem);
+  return WeightGemm::OutputTile{e.a, e.b, e.d, task % 2, task / 2 % 8, e.k};
 }
 
-// 32 experts x 16 output tiles = 39 CTAs x 13 tiles + 5. Each extra
+// Without early work, 32 experts x 16 outputs = 39 CTAs x 13 + 5. Each extra
 // 14-tile worker beyond the first five is paired with a 12-tile worker.
 __device__ __forceinline__ void wgrad(const MegaMoETrainArgs &p, const MegaMoEGradArgs &w, int cta,
                                       char *smem) {
   constexpr int workers = MegaMoETrainArgs::kDgradWorkers;
   constexpr int producers = MegaMoETrainArgs::kDgradProducers;
-  if constexpr (TRAIN_FULL_SUFFIX) {
-    // Two full Dgrad waves. Interleave the sorted experts, shifting two
-    // tiles to the producers that skipped the preceding Dgrad waves.
-    const int count = cta < 7 ? 14 : (cta < 37 ? 13 : 12);
-#pragma unroll 1
-    for (int i = 0; i < count; ++i) {
-      weight_tile(p, w, i * workers + cta - (i == 13 ? 2 : 0), smem);
-    }
-  } else {
-    // Prioritize producers, then workers with one fewer Dgrad tile.
-    const int cut = max(producers, 2 * (p.tiles - p.kDgradSuffix) - workers);
-    const int id =
-        cta < producers ? cta : (cta >= cut ? cta + producers - cut : cta + workers - cut);
-    const int early = producers + workers - cut;
-    const int short_group = min(17, early - 5);
-    const int long_group = 5 + short_group;
-    const int regular = workers - short_group - long_group;
-
-    // Assign the longest reductions to CTAs with only 12 outputs, then
-    // the 14-tile producers. Stripe successive outputs within each group.
-    const bool more = id < long_group, less = id >= workers - short_group;
-    const int count = more ? 14 : (less ? 12 : 13);
-    const int stride = more ? long_group : (less ? short_group : regular);
-    const int first = more ? 12 * short_group + id
-                           : (less ? id - (workers - short_group)
-                                   : 12 * short_group + 14 * long_group + id - long_group);
-#pragma unroll 1
-    for (int i = 0; i < count; ++i) {
-      weight_tile(p, w, first + i * stride, smem);
-    }
-  }
+  const int front = p.ready[kEarlyCount];
+  const bool overlap = front != 0;
+  // Prioritize producers, then workers with one fewer Dgrad tile.
+  const int cut = max(producers, 2 * (p.tiles - p.kDgradSuffix) - workers);
+  const int id = cta < producers ? cta : (cta >= cut ? cta + producers - cut : cta + workers - cut);
+  const int early = producers + workers - cut;
+  // With 16 outputs already done, the 9 producers do 14 each,
+  // 10 workers do 13 each, and the other 20 workers do 12 each.
+  const int short_group = overlap ? 20 : min(17, early - 5);
+  const int long_group = overlap ? producers : 5 + short_group;
+  const int regular = workers - short_group - long_group;
+  // Assign the longest reductions to CTAs with only 12 outputs, then
+  // the 14-tile producers. Stripe successive outputs within each group.
+  const bool more = id < long_group, less = id >= workers - short_group;
+  const int count = more ? 14 : (less ? 12 : 13);
+  const int stride = more ? long_group : (less ? short_group : regular);
+  const int first = more ? 12 * short_group + id
+                         : (less ? id - (workers - short_group)
+                                 : 12 * short_group + 14 * long_group + id - long_group);
+  WeightGemm::run_stream<TRAIN_K, TRAIN_N>(
+      0, 1, count, [&](int i) { return fetch_tile(p, w, front + first + i * stride); }, smem);
 }
 }  // namespace fc2
 #endif
@@ -891,15 +948,26 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     constexpr int start = kQwenDgrad2 ? 5 : 0;
     if constexpr (kQwenDgrad2) {
       // Two CTAs project the first five tiles while 37 pull the remaining 60.
-      // Only consumers wait. Producers can move directly to their next range.
+      // The nine producers for the next range do not wait for the prefix.
+#if TRAIN_WGRAD
+      // Publish the eligibility flag before the first five tiles are released.
+      fc2::order_experts(p, *wgrad, cta, start);
+      pull_rows<32>(p, cta, ctas, 0, start);
+#else
       pull_rows<4>(p, cta, ctas, 0, start);
+#endif
       if (!threadIdx.x) atomicAdd(p.ready, 1);
       if (cta < prefix_producers) {
 #if TRAIN_WGRAD
-        fc2::order_experts(p, *wgrad, cta);
-#endif
+        fc2::pull_bulk(p, cta, prefix_producers, start, first);
+#else
         pull_rows<4>(p, cta, prefix_producers, start, first);
+#endif
         if (!threadIdx.x) atomicAdd(p.ready, suffix_unit);
+#if TRAIN_WGRAD
+        // Keep nine producers on the next pull. The other 28 can try dW.
+        if (cta >= producers) fc2::early_wgrad(p, *wgrad, ctas, smem);
+#endif
       } else {
         if (!threadIdx.x) wait_first_batch(p.ready, ctas);
         __syncthreads();
