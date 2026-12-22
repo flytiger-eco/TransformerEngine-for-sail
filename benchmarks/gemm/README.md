@@ -440,6 +440,39 @@ sweep medians for each stage and plots the first sweep's kernel profiles.
 The regression check compares the median paired PR/baseline step ratio with
 1.05, using the lookup/arithmetic step ratio for the SiTU-only control table.
 
+## Kimi K3 multi-node BF16 training
+
+Run the following command on each of two or four hosts with eight M890P devices
+per host and cross-host CUDA symmetric memory. Set `NNODES`, the zero-based
+`NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT` for the group. Use the same TE build
+and options on every rank.
+
+```bash
+export NVTE_MOE_EP16_FUSED=1 NVTE_MOE_EP32_FUSED=1 NVTE_MOE_K3_FANOUT=1
+for target in 8192 16384 32768 65536; do
+    torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+        --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+        benchmarks/gemm/replay_k3_multinode.py --target "$target"
+done
+```
+
+`--target T` is the number of input tokens per rank in a hypothetical EP64
+group with 896 experts and top-16 routing. EP16 uses 224 experts, top-4 and
+4T tokens per rank. EP32 uses 448 experts, top-8 and 2T tokens per rank. Both
+preserve 14 local experts and a mean of 16T / 14 rows per expert. The measured
+group has fewer peers and a different cross-host traffic fraction than EP64.
+Use `--fixed` for top-16 with T tokens, or `--drop` to skip one slot on rank zero
+and exercise the separate probability-gradient barrier.
+
+The replay generates random routes with seed 73. For the original routing
+payloads use NumPy 2.1.0 on x86-64. Other builds can differ in top-k tie
+handling and FP32 sigmoid rounding. The replay verifies the output and all
+gradients against PyTorch all-to-all and autograd, and asserts fused dispatch.
+At 8K and 32K it alternates the default and `NVTE_MOE_K3_TUNED=1` paths in four
+sweeps, reversing the order each time. Each block has two warmups and ten
+timed steps. Output includes the maximum rank time per step and its median in
+milliseconds. When both settings select the default path, only that path is timed.
+
 ## Capturing and replaying a distributed MegaMoE call
 
 Enable `NVTE_MOE_CAPTURE_TAG=routes` for eager capture. Each source rank emits
