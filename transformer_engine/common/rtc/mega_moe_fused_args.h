@@ -28,7 +28,8 @@ struct MegaMoETrainArgs {
   float *raw;         // FC1 activation only: unweighted FP32 activation.
   void *y;            // FC1 activation only: BF16 activation scaled by prob.
   int tiles, k, n, rank, capacity, topk, mask_padding, situ;
-  int tuned_k3;  // Opt-in FC1 and dgrad2 schedule for multi-node SiTU training.
+  float clamp_value;  // Positive for clamped SwiGLU, zero for the standard epilogue.
+  int tuned_k3;       // Opt-in FC1 and dgrad2 schedule for multi-node SiTU training.
 };
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.
@@ -55,6 +56,7 @@ struct MegaMoEFusedArgs {
   int *work_count;  // FC1 work queue cursor
   int *status;      // Device [decision, max_tokens] used by both speculative layers
   int tokens, hidden, intermediate, experts, rank, world, topk, capacity, epoch, eligible;
+  int mode, clamp_bits;  // EP2 admission, including ranks that need the grouped fallback.
   long long x_stride0, x_stride1, id_stride0, id_stride1, prob_stride0, prob_stride1;
   int *slot_rows;  // Local source slot -> ordinal within the source expert list
 };

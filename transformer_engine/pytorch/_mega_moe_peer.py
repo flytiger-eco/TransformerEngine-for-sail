@@ -185,7 +185,20 @@ def _peer_supported(group, device):
         return state.supported
 
 
-def peer_forward(x, ids, probs, fc1, fc2, ep_group_name):
+def fused_peer_forward(state, group, x, ids, probs, fc1, fc2, mode, clamp_bits=0):
+    """Enter the same peer admission protocol for all EP2 activation modes."""
+    from ._mega_moe_fused import FusedWorkspace
+
+    with state.lock:
+        # Reserve two positive generations for a possible collective resize.
+        if state.fused is None or state.fused.epoch >= 2**31 - 3:
+            if state.fused is not None:
+                state.fused.done.synchronize()
+            state.fused = FusedWorkspace(group, state.device)
+        return state.fused.forward(x, ids, probs, fc1, fc2, group, mode, clamp_bits)
+
+
+def peer_forward(x, ids, probs, fc1, fc2, ep_group_name, mode=0):
     """Read remote input rows and write remote output slots on a P2P-capable group."""
     if not ep_group_name:
         return None
@@ -198,14 +211,7 @@ def peer_forward(x, ids, probs, fc1, fc2, ep_group_name):
         state = _workspace(group)
         with state.lock:
             if state.fused_supported:
-                from ._mega_moe_fused import FusedWorkspace
-
-                # Reserve two positive generations for a possible collective resize.
-                if state.fused is None or state.fused.epoch >= 2**31 - 3:
-                    if state.fused is not None:
-                        state.fused.done.synchronize()
-                    state.fused = FusedWorkspace(group, state.device)
-                output = state.fused.forward(x, ids, probs, fc1, fc2, group)
+                output = fused_peer_forward(state, group, x, ids, probs, fc1, fc2, mode)
                 if output is not None:
                     return output
             if state.bulk_supported:

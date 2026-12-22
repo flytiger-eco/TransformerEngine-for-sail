@@ -174,6 +174,10 @@ def check_admission(rank, device):
         assert peer._peer_supported(subgroup, device)
         state = peer._workspace(subgroup)
         assert not state.fused_supported and not state.training_supported
+        with pytest.raises(ValueError, match="clamp must match"):
+            te.bf16_mega_moe(
+                x, ids, probs, w1, w2, ep_group=subgroup, clamp_value=10.0 if rank else None
+            )
         for size in (8, 16):
             with patch.object(
                 peer.symm,
@@ -370,6 +374,59 @@ def check_training_tile_tails(rank, device):
 
 
 @torch.enable_grad()
+def check_clamped_swiglu(rank, device):
+    """Check admission, the non-BF16 limit and both sides of the top-6 cutoff."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch import _mega_moe_train as train
+    from torch.utils.checkpoint import checkpoint
+
+    group = dist.group.WORLD
+    w1 = torch.zeros((512, 512), device=device, dtype=torch.bfloat16)
+    w2 = torch.zeros((512, 256), device=device, dtype=torch.bfloat16)
+    w1[0, 0], w1[256, 0], w2[0, 0] = 2, 1, 1
+    w1.requires_grad_()
+    w2.requires_grad_()
+    for tokens in (512, 1024):
+        x = torch.ones((tokens, 512), dtype=w1.dtype, device=device, requires_grad=True)
+        ids = ((torch.arange(6, device=device) + rank + 1) % 8).int().expand(tokens, -1)
+        probs = torch.zeros((tokens, 6), device=device)
+        probs[:, 0] = 1
+        probs.requires_grad_()
+
+        def run(x, p, a, b, limit=1.006):
+            return te.bf16_mega_moe(x, ids, p, [a], [b], ep_group=group, clamp_value=limit)
+
+        args = (x, probs, w1, w2)
+        for enabled in (True, False):
+            with torch.set_grad_enabled(enabled):
+                for other in (None, 2.0):
+                    with pytest.raises(ValueError, match="clamp must match"):
+                        run(*args, limit=1.0 if rank else other)
+        fc1 = train.tex._mega_moe_train_fc1
+        with patch.object(train.tex, "_mega_moe_train_fc1", wraps=fc1) as dispatch:
+            with torch.no_grad():
+                inference = run(*args)
+            assert not inference.requires_grad
+            assert dispatch.call_count == int(tokens == 1024)
+            y = run(*args)
+            assert dispatch.call_count == 2 * int(tokens == 1024)
+        assert (y[:, 0] == 0.73828125).all() and not y[:, 1:].any()
+        assert torch.equal(inference, y)
+        y[:, 0].sum().backward()
+        expected = [v.grad.detach().clone() for v in args]
+        assert expected[2][0].count_nonzero() == 0
+        assert expected[2][256, 0] > 0 and expected[1][:, 0].min() > 0
+        for v in args:
+            v.grad = None
+        replay = checkpoint(run, *args, use_reentrant=True)
+        replay[:, 0].sum().backward()
+        assert torch.equal(replay, y)
+        for value, ref_grad in zip(args, expected):
+            torch.testing.assert_close(value.grad, ref_grad)
+            value.grad = None
+
+
+@torch.enable_grad()
 def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
     """Real old-linear/Triton versus fused RTC, including saved hooks and EP8 backward."""
     import transformer_engine.pytorch as te
@@ -404,8 +461,10 @@ def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
         links=None,
         mask_padding=False,
         situ=False,
+        clamp_value=0.0,
     ):
         assert not situ
+        assert clamp_value == 0.0, "The legacy reference only implements unclamped SwiGLU"
         z = train.tex._mega_moe_train_linear(
             a, w, route, expert, peers, rank, capacity, True, True, topk=topk, links=links
         )
@@ -530,6 +589,7 @@ def main():
         return
     if args.training:
         check_admission(rank, device)
+        check_clamped_swiglu(rank, device)
         for width in (256, 768):
             check_saved_route_hooks(rank, device, width)
         check_training(rank, device)

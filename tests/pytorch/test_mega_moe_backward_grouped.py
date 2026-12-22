@@ -473,23 +473,35 @@ def test_k3_multinode_last_peer(world, topk):
 
 @pytest.mark.parametrize("world", [16, 32])
 def test_k3_multinode_collective_flags(world):
-    """The last rank must agree on fanout and the number of dP barriers."""
-    from transformer_engine.pytorch._mega_moe_train_route import _bases, _expert_capacity
+    """Distinguish activation, clamp and backward schedule mismatches on the last rank."""
+    from transformer_engine.pytorch._mega_moe_train_route import (
+        _bases,
+        _clamp_bits,
+        _expert_capacity,
+    )
 
     bins = 1 << (world * _expert_capacity(world) - 1).bit_length()
-    reports = torch.zeros((world, bins + 8), dtype=torch.int32, device="cuda")
+    reports = torch.zeros((world, bins + 9), dtype=torch.int32, device="cuda")
     reports[:, : world * 14] = 1
-    reports[:, bins + 2 :] = torch.tensor([14, 3584, 3072, 8192 * 64 // world, world // 4, 63])
+    reports[:, bins + 2 : -1] = reports.new_tensor(
+        [14, 3584, 3072, 8192 * 64 // world, world // 4, 63]
+    )
     bases = reports.new_empty(world * 14)
     offsets = reports.new_empty(15)
     sizes = reports.new_empty(28)
     summary = reports.new_empty(world + 4)
-    for flag, status in ((0, 0), (16, 7), (32, 8), (8, 6), (1, 1)):
-        reports[-1, -1] = 63 ^ flag
+    for flag, status in ((0, 0), (16, 7), (32, 9), (8, 6), (4, 4), (2, 5), (1, 1)):
+        reports[-1, -2] = 63 ^ flag
         _bases[(world,)](reports, bases, offsets, sizes, summary, world - 1, 14, 16, world, bins)
         assert summary[world].item() == status
         assert sizes[:14].tolist() == [world] * 14
         assert offsets[-1].item() == 14 * 256
+
+    # A plain SwiGLU call uses the last header word for the FP32 clamp.
+    reports[:, -2] = 7
+    reports[-1, -1] = _clamp_bits(1.0)
+    _bases[(world,)](reports, bases, offsets, sizes, summary, world - 1, 14, 16, world, bins)
+    assert summary[world].item() == 8
 
 
 @pytest.mark.parametrize("block,tuned", [(1024, False), (4096, False), (1024, True)])
