@@ -313,7 +313,15 @@ class _MXTrain(torch.autograd.Function):
         return dx, None, dp, None, None, None, *dw1, *dw2
 
 
-def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None):
+def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None, kimi=False):
+    stacked = isinstance(w1, torch.Tensor)
+    weights = (w1, w2) if stacked else (*w1, *w2)
+    e, h, i, top = len(w1), x.size(1), w2[0].size(1), ids.size(1)
+    shape_ok = (
+        (e, h, i, top) == (112, 3584, 3072, 16)
+        if kimi
+        else (e in (1, 6) and (h, i, top) == (5120, 2304, 6) and clamp_value == 10.0)
+    )
     if (
         group is not None
         and group.size() in (8, 16)
@@ -321,48 +329,28 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
     ):
         state = _workspace(group)
         if state.training_supported:
-            aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (*w1, *w2))
+            aligned = all(w.is_contiguous() and w.data_ptr() % 16 == 0 for w in weights)
             with state.lock:
                 if state.fused is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.done)
-                # Only advertise the alternate source layout. The existing
-                # routing collective must agree before any rank uses it.
-                # Include the no-grad forward of checkpointed training.
-                source_mx = os.getenv("NVTE_MOE_MX_SOURCE") == "1"
-                two_stage = (
-                    os.getenv("NVTE_MOE_MX_FUSION") == "two"
-                    and group.size() == 8
-                    and (len(w1) == 1 or (source_mx and len(w1) == 6))
-                    and x.size(1) == 5120
-                    and (
-                        x.size(0) == 4096
-                        or (source_mx and x.size(0) in (1024, 2048, 8192, 16384, 24576, 32768))
-                    )
-                    and x.is_contiguous()
-                    and x.data_ptr() % 16 == 0
-                    and ids.size(1) == 6
-                    and w2[0].size(1) == 2304
-                    and clamp_value == 10.0
-                )
-                if two_stage and source_mx:
-                    two_stage = 2
+                fused_mx = shape_ok and group.size() == 8 and aligned
                 with torch.no_grad():
                     peer = prepare(
-                        x, ids, probs, len(w1), w2[0].size(1), aligned, group, two_stage=two_stage
+                        x, ids, probs, e, i, aligned, group, fused_mx=fused_mx, kimi=kimi
                     )
                 if peer is not None:
                     try:
-                        if peer[0].two_stage == 2:
-                            from ._mega_moe_mx_two_stage import MXSourceTrain
+                        if peer[0].fused_mx:
+                            from ._mega_moe_mx_single import MXTrain
 
-                            return MXSourceTrain.apply(
-                                x, probs, peer, clamp_value, weight_cache, *w1, *w2
-                            )
-                        if peer[0].two_stage:
-                            from ._mega_moe_mx_two_stage import MXTwoStage
-
-                            return MXTwoStage.apply(x, probs, peer, clamp_value, w1[0], w2[0])
+                            return MXTrain.apply(x, probs, peer, weight_cache, *weights)
+                        if kimi:
+                            raise RuntimeError("K3 requires fused MXFP8 on every EP8 rank")
                         return _MXTrain.apply(x, ids, probs, group, peer, clamp_value, *w1, *w2)
                     finally:
                         state.done.record(torch.cuda.current_stream(x.device))
+    if kimi:
+        raise RuntimeError(
+            "K3 requires same-node EP8, Top-16, aligned weights and matching token counts"
+        )
     return _MXTrain.apply(x, ids, probs, group, None, clamp_value, *w1, *w2)

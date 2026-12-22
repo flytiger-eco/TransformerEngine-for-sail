@@ -8,7 +8,7 @@ from functools import lru_cache
 import math
 import os
 import sys
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 
 import torch
 from torch import Tensor
@@ -289,12 +289,13 @@ def mxfp8_mega_moe(
     x: Tensor,
     expert_ids: Tensor,
     routing_weights: Tensor,
-    fc1_weights: Sequence[Tensor],
-    fc2_weights: Sequence[Tensor],
+    fc1_weights: Union[Tensor, Sequence[Tensor]],
+    fc2_weights: Union[Tensor, Sequence[Tensor]],
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
     clamp_value: Optional[float] = None,
     weight_cache: Optional[dict] = None,
+    activation: str = "swiglu",
 ) -> Tensor:
     """V900 eager MegaMoE with MXFP8 E4M3 expert GEMMs and BF16 activations.
 
@@ -302,17 +303,27 @@ def mxfp8_mega_moe(
     master weights. Hidden and intermediate widths must be multiples of 128.
     Quantize operands along the reduction axis of each of the six GEMMs with
     E8M0 scales per 32 values. Training uses straight-through gradients.
-    The optional V900 EP8 path (NVTE_MOE_MX_FUSION=two) recomputes weight
-    layouts and forms dW2 from row-quantized dY. See benchmarks/gemm/README.md
-    for shape constraints and the resulting rounding difference.
-    If clamp_value=L, apply min(gate,L) and clamp(up,-L,L) before SwiGLU.
-    For source-quantized EP8, a per-layer weight_cache can reuse both MXFP8
+    On EP8 the supported DeepSeek V4.1 and Kimi K3 shapes use one fused
+    kernel per direction. Each expert owner pulls BF16 X and dY in route
+    order. It quantizes both orientations independently for projections
+    and weight gradients, with one scale per 32 elements. Set clamp_value=10 for
+    DeepSeek or activation="k3" for K3's smooth caps. K3 accepts a pair of
+    contiguous stacked weights [112,6144,3584] and [112,3584,3072].
+    For ordinary SwiGLU with clamp_value=L, clamp gate above L and up to [-L,L].
+    For fused EP8, a per-layer weight_cache can reuse both MXFP8
     layouts during one gradient accumulation window. The caller must clear
     it on the first microbatch and after any out-of-band parameter writes.
     """
     from .utils import is_ppu_device
 
-    _validate_inputs(x, expert_ids, routing_weights, fc1_weights, fc2_weights, torch.bfloat16)
+    if activation not in ("swiglu", "k3") or (activation == "k3" and clamp_value is not None):
+        raise ValueError("Use swiglu with optional clamp or k3 without a clamp")
+    stacked = isinstance(fc1_weights, Tensor)
+    if stacked != isinstance(fc2_weights, Tensor) or (stacked and activation != "k3"):
+        raise ValueError("Stacked FC1 and FC2 tensors must be supplied together for K3")
+    w1 = fc1_weights.unbind(0) if stacked else fc1_weights
+    w2 = fc2_weights.unbind(0) if stacked else fc2_weights
+    _validate_inputs(x, expert_ids, routing_weights, w1, w2, torch.bfloat16)
     if (
         not x.is_cuda
         or torch.cuda.get_device_capability(x.device) != (9, 0)
@@ -336,6 +347,7 @@ def mxfp8_mega_moe(
             ep_group,
             clamp_value,
             weight_cache=weight_cache,
+            kimi=activation == "k3",
         )
 
 

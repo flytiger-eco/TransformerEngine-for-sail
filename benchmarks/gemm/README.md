@@ -121,7 +121,7 @@ when installing the kernels.
 | `NVTE_MOE_MX_MULTI_WEIGHT` | Batching 2–32 uniform, contiguous BF16 expert matrices per projection. |
 | `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
 
-The MegaMoE path expects at most 32 experts with 128-aligned padded sizes
+The generic multi-weight path expects at most 32 experts with 128-aligned padded sizes
 and feature dimensions. Weight inputs can have independent allocations.
 The projection path also requires 128-aligned token and per-group matrix
 dimensions. Inputs outside these constraints retain the existing dispatch.
@@ -172,7 +172,7 @@ training. Its arguments follow `bf16_mega_moe` and both input activations
 and master weights are BF16. Hidden and intermediate dimensions must be
 positive multiples of 128. The six projections quantize along their own
 reduction axes in groups of 32 values. By default, forward saves columnwise quantized
-weights for the two input gradients. The quantized copies live for one
+weights for the two input gradients. Without a weight cache, the quantized copies live for one
 autograd graph and are never reused across optimizer steps. Activations and
 output gradients are rounded to BF16, routing probabilities stay in FP32.
 On eligible peer groups it reuses the expert routing workspace. Local and
@@ -182,135 +182,64 @@ other process groups use the regular routing and restore operations.
 python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py
 ```
 
-#### Two-stage MXFP8 MegaMoE on V900
+#### BF16 pull and local MXFP8 quantization on V900 EP8
 
-Set `NVTE_MOE_MX_FUSION=two` on all eight ranks to opt in. The default
-is off. The existing V900 symmetric-memory path must be available on a
-single node, with EP=8, Top-6 and SwiGLU clamp 10. The default source layout
-uses one local expert.
-Each rank supplies a contiguous BF16 input of shape `[4096, 5120]` and
-contiguous BF16 weights `[4608, 5120]` and `[5120, 2304]` per expert, all 16-byte
-aligned. This includes micro-batch 2 at sequence length 2048. A disabled
-rank, a different supported shape or an empty owner selects the usual MXFP8
-path for the whole group before any source panel is published. Checkpointed
-training uses the same layout for the initial forward and recomputation.
+On one V900 node, all eight ranks must have the same token count, matching
+model dimensions, contiguous 16-byte aligned BF16 weights and peer access
+through the symmetric memory workspace. The following shapes use the fused
+training implementation with `NVTE_MOE_EP8_FUSED=1` (the default).
 
-Set `NVTE_MOE_MX_SOURCE=1` with `NVTE_MOE_MX_FUSION=two` to quantize X
-at the source and transport X and dY as MXFP8. This mode supports one
-or six local experts (8 or 48 globally) and uses `nvte_mega_moe_fwd_pull_mx`
-for FC1. A disagreement about the source layout or an empty owner makes
-all ranks fall back. Quantizing X before packing K-major data for dW1
-can change rounding. The EP8 tests below exercise both source layouts
-and mixed-rank fallback.
+| Model | H | I | Top-K | Local experts | Minimum tokens per rank | Call option |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| DeepSeek V4.1 | 5120 | 2304 | 6 | 1 or 6 | 1024 | `clamp_value=10.0` |
+| Kimi K3 | 3584 | 3072 | 16 | 112 | 2048 | `activation="k3"` |
 
-For six local experts with H=5120, I=2304, Top-6 and clamp=10, the source
-path fuses weighted SwiGLU with FC2 input quantization. Each warp computes
-independent row and column scales for a 32 by 32 tile after rounding the
-activation to BF16. The backward pass reduces dX on the auxiliary stream
-after the peer barrier while the main stream accumulates FC1 and FC2 dW.
-Both streams join before the peer workspace can be reused. With
-`NVTE_V900_MOE_WARP_COL=1`, the X repack uses 282 CTAs. The dY repack
-uses 282 CTAs except when paired with the fused SwiGLU gradient. The pull and scatter GEMMs keep cooperative launches.
+K3 accepts per-expert weights or two stacked tensors. Its activation is
+`4*tanh(gate/4)*sigmoid(gate)*25*tanh(up/25)`. It requires the supported
+EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
 
-Set `NVTE_V900_MOE_OPTIMIZED=0` to restore separate activation and quantization,
-cooperative column repacks and serial dX reduction. This owner-local switch
-does not change the source wire format or the collective fallback protocol.
-Deploy the updated Python sources and RTC overlay headers together.
+* Each rank publishes BF16 X or dY in token order. Each expert owner gathers
+  a 32-row strip into shared memory, pads missing rows with zeros and quantizes
+  the two axes independently. Both orientations use E4M3 with one E8M0 scale
+  per 32 elements along their own reduction dimension. Grouping after routing
+  gives dW the original BF16 values for each group of expert tokens.
+* `mx_weight_nt` packs both K-contiguous weight orientations from each BF16
+  master tile. Dgrad uses the separately scaled transposed weights. An optional
+  per-layer `weight_cache` dictionary reuses the packs across microbatches.
+  Clear it at optimizer steps and after alias writes that bypass version tracking.
+* `nvte_mega_moe_fwd` pulls X, runs FC1, the weighted activation and FC2,
+  and scatters results to the original BF16 return slots. It retains the
+  columnwise X and activation operands for dW.
+* `nvte_mega_moe_bwd` pulls dY, evaluates dH, the activation gradient, dX
+  scatter, routing probability gradients and both weight gradients. It reuses
+  X and forms columnwise dY during the pull. Eligible MCore weights support
+  in-place FP32 `main_grad` accumulation.
+* Each direction uses one cooperative main launch with grid barriers between
+  dependent phases. Routing, source staging, weight refresh, peer barriers and
+  final combine run separately. The six K-major GEMMs use shared/shared MMA
+  with four internal TMA stages. The default instruction width is K32.
+  `NVTE_V900_MOE_FWD_DX_K48=1` opts the projections into 48 + 48 + 32 for
+  each K128 panel. If unset it inherits `NVTE_V900_MX_FWD_DX_K48`. The fused
+  dW stays on K32. Neither setting changes the 32-element scale groups.
 
-For the six-local-expert source path, transport can be selected separately
-from activation fusion. Deduplication and 160-byte scales default to on for
-16,384 tokens per rank. Other token counts retain the original pulls and
-512-byte scale panels. The short FC1 prefix defaults to on when eligible.
-The settings below apply to X and dY. Expert outputs
-and dX retain their original BF16 representation.
+The old two-stage source quantizer, scale-transfer controls and separate
+activation repacks have been removed. The independent RTC GroupedTensor
+backend still supports `NVTE_V900_MX_DW_K48=1` for eligible FP32 dW calls.
+For six groups, average K at least 12,288 and output shapes 4608 × 5120 or
+5120 × 2304, it issues the B scales early (vector mode 13). Set
+`NVTE_V900_MOE_DW_EARLY_B=0` to select mode 12 for those calls.
 
-| Variable | Behavior |
-| --- | --- |
-| `NVTE_V900_MOE_DEDUP` | Set to `1` to pull each source rank and token once per destination rank. Set to `0` for one pull per selected expert. |
-| `NVTE_V900_MOE_SCALE_BYTES` | Request `160` for two packed scale planes (128 + 32 bytes per token), `256` for aligned half panels or `512` for the original panel. |
-| `NVTE_V900_MOE_SHORT_PREFETCH` | With deduplication, 160-byte scales and `NVTE_V900_MOE_PREFETCH=1`, set to `1` for a 1/16 FC1 prefix at 16,384 tokens per rank. Set to `0` for 1/4. The dH prefix stays at 1/2. |
-
-The source layout is agreed through the existing route collective. Disagreement
-about scale bytes or an unsupported value selects 512 bytes. Unequal token counts
-use the ordinary path. Install matching versions of the TE and RTC sources on
-every rank. Each owner constructs a copy list in striped panel order before
-FC1, then reuses it for dH. Each destination expert retains an independent
-probability, row and gradient slot. All scale bytes use the same E8M0 encoding.
-
-Set `NVTE_V900_MOE_DEDUP=0 NVTE_V900_MOE_SCALE_BYTES=512` to restore the original
-transfer path without changing the activation or weight gradient schedule.
-
-### V900 routed FC2 and backward scheduling
-
-The switches below are independent and default to on for eligible calls. Set
-all three to `0` for the previous schedule with the same transport. There is
-no change to the peer allocation, wire precision, collective sequence or
-FP32 gradient destination.
-
-| Variable | Eligibility and effect |
-| --- | --- |
-| `NVTE_V900_MOE_FC2_STRIPED` | Six local experts, 16,384 tokens per rank on the source path. Stripe FC2 output tiles over eight row panels, rotate by source rank and use matrix stores to form BF16 peer writes. The expert map handles partial final stripes. |
-| `NVTE_V900_MOE_BWD_FUSED` | Same source path with the optimized clamped activation (limit 10). Round dGate/dUp to BF16 in registers, encode both MX orientations and emit 128 FP32 probability partials per row. A second kernel reduces those partials. With warp column packing enabled each dY repack warp processes one 32 × 32 tile. |
-| `NVTE_V900_MOE_DW_EARLY_B` | When `NVTE_V900_MX_DW_K48=1` already selects the grouped tensor FP32 path, use RTC vector mode 13 for six groups, average K at least 12,288 and output shapes 4608 × 5120 or 5120 × 2304. Submit B scales immediately after B and before A. Mode 12 remains available for all other K48 cases. |
-
-Rebuild TE common with the changed grouped tensor source. Update the RTC
-overlay and Python modules on every rank before restarting the workers.
-Use a fresh `NVTE_GG_RTC_CACHE_DIR` when changing included headers. A mode
-13 kernel name contains `_dual_m_vec13_grouped_tensor`. For the source path,
-look for `nvte_mega_moe_fwd_scatter_striped`, `mx_swiglu_grad_quantize`
-and `mx_reduce_prob`. The activation uses the probability reduction order of
-the V900 Triton kernel with 4 warps and 8 values per lane. Rerun the
-bytewise gradient test when changing the compiler or Triton.
-
-Use the V900 PPU SDK, its CUDA-compatible NVRTC and the Python
-`cuda.bindings` package. Build with the V900 CUTLASS 1.7 headers described
-above. Set `CUDA_HOME` to the SDK's CUDA root. An existing
-`NVTE_CUTLASS3_INCLUDE_DIR` override must include the updated TE overlay.
-The first call compiles the kernels. Images are cached in process and
-loaded into each device's primary context.
+Deploy matching Python modules and RTC headers on all ranks. Use the V900
+CUTLASS 1.7 checkout with the full TE overlay and a fresh RTC cache.
+The first call compiles the modules in process with the SDK NVRTC compiler.
 
 ```bash
-export NVTE_USE_CUTLASS_GROUPED_GEMM=1
-export NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
-export NVTE_MOE_EP8_FUSED=1
-export NVTE_MOE_MX_FUSION=two
-python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py -k tirx_peer_pack
+export NVTE_USE_CUTLASS_GROUPED_GEMM=1 NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
+export NVTE_MOE_EP8_FUSED=1 NVTE_V900_MAIN_GRAD=1
+python -m pytest -q tests/pytorch/test_v900_moe_layout.py tests/pytorch/test_v900_bf16_pull.py
 torchrun --standalone --nproc-per-node=8 -m pytest -q \
-    tests/pytorch/test_mxfp8_mega_moe_v900.py -k 'two_stage_ep8 or mx_source_ep8'
+  tests/pytorch/test_mxfp8_mega_moe_v900.py -k mx_bf16_pull
 ```
-
-- A TIRx-generated kernel packs X into warp stripes. For X and dY, a
-  separate kernel fetches the first 75% of 256-row panels, rounded down.
-  Two warps per CTA pull remaining batches of up to 2048 rows while FC1
-  or dH runs. The TMA producer waits for each batch to become visible.
-- FC2 and dX write directly to the original token slots. Local writes,
-  remote writes and padding use distinct entries in a destination table.
-  A peer barrier precedes each combine.
-- Backward packs K-major weights from BF16 and overlaps input packing
-  with dH and dX. The source quantizes dY once for transport. Repacking
-  this MXFP8 dY along the token axis for dW2 can change small values
-  compared with quantizing directly from BF16. Disable the option for
-  the original rounding behavior.
-
-With the default BF16 source layout, the four training kernels use the
-same names as the SM89 MegaMoE path.
-`nvte_mega_moe_fwd_pull` and `nvte_mega_moe_fwd_scatter` run FC1 and FC2.
-`nvte_mega_moe_dgrad_pull` and `nvte_mega_moe_dgrad_scatter` compute dH
-and dX. The pull kernels include the tail of dispatch. The scatter kernels
-write directly to the original token slots.
-
-Measure the complete operation with stream events across all ranks. When
-reporting tensor utilization for kernels containing GEMMs, report the
-separate `mx_prep_x` and `mx_prep_dy` cost as well. Those kernels perform
-communication and packing outside the GEMMs.
-
-The checked-in source runs without TIRx. To verify or regenerate it,
-use a development environment with `tirx-harness==0.1.3`,
-`tirx-kernels==0.1.3`, `apache-tvm-tirx==0.1.0`, Rust and Cargo.
-Run `python benchmarks/gemm/v900_moe_tirx.py` to check the source or add
-`--write` to regenerate it. The script runs synchronization and race
-checks on a small pack and a model of the producer counters. Use the
-EP8 test above to check actual PPU peer transfers and cooperative launches.
 
 ---
 
