@@ -261,13 +261,29 @@ __device__ __forceinline__ void backward(const Args& args, char* smem) {
       for (int i = 0; i < 4; ++i)
         derivatives(z + U(y + i) * (2 * I) + x + off, dh + U(y + i) * I + x + off, probs[y + i],
                     dg[i], du[i], partial[i], off == 0);
+#if NVTE_MOE_KIMI
+      // Park up in the unused GEMM scratch while encoding gate. Each lane
+      // owns four vectors beyond the 12 warp-local transpose tiles in encode.
+      constexpr int scratch = 12 * 32 * 9 * sizeof(unsigned);
+      static_assert(scratch + 384 * 4 * sizeof(uint4) <= PG::SharedStorageSize);
+      auto* up = reinterpret_cast<uint4*>(smem + scratch);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) up[threadIdx.x + i * blockDim.x] = du[i];
+      __syncwarp();
+#endif
       // Reuse one encoder for gate and up. Keeping both inlined copies live
       // increases register pressure. Preserve the exact FP32 reduction above.
 #pragma unroll 1
       for (int u = 0; u < 2; ++u) {
         uint4 grad[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) grad[i] = u ? du[i] : dg[i];
+        for (int i = 0; i < 4; ++i) {
+#if NVTE_MOE_KIMI
+          grad[i] = u ? up[threadIdx.x + i * blockDim.x] : dg[i];
+#else
+          grad[i] = u ? du[i] : dg[i];
+#endif
+        }
         encode<2 * I>(args, smem, x0 + off + u * I, y0, grad);
         __syncwarp();
       }

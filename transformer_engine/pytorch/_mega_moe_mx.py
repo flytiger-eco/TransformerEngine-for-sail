@@ -318,7 +318,7 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
     weights = (w1, w2) if stacked else (*w1, *w2)
     e, h, i, top = len(w1), x.size(1), w2[0].size(1), ids.size(1)
     shape_ok = (
-        (e, h, i, top) == (112, 3584, 3072, 16)
+        (e in (14, 112) and (h, i, top) == (3584, 3072, 16))
         if kimi
         else (e in (1, 6) and (h, i, top) == (5120, 2304, 6) and clamp_value == 10.0)
     )

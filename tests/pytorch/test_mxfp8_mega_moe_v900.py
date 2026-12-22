@@ -314,14 +314,15 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-@pytest.mark.parametrize("kimi", [False, True])
-def test_v900_mx_bf16_pull_remote_expert(ep8_group, kimi):
+@pytest.mark.parametrize("e", [1, 14, 112])
+def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
     """One remote expert per rank. Identical seeds allow a local FP32 oracle."""
     from transformer_engine.pytorch import _mega_moe_mx_single as stage
 
     rank, device = ep8_group
     torch.manual_seed(65)
-    h, i, top, e = (3584, 3072, 16, 112) if kimi else (5120, 2304, 6, 1)
+    kimi = e != 1
+    h, i, top = (3584, 3072, 16) if kimi else (5120, 2304, 6)
     n = 4096
 
     def rand(*shape):
@@ -353,6 +354,8 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, kimi):
         "nvte_mega_moe_fwd",
         "nvte_mega_moe_bwd",
     ]
+    for call in dispatch.call_args_list[-2:]:
+        assert call.kwargs["grid"] == (140 if e == 14 else 141)
     del dispatch
     if kimi:
         # Reduce in slices to bound the int64 temporary for 112 stacked experts.

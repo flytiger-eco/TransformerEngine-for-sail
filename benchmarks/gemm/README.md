@@ -192,7 +192,7 @@ training implementation with `NVTE_MOE_EP8_FUSED=1` (the default).
 | Model | H | I | Top-K | Local experts | Minimum tokens per rank | Call option |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | DeepSeek V4.1 | 5120 | 2304 | 6 | 1 or 6 | 1024 | `clamp_value=10.0` |
-| Kimi K3 | 3584 | 3072 | 16 | 112 | 2048 | `activation="k3"` |
+| Kimi K3 | 3584 | 3072 | 16 | 14 or 112 | 2048 | `activation="k3"` |
 
 K3 accepts per-expert weights or two stacked tensors. Its dedicated weight
 packer handles 112 local experts in one projection. The 32-expert limit in
@@ -223,7 +223,9 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   with four internal TMA stages. The default instruction width is K32.
   `NVTE_V900_MOE_FWD_DX_K48=1` opts the projections into 48 + 48 + 32 for
   each K128 panel. If unset it inherits `NVTE_V900_MX_FWD_DX_K48`. The fused
-  dW stays on K32. Neither setting changes the 32-element scale groups.
+  dW stays on K32. For K3, `NVTE_V900_MOE_FWD_K48` overrides the setting
+  for forward alone. Leave it unset to preserve the joint setting. The K48
+  instruction order may change rounding. Scale groups stay at 32 values.
 
 The old two-stage source quantizer, scale-transfer controls and separate
 activation repacks have been removed. The independent RTC GroupedTensor
@@ -243,6 +245,39 @@ python -m pytest -q tests/pytorch/test_v900_moe_layout.py tests/pytorch/test_v90
 torchrun --standalone --nproc-per-node=8 -m pytest -q \
   tests/pytorch/test_mxfp8_mega_moe_v900.py -k mx_bf16_pull
 ```
+
+#### Fixed-token K3 replay
+
+With 14 local experts, EP8 preserves the per-device token count, Top-16
+reduction width and expected rows per expert of EP64 with 896 experts.
+Run the CPU audit and tests before the 8-rank device replay.
+
+```bash
+python benchmarks/gemm/ep64_routes.py --world 8 32 --tokens 4096 8192
+python -m pytest -q --noconftest benchmarks/gemm/test_ep64_routes.py
+torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_v900_ep64.py \
+  --overlay "$PR_INCLUDE" "$NEW_INCLUDE" --grids 141 140 --seeds 73 9129 --out paired.jsonl
+```
+
+Use complete include directories containing `nvte/v900_moe.hpp` and
+matching Python modules with 14-expert support. The first overlay supplies
+the numerical reference. The optional grid override reproduces the PR's
+141-CTA launch alongside the tuned 140-CTA launch. The benchmark compares outputs, dX, dP and both
+dWs before reversing the order of the warmed-up variants. Each JSONL block
+stores the route hash, expert counts, maximum rank error and maximum rank
+event times in ms for forward, backward and total. Use a fresh output file.
+`--fwd-k48 1` enables forward-only K48 on the second overlay. Use two
+identical overlay paths and `--grids 140 140` to isolate this option.
+`--accumulate` also compares two microbatches with FP32 main gradients.
+The event intervals exclude route generation and initial weight packing.
+
+The EP32 audit remaps a token's remote destination ranks injectively,
+retaining host locality, rank groups and local expert indices. EP8
+represents each virtual host by a single device. Colliding local indices
+are reassigned within that device, so peer reuse differs from EP64. The
+V900 kernel reads every selected slot. EP8 has no inter-host traffic.
+The audit cannot predict inter-host latency. Use `--route random` in the
+replay for the direct 112-expert control.
 
 ---
 

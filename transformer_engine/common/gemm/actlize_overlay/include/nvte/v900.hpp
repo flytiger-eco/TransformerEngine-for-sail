@@ -1137,7 +1137,7 @@ struct Gemm {
   };
 
   template <bool ClipK = false, int VectorMode = 0, bool PairScales = false, class Store = int,
-            bool BFirst = false>
+            bool BFirst = false, bool ScalesBeforeA = false>
   __device__ static void tma_tile(NativeExpert e, int m, int n, char* smem, unsigned& cursor,
                                   const char* map_a, const char* map_b, int k_base = 0,
                                   ScalePair sf = {}, Store store = {}) {
@@ -1180,10 +1180,13 @@ struct Gemm {
 #else
         const int bytes = PairScales ? (k % 2 == 0 ? 2 * ScaleBytes : 0) : ScaleBytes;
         full[s].arrive_and_expect_tx(StageBytes + bytes);
-        // The SS dgrad producer can issue the smaller weight panel first.
-        if constexpr (BFirst || (AcrossN && NVTE_GG_COMMON_M < 16384)) {
+        // For K3 the paired scales can start before the 256-row A
+        // transfer. Keep the same transaction count and barrier phase.
+        static_assert(!ScalesBeforeA || (PairScales && !AcrossN));
+        if constexpr (ScalesBeforeA || BFirst || (AcrossN && NVTE_GG_COMMON_M < 16384)) {
           copy_panel<BN, !MX && !TB>(map_b, full + s, dst + BM * 128, n, k_base + k * BK);
-          copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
+          if constexpr (!ScalesBeforeA)
+            copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
         } else {
           copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
           copy_panel<BN, !MX && !TB>(map_b, full + s, dst + BM * 128, n, k_base + k * BK);
@@ -1219,6 +1222,9 @@ struct Gemm {
             cute::SM90_BULK_COPY_G2S::copy(src, reinterpret_cast<uint64_t*>(full + s),
                                            sc + i * 512, 512);
           }
+        }
+        if constexpr (ScalesBeforeA) {
+          copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
         }
 #endif
       }

@@ -141,6 +141,9 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
         kimi=h == 3584,
         peers=peers,
         maps=maps,
+        # A 140-CTA grid spans five full sets of 28 output panels for K3.
+        # Keep the existing cooperative grid for the other EP8 workloads.
+        grid=140 if h == 3584 and experts == 14 else 141,
         threads=384,
         rank=plan.group.rank(),
         cap=plan.cap,

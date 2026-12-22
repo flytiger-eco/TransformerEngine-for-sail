@@ -168,6 +168,9 @@ def launch(
         bool(maps)
         and os.getenv("NVTE_V900_MOE_FWD_DX_K48", os.getenv("NVTE_V900_MX_FWD_DX_K48")) == "1"
     )
+    if kimi and name == "nvte_mega_moe_fwd":
+        # K3 can benefit from K48 in FC1/FC2 while dgrad prefers K32.
+        mixed_k = os.getenv("NVTE_V900_MOE_FWD_K48", "1" if mixed_k else "0") == "1"
     func = _kernel(torch.cuda.current_device(), name, smem, kimi, accumulate, mixed_k)
     stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
     if not cooperative:

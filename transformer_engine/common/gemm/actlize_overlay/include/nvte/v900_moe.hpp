@@ -233,8 +233,8 @@ __device__ __forceinline__ void project(const Args& a, const Maps& maps, char* s
     for (int j = blockIdx.x; j < (e.m / 256) * (N / 128); j += gridDim.x) {
       int m = j / (N / 128) * 256, n = j % (N / 128) * 128;
       if (threadIdx.x == 256) n += reinterpret_cast<const int*>(a.tiles)[m / 256] * N;
-      PG::tma_tile<false, mode, true, int, Back>(e, m, n, smem, cursor, maps.map[map],
-                                                 maps.map[map + 1], 0, sf);
+      PG::tma_tile<false, mode, true, int, Back, NVTE_MOE_KIMI>(
+          e, m, n, smem, cursor, maps.map[map], maps.map[map + 1], 0, sf);
     }
   }
 }
@@ -273,8 +273,8 @@ __device__ __forceinline__ void wgrad(const Args& a, const Maps& maps, char* sme
       }
       ScalePair sf{(Second ? a.csdy : a.act_csf) + U(base) * M / 32,
                    (Second ? a.csy : a.csx) + U(base) * N / 32};
-      WG::template tma_tile<false, 3, true>(e, m, n, smem, cursor, maps.map[map], maps.map[map + 1],
-                                            base, sf);
+      WG::template tma_tile<false, 3, true, int, false, NVTE_MOE_KIMI>(
+          e, m, n, smem, cursor, maps.map[map], maps.map[map + 1], base, sf);
     }
   }
 }

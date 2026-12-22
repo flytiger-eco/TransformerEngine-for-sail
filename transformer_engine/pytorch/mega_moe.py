@@ -308,7 +308,8 @@ def mxfp8_mega_moe(
     order. It quantizes both orientations independently for projections
     and weight gradients, with one scale per 32 elements. Set clamp_value=10 for
     DeepSeek or activation="k3" for K3's smooth caps. K3 accepts a pair of
-    contiguous stacked weights [112,6144,3584] and [112,3584,3072].
+    contiguous stacked weights [E,6144,3584] and [E,3584,3072], with
+    14 (EP64 workload replay) or 112 local experts.
     For ordinary SwiGLU with clamp_value=L, clamp gate above L and up to [-L,L].
     For fused EP8, a per-layer weight_cache can reuse both MXFP8
     layouts during one gradient accumulation window. The caller must clear
