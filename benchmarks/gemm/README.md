@@ -121,7 +121,7 @@ when installing the kernels.
 | `NVTE_MOE_MX_MULTI_WEIGHT` | Batching 2–32 uniform, contiguous BF16 expert matrices per projection. |
 | `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
 
-The generic multi-weight path expects at most 32 experts with 128-aligned padded sizes
+The MegaMoE path expects at most 32 experts with 128-aligned padded sizes
 and feature dimensions. Weight inputs can have independent allocations.
 The projection path also requires 128-aligned token and per-group matrix
 dimensions. Inputs outside these constraints retain the existing dispatch.
@@ -172,8 +172,8 @@ training. Its arguments follow `bf16_mega_moe` and both input activations
 and master weights are BF16. Hidden and intermediate dimensions must be
 positive multiples of 128. The six projections quantize along their own
 reduction axes in groups of 32 values. By default, forward saves columnwise quantized
-weights for the two input gradients. Without a weight cache, the quantized copies live for one
-autograd graph and are never reused across optimizer steps. Activations and
+weights for the two input gradients. Without a weight cache, the quantized
+copies live for one autograd graph. Activations and
 output gradients are rounded to BF16, routing probabilities stay in FP32.
 On eligible peer groups it reuses the expert routing workspace. Local and
 other process groups use the regular routing and restore operations.
@@ -194,7 +194,10 @@ training implementation with `NVTE_MOE_EP8_FUSED=1` (the default).
 | DeepSeek V4.1 | 5120 | 2304 | 6 | 1 or 6 | 1024 | `clamp_value=10.0` |
 | Kimi K3 | 3584 | 3072 | 16 | 112 | 2048 | `activation="k3"` |
 
-K3 accepts per-expert weights or two stacked tensors. Its activation is
+K3 accepts per-expert weights or two stacked tensors. Its dedicated weight
+packer handles 112 local experts in one projection. The 32-expert limit in
+the operand preparation section applies only to the generic multi-weight
+quantizer. K3 uses the activation
 `4*tanh(gate/4)*sigmoid(gate)*25*tanh(up/25)`. It requires the supported
 EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
 
