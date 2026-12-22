@@ -46,7 +46,7 @@ def _inputs(ids, dtype, experts, hidden=37, intermediate=19):
     return x, probs, w1, w2, dy
 
 
-def _reference(ids, x, probs, w1, w2, dy):
+def _reference(ids, x, probs, w1, w2, dy, clamp_value=None):
     """FP32 CPU GEMMs with rounding at the routed operator's storage boundaries."""
     dtype = x.dtype
     x, probs, *weights = [t.float().detach().requires_grad_() for t in (x, probs, *w1, *w2)]
@@ -55,6 +55,9 @@ def _reference(ids, x, probs, w1, w2, dy):
         rows, slots = torch.where(ids == expert)
         routed_x = x[rows].to(dtype).float()  # Each route returns its dX in the input dtype.
         gate, up = (routed_x @ fc1.T).to(dtype).float().chunk(2, dim=1)
+        if clamp_value is not None:
+            gate = gate.clamp(max=clamp_value)
+            up = up.clamp(-clamp_value, clamp_value)
         hidden = (F.silu(gate) * up * probs[rows, slots, None]).to(dtype).float()
         routed = (hidden @ fc2.T).to(dtype).float()
         result = result.index_add(0, rows, routed)
@@ -79,10 +82,11 @@ def _check(
     expert_slice=slice(None),
     group=None,
     hidden=37,
-    intermediate=19
+    intermediate=19,
+    clamp_value=None,
 ):
     x, probs, w1, w2, dy = _inputs(ids, dtype, experts, hidden, intermediate)
-    y_ref, (dx, dp, *dw) = _reference(ids, x, probs, w1, w2, dy)
+    y_ref, (dx, dp, *dw) = _reference(ids, x, probs, w1, w2, dy, clamp_value)
     local_dx = dx[token_slice]
     local_dp = dp[token_slice]
     local_dw = dw[:experts][expert_slice] + dw[experts:][expert_slice]
@@ -90,7 +94,14 @@ def _check(
     local_p = _device(probs[token_slice], grad=True)
     local_w1 = [_device(w, grad=True) for w in w1[expert_slice]]
     local_w2 = [_device(w, grad=True) for w in w2[expert_slice]]
-    y = _run(dtype)(local_x, _device(ids[token_slice]), local_p, local_w1, local_w2, ep_group=group)
+    args = local_x, _device(ids[token_slice]), local_p, local_w1, local_w2
+    options = {} if clamp_value is None else {"clamp_value": clamp_value}
+    with torch.autocast("cuda", dtype=torch.float16) if clamp_value is not None else nullcontext():
+        y = _run(dtype)(*args, ep_group=group, **options)
+    if clamp_value is not None:
+        assert y.dtype == torch.bfloat16
+        with torch.no_grad():
+            assert torch.equal(y, _run(dtype)(*args, ep_group=group, **options))
     grads = torch.autograd.grad(
         y, (local_x, local_p, *local_w1, *local_w2), _device(dy[token_slice])
     )
@@ -150,6 +161,42 @@ def test_bf16_activation_selection():
         te.bf16_mega_moe(*args, activation="unknown")
     with pytest.raises(NotImplementedError, match="EP8 training"):
         te.bf16_mega_moe(*args, activation="situglu")
+    with pytest.raises(ValueError, match="only supports"):
+        te.bf16_mega_moe(*args, activation="situglu", clamp_value=10)
+    for limit in (0, -1, 1e-50, 1e50, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="FP32"):
+            te.bf16_mega_moe(*args, clamp_value=limit)
+
+
+def test_clamped_grouped_offsets():
+    from transformer_engine.pytorch.mega_moe import _GroupedExperts
+
+    experts = _GroupedExperts(torch.tensor([0, 2, 2, 5]))
+    for width in (37, 19, 37):
+        rows = torch.arange(5 * width, dtype=torch.bfloat16).view(5, width)
+        parts = experts.storage(rows).split_into_quantized_tensors()
+        for actual, expected in zip(parts, rows.split([2, 0, 3]), strict=True):
+            assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("hidden,width", [(37, 19), (256, 512), (256, 2304)])
+def test_clamped_fallback(empty, hidden, width):
+    _require_sm89()
+    import transformer_engine.pytorch.cpp_extensions.gemm as gemm
+
+    ids = torch.tensor([[0, -1], [1, 1], [-1, -1], [1, 0]], dtype=torch.int32)
+    if empty:
+        ids.fill_(-1)
+    with patch.object(
+        gemm,
+        "general_grouped_gemm_for_grouped_tensor",
+        wraps=gemm.general_grouped_gemm_for_grouped_tensor,
+    ) as calls:
+        _check(ids, torch.bfloat16, 3, hidden=hidden, intermediate=width, clamp_value=0.375)
+    # Two forwards (autocast, then no_grad) plus two dgrads and two wgrads.
+    expected = [] if empty else ["TN"] * 4 + ["NN"] * 2 + ["NT"] * 2
+    assert [c.kwargs["layout"] for c in calls.call_args_list] == expected
 
 
 def _require_sm89():
@@ -196,10 +243,11 @@ def test_large_bf16_packed_forward_with_empty_expert():
 
 
 @pytest.mark.parametrize("hidden,intermediate", [(0, 7), (5, 0)])
-def test_empty_feature_dimension(hidden, intermediate):
+@pytest.mark.parametrize("clamp", [None, 1.0])
+def test_empty_feature_dimension(hidden, intermediate, clamp):
     _require_sm89()
     ids = torch.tensor([[0, 1], [-1, 1]], dtype=torch.int32)
-    _check(ids, torch.bfloat16, 2, hidden=hidden, intermediate=intermediate)
+    _check(ids, torch.bfloat16, 2, hidden=hidden, intermediate=intermediate, clamp_value=clamp)
 
 
 @pytest.mark.parametrize("dtype,expected", [(torch.bfloat16, 0.375), (torch.float16, -0.015625)])
@@ -282,6 +330,22 @@ def _ep_worker():
         supports_peer = peer._peer_supported(ep, torch.device("cuda", rank))
         token_slice = (slice(0, 3), slice(3, 5))[rank]
         expert_slice = slice(2 * rank, 2 * rank + 2)
+        # An empty owner must still return the remote source's outputs and gradients.
+        for routes, rows in (
+            ([[2, 2], [1, -1], [-1, 2], [0, -1], [1, 0]], token_slice),
+            ([[0, -1], [0, 0]], (slice(0, 0), slice(0, 2))[rank]),
+        ):
+            _check(
+                torch.tensor(routes, dtype=torch.int32),
+                torch.bfloat16,
+                4,
+                token_slice=rows,
+                expert_slice=expert_slice,
+                group=ep,
+                hidden=128,
+                intermediate=256,
+                clamp_value=0.375,
+            )
         for dtype in DTYPES:
             # Uneven source token counts, duplicate and dropped slots, and routes
             # in both directions. Expert 3 receives no work.

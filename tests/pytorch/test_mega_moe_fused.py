@@ -144,6 +144,16 @@ def _worker():
             args, weights
         )  # Allocate, rendezvous, and compile before counting launches.
 
+        # Exercise admission with a ready workspace. The plain rank must not
+        # enter the peer layers while its peer starts a grouped fallback.
+        for limit in (None, 2.0):
+            with pytest.raises(ValueError, match="clamp must match"):
+                te.bf16_mega_moe(
+                    *args, *weights, ep_group=dist.group.WORLD, clamp_value=limit if rank else 1.0
+                )
+        with torch.set_grad_enabled(rank != 0), pytest.raises(ValueError, match="grad mode"):
+            _forward(args, weights)
+
         torch.cuda.synchronize()
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CUDA]

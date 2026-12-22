@@ -5,6 +5,7 @@
 """Build stable expert-major training rows from source slots on the training EP group."""
 
 import os
+import struct
 from dataclasses import dataclass
 from weakref import finalize
 
@@ -54,6 +55,7 @@ def _scan_blocks(
     tokens,
     k,
     eligible,
+    clamp_bits,
     BINS: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -70,6 +72,7 @@ def _scan_blocks(
         tl.store(header + (BINS + 5), tokens)
         tl.store(header + (BINS + 6), k)
         tl.store(header + (BINS + 7), eligible)
+        tl.store(header + (BINS + 8), clamp_bits)
 
 
 @triton.jit
@@ -89,7 +92,7 @@ def _bases(
     expert = tl.arange(0, NE)
     source = tl.arange(0, WORLD)
     count = tl.load(
-        reports + source[:, None] * (BINS + 8) + owner * E + expert[None, :],
+        reports + source[:, None] * (BINS + 9) + owner * E + expert[None, :],
         expert[None, :] < E,
         0,
     )
@@ -100,7 +103,7 @@ def _bases(
     tl.store(bases + owner * E + expert, begin + previous, expert < E)
     tl.store(report + owner, tl.sum(padded, 0))
     if owner == rank:
-        counts = reports + source * (BINS + 8)
+        counts = reports + source * (BINS + 9)
         bad = tl.max(tl.load(counts + BINS), 0) != 0
         dropped = tl.load(counts + (BINS + 1))
         experts = tl.load(counts + (BINS + 2))
@@ -109,6 +112,7 @@ def _bases(
         tokens = tl.load(counts + (BINS + 5))
         topk = tl.load(counts + (BINS + 6))
         flags = tl.load(counts + (BINS + 7))
+        limits = tl.load(counts + (BINS + 8))
         eligible = flags & 1
         bf16, grad = flags & 4, flags & 2
         situ = flags & 8
@@ -131,12 +135,13 @@ def _bases(
             status = tl.where((status == 0) & mismatch, 7, status)
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
+        status = tl.where(tl.min(limits, 0) != tl.max(limits, 0), 8, status)
         status = tl.where(tl.min(situ, 0) != tl.max(situ, 0), 6, status)
         status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
         status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
         tl.store(report + WORLD, status)
         tl.store(report + WORLD + 1, cap)
-        tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 8) + (BINS + 1)))
+        tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 9) + (BINS + 1)))
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
@@ -316,6 +321,7 @@ class TrainingRoute:
     any_dropped: bool
     fuse_fc2_grads: bool
     situ: bool = False
+    clamp_value: float = 0.0
 
 
 def stage_source(local, source, cap, topk, dropped):
@@ -333,21 +339,30 @@ def _gather_headers(header, group):
     return reports
 
 
-def agree_fallback_mode(x, group, bf16, grad, situ=False):
+def _clamp_bits(limit):
+    # Zero means disabled. Compare the exact FP32 operand used by the kernels.
+    return struct.unpack("i", struct.pack("f", limit))[0]
+
+
+def agree_fallback_mode(x, group, bf16, grad, situ=False, clamp_value=0.0):
     """Match the training histogram gather without accessing routes in non-training modes."""
     flags = (int(situ) << 3) | (int(bf16) << 2) | (int(grad) << 1)
     bins = triton.next_power_of_2(group.size() * _expert_capacity(group.size()))
-    header = torch.full((bins + 8,), flags, dtype=torch.int32, device=x.device)
-    modes = _gather_headers(header, group)[:, -1].tolist()
+    header = torch.full((bins + 9,), flags, dtype=torch.int32, device=x.device)
+    bits = _clamp_bits(clamp_value)
+    header[-1].fill_(bits)
+    modes, limits = zip(*_gather_headers(header, group)[:, -2:].tolist())
     if any(bool(m & 4) != bf16 for m in modes):
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if any(bool(m & 2) != grad for m in modes):
         raise ValueError("Expert-parallel grad mode must match on every rank")
     if any(bool(m & 8) != situ for m in modes):
         raise ValueError("Expert activation must match on every rank")
+    if any(limit != bits for limit in limits):
+        raise ValueError("SwiGLU clamp must match on every rank")
 
 
-def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
+def prepare(x, ids, probs, experts, width, aligned, group, situ=False, clamp_value=0.0, grad=True):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
     bins = triton.next_power_of_2(world * _expert_capacity(world))
@@ -370,7 +385,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     blocks = max(1, triton.cdiv(slots, 256)) if eligible else 1
     hist = torch.empty((blocks, bins + 2), **kwargs)
     prefix = torch.empty((blocks, bins), **kwargs)
-    header = torch.empty(bins + 8, **kwargs)
+    header = torch.empty(bins + 9, **kwargs)
     _count_blocks[(blocks,)](
         ids,
         hist,
@@ -393,7 +408,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
         width,
         tokens,
         k,
-        (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | 2 | int(eligible),
+        (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | (int(grad) << 1) | int(eligible),
+        _clamp_bits(clamp_value),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -414,6 +430,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if status == 8:
+        raise ValueError("SwiGLU clamp must match on every rank")
     if status == 7:
         raise ValueError("NVTE_MOE_K3_FANOUT must match on every rank")
     if status == 6:
@@ -482,7 +500,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
         world == 8 and width == 512 and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
     )
     plan = TrainingRoute(
-        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ
+        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ, clamp_value
     )
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 

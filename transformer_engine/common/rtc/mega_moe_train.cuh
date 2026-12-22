@@ -194,6 +194,22 @@ __device__ __forceinline__ float training_sigmoid(float gate) {
 #endif
 }
 
+// Save the original BF16 projections in z. Backward needs the unclipped values
+// to distinguish exact endpoints from values outside the clamp.
+__device__ __forceinline__ float training_swiglu(float g, float u, float limit) {
+  if (limit > 0.f) {
+    g = g > limit ? limit : g;
+    u = u > limit ? limit : (u < -limit ? -limit : u);
+#if TRAIN_FAST_FC1
+    // A clipped FP32 gate need not lie on the BF16 grid used by the lookup table.
+    if ((__float_as_uint(g) & 0xffffu) != 0u) {
+      return __fmul_rn(__fmul_rn(g, arithmetic_sigmoid(g)), u);
+    }
+#endif
+  }
+  return __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+}
+
 struct ActivationEpilogue {
   template <class Acc, class Mma, class Shape>
   CUTLASS_DEVICE static void store(const MegaMoETrainArgs &p, int start, int column,
@@ -243,7 +259,7 @@ struct ActivationEpilogue {
 #else
           const float h = (TRAIN_FAST_FC1 && !live)
                               ? 0.f
-                              : __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+                              : training_swiglu(g, u, p.clamp_value);
 #endif
           // Padding rows stay neutral for FC2/wgrad, matching the masked save path.
           // raw is only stored when requested; backward recomputes h from z otherwise.
@@ -564,7 +580,7 @@ __device__ __forceinline__ void save_paired_activation(const MegaMoETrainArgs &p
 #if TRAIN_SITU_LUT
         const float h = __fmul_rn(situ_gate(g), situ_up(u));
 #else
-        const float h = __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+        const float h = training_swiglu(g, u, p.clamp_value);
 #endif
         y[j] = B(__fmul_rn(h, prob));
       }

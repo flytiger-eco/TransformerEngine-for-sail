@@ -92,8 +92,8 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
                                            const Weights &fc1, const Weights &fc2,
                                            const Weights &control, const Weights &payload,
                                            const std::optional<Tensor> &scratch,
-                                           FusedStatus &mailbox, int rank, int capacity,
-                                           int epoch) {
+                                           FusedStatus &mailbox, int rank, int capacity, int epoch,
+                                           int mode, int clamp_bits) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && ids.dim() == 2 && ids.device() == x.device() &&
                   ids.scalar_type() == at::kInt && ids.size(0) == x.size(0) && ids.size(1) > 0 &&
                   ids.size(1) <= INT_MAX && probs.sizes() == ids.sizes() &&
@@ -117,6 +117,8 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
   p.world = control.size();
   p.topk = ids.size(1);
   p.epoch = epoch;
+  p.mode = mode;
+  p.clamp_bits = clamp_bits;
   p.capacity = capacity;
   p.x = x.data_ptr();
   p.ids = ids.data_ptr<int>();
@@ -137,10 +139,12 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
   p.status = p.control[rank] + MegaMoEFusedArgs::kControlWords - 4;
   p.host_status = mailbox.mapped;
 
-  bool eligible = x.device() == control[rank].device() && x.scalar_type() == at::kBFloat16 &&
-                  p.topk <= 8 && p.hidden > 0 && p.intermediate > 0 && p.hidden % 256 == 0 &&
-                  p.intermediate % 256 == 0 && p.experts <= p.kMaxExperts &&
-                  p.tokens < (INT_MAX - 8192) / (p.world * p.topk);
+  // Nonstandard activations still participate in admission, but cannot use the plain layers.
+  constexpr int kSiTU = 8;
+  bool eligible = !clamp_bits && !(mode & kSiTU) && x.device() == control[rank].device() &&
+                  x.scalar_type() == at::kBFloat16 && p.topk <= 8 && p.hidden > 0 &&
+                  p.intermediate > 0 && p.hidden % 256 == 0 && p.intermediate % 256 == 0 &&
+                  p.experts <= p.kMaxExperts && p.tokens < (INT_MAX - 8192) / (p.world * p.topk);
   for (int e = 0; eligible && e < p.experts; ++e) {
     auto usable = [&](const Tensor &w, int rows, int cols) {
       return w.sizes() == at::IntArrayRef({rows, cols}) && w.device() == x.device() &&
@@ -333,7 +337,8 @@ static std::tuple<Tensor, Tensor, Tensor> train_fc1(const Tensor &a, const Weigh
                                                     const Weights &peers, int rank, int capacity,
                                                     const Tensor &prob, int topk,
                                                     const std::optional<Tensor> &links,
-                                                    bool mask_padding, bool save_raw, bool situ) {
+                                                    bool mask_padding, bool save_raw, bool situ,
+                                                    float clamp_value) {
   auto p = train_args(a, w, route, expert, peers, rank, capacity, true, true, false, topk, links);
   TORCH_CHECK(prob.device() == a.device() && prob.scalar_type() == at::kFloat &&
                   prob.is_contiguous() && prob.dim() == 1 && prob.numel() == a.size(0),
@@ -356,6 +361,8 @@ static std::tuple<Tensor, Tensor, Tensor> train_fc1(const Tensor &a, const Weigh
   p.y = y.data_ptr();
   p.mask_padding = mask_padding ? 1 : 0;
   p.situ = situ ? 1 : 0;
+  TORCH_CHECK(clamp_value >= 0 && !(situ && clamp_value > 0), "Invalid SwiGLU clamp");
+  p.clamp_value = clamp_value;
   p.ready = flags.data_ptr<int>();
   rtc::mega_moe_train_linear(p, true, true, at::cuda::getCurrentCUDAStream());
   return {z, raw, y};
@@ -367,7 +374,8 @@ void init_mega_moe_fused_bindings(pybind11::module &m) {
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("prob"),
         pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
         pybind11::arg("mask_padding") = false, pybind11::arg("save_raw") = false,
-        pybind11::arg("situ") = false, pybind11::call_guard<pybind11::gil_scoped_release>());
+        pybind11::arg("situ") = false, pybind11::arg("clamp_value") = 0.f,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_mega_moe_train_dgrad", &train_dgrad, pybind11::arg("a"), pybind11::arg("w"),
         pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("topk"),

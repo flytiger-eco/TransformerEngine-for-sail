@@ -325,7 +325,7 @@ def main():
         "deepep_expanded": lambda: DeepExpandedTraining.apply(x, ids, p, base, *w1, *w2),
     }
     if args.include_recompute:
-        methods["recompute"] = lambda: _bf16_forward(x, ids, p, w1, w2, group.group_name)
+        methods["recompute"] = lambda: _bf16_forward(x, ids, p, w1, w2, group.group_name, 0)
     # Cross-check every implementation before accepting its samples.
     ref = None
     for name in methods:
