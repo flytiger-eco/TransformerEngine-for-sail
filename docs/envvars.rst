@@ -498,11 +498,43 @@ GEMM Configuration
    :Default: ``0``
    :Description: Enable multi-atomic mode for AllGather with atomic GEMM using P2P communication. When set to ``1``, uses ``userbuffers_sendrecv_multiatomic`` for communication during atomic GEMM overlap with AllGather operations. This disables copy engine (CE) usage and enables push mode for userbuffers. This is an advanced optimization for tensor-parallel communication-computation overlap.
 
+.. envvar:: NVTE_MOE_EP16_FUSED
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Enable eager BF16 MegaMoE training across 16 peer-accessible
+      SM89 ranks. This includes K3 SiTU-GLU with 14 local experts, hidden
+      width 3584, intermediate width 3072 and top-4 or top-16 routing. Set
+      on every rank before first use of the group. The runtime must support
+      CUDA symmetric memory across all hosts.
+
+.. envvar:: NVTE_MOE_EP32_FUSED
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Enable eager BF16 K3 SiTU-GLU training across 32 SM89 ranks
+      with 14 local experts, hidden width 3584, intermediate width 3072 and
+      top-8 or top-16 routing. The same cross-host peer access and group
+      setup requirements as ``NVTE_MOE_EP16_FUSED`` apply.
+
+.. envvar:: NVTE_MOE_K3_TUNED
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Opt into the 39-CU K3 SiTU-GLU training kernels for random
+      routes. Use the same value on all ranks. Applies to EP16 top-4 and EP32
+      top-8 when the largest source has 131072 or 524288 routing slots,
+      ``NVTE_MOE_K3_FANOUT`` is enabled and no rank drops a slot. This
+      changes the FC1 and dgrad2 fetch schedule, specializes the slot sum and
+      returns routing and input gradients through one barrier. Backward uses
+      the sigmoid identity for tanh and a different FP32 reduction order, so
+      results can differ slightly. Benchmark balanced routes separately.
+
 .. envvar:: NVTE_MOE_SITU_FC1_LUT
 
    :Type: ``int`` (0 or 1)
    :Default: ``1``
-   :Description: In the BF16 MegaMoE Kimi K3 EP8 training path, precompute the SiTU-GLU
+   :Description: In the BF16 MegaMoE Kimi K3 training path, precompute the SiTU-GLU
       gate and up factors in FP32 shared memory. The fast FC1 kernel uses 240 KiB per
       block. Set to ``0`` to evaluate both soft caps per element. The arithmetic path
       also runs when the device cannot opt in to 240 KiB of shared memory per block.
@@ -532,7 +564,7 @@ GEMM Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``1``
    :Description: Reuse each source token and its output gradient across experts on
-      the same destination rank during K3 EP8 top-16 SiTU-GLU training. On a 39-CU
+      the same destination rank during K3 SiTU-GLU training. For EP8 top-16 on a 39-CU
       device with a maximum of 4096 or 8192 tokens per rank, this also shortens the
       initial fetch phase for FC1 and FC2 input gradients. When there are at
       least 64 or 98 row tiles, respectively, the FC2 input gradient kernel

@@ -207,18 +207,20 @@ std::tuple<Tensor, int, int> fused_forward(const Tensor &x, const Tensor &ids, c
 
 // Internal entry point. route/expert come from the collectively validated router.
 static rtc::MegaMoETrainArgs train_args(const Tensor &a, const Weights &w, const Tensor &route,
-                                       const Tensor &expert, const Weights &peers, int rank,
-                                       int capacity, bool pull, bool transpose,
-                                       bool scatter_only, int topk,
-                                       const std::optional<Tensor> &links) {
-  TORCH_CHECK(topk == 6 || topk == 8 || (topk == 16 && peers.size() == 8 && w.size() == 112),
-              "Unsupported MegaMoE training top-k");
+                                        const Tensor &expert, const Weights &peers, int rank,
+                                        int capacity, bool pull, bool transpose, bool scatter_only,
+                                        int topk, const std::optional<Tensor> &links) {
+  const bool multi_k3 = w.size() == 14 && (peers.size() == 16 || peers.size() == 32) &&
+                        (topk == 16 || topk == static_cast<int>(peers.size()) / 4);
+  TORCH_CHECK(
+      multi_k3 || topk == 6 || topk == 8 || (topk == 16 && peers.size() == 8 && w.size() == 112),
+      "Unsupported MegaMoE training top-k");
   TORCH_CHECK(!scatter_only || !pull, "Scatter-only mode needs a return operation");
   TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.dim() == 2 &&
                   a.scalar_type() == at::kBFloat16 && !w.empty() &&
                   w.size() <= rtc::MegaMoETrainArgs::kMaxExperts && rank >= 0 &&
                   static_cast<size_t>(rank) < peers.size() &&
-                  (peers.size() == 8 || peers.size() == rtc::MegaMoETrainArgs::kMaxPeers) &&
+                  (peers.size() == 8 || peers.size() == 16 || (multi_k3 && peers.size() == 32)) &&
                   capacity > 0 && a.size(0) <= INT_MAX && a.size(1) > 0 && a.size(1) <= INT_MAX,
               "Invalid MegaMoE training operands");
   TORCH_CHECK(route.device() == a.device() && route.is_contiguous() &&
@@ -277,10 +279,11 @@ static Tensor launch_linear(rtc::MegaMoETrainArgs &p, const Tensor &a, bool pull
 static Tensor train_linear(const Tensor &a, const Weights &w, const Tensor &route,
                            const Tensor &expert, const Weights &peers, int rank, int capacity,
                            bool pull, bool transpose, bool scatter_only, int topk,
-                           const std::optional<Tensor> &links) {
+                           const std::optional<Tensor> &links, bool tuned_k3) {
   auto p = train_args(a, w, route, expert, peers, rank, capacity, pull, transpose, scatter_only,
                       topk, links);
   c10::cuda::CUDAGuard guard(a.device());
+  p.tuned_k3 = tuned_k3;
   return launch_linear(p, a, pull, transpose, scatter_only);
 }
 
@@ -333,15 +336,15 @@ static std::tuple<Tensor, Tensor, Tensor> train_fc1(const Tensor &a, const Weigh
                                                     const Weights &peers, int rank, int capacity,
                                                     const Tensor &prob, int topk,
                                                     const std::optional<Tensor> &links,
-                                                    bool mask_padding, bool save_raw, bool situ) {
+                                                    bool mask_padding, bool save_raw, bool situ,
+                                                    bool tuned_k3) {
   auto p = train_args(a, w, route, expert, peers, rank, capacity, true, true, false, topk, links);
   TORCH_CHECK(prob.device() == a.device() && prob.scalar_type() == at::kFloat &&
                   prob.is_contiguous() && prob.dim() == 1 && prob.numel() == a.size(0),
               "FC1 probability must be contiguous FP32 with one value per owner row");
   TORCH_CHECK(p.n % 512 == 0, "FC1 activation needs paired N columns");
   if (mask_padding) {
-    TORCH_CHECK(static_cast<const int64_t *>(p.route) != nullptr &&
-                    route.numel() == a.size(0),
+    TORCH_CHECK(static_cast<const int64_t *>(p.route) != nullptr && route.numel() == a.size(0),
                 "Masked FC1 activation needs owner routes");
   }
   c10::cuda::CUDAGuard guard(a.device());
@@ -356,6 +359,7 @@ static std::tuple<Tensor, Tensor, Tensor> train_fc1(const Tensor &a, const Weigh
   p.y = y.data_ptr();
   p.mask_padding = mask_padding ? 1 : 0;
   p.situ = situ ? 1 : 0;
+  p.tuned_k3 = tuned_k3;
   p.ready = flags.data_ptr<int>();
   rtc::mega_moe_train_linear(p, true, true, at::cuda::getCurrentCUDAStream());
   return {z, raw, y};
@@ -367,7 +371,8 @@ void init_mega_moe_fused_bindings(pybind11::module &m) {
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("prob"),
         pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
         pybind11::arg("mask_padding") = false, pybind11::arg("save_raw") = false,
-        pybind11::arg("situ") = false, pybind11::call_guard<pybind11::gil_scoped_release>());
+        pybind11::arg("situ") = false, pybind11::arg("tuned_k3") = false,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("_mega_moe_train_dgrad", &train_dgrad, pybind11::arg("a"), pybind11::arg("w"),
         pybind11::arg("route"), pybind11::arg("expert"), pybind11::arg("peers"),
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("topk"),
@@ -378,7 +383,7 @@ void init_mega_moe_fused_bindings(pybind11::module &m) {
         pybind11::arg("rank"), pybind11::arg("capacity"), pybind11::arg("pull"),
         pybind11::arg("transpose"), pybind11::arg("scatter_only") = false,
         pybind11::arg("topk") = 8, pybind11::arg("links") = pybind11::none(),
-        pybind11::call_guard<pybind11::gil_scoped_release>());
+        pybind11::arg("tuned_k3") = false, pybind11::call_guard<pybind11::gil_scoped_release>());
   pybind11::class_<FusedStatus>(m, "MegaMoEFusedStatus").def(pybind11::init<const Tensor &>());
   m.def("mega_moe_fused_available", &fused_available);
   m.def("mega_moe_fused_workspace_sizes", &workspace_sizes, pybind11::arg("capacity"),

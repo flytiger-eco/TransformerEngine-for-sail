@@ -10,7 +10,14 @@ from triton.language.extra import libdevice
 import transformer_engine_torch as tex
 
 from ._mega_moe_peer import _workspace
-from ._mega_moe_train_route import prepare, return_grad, stage_source
+from ._mega_moe_train_route import (
+    collect_grad,
+    grad_scratch,
+    prepare,
+    push_grad,
+    return_grad,
+    stage_source,
+)
 
 
 @triton.jit
@@ -122,6 +129,7 @@ def _activation_grad(
     route=None,
     TWO_WARPS: tl.constexpr = False,
     SITU: tl.constexpr = False,
+    TUNED_K3: tl.constexpr = False,
 ):
     r = tl.program_id(0)
     lanes = tl.arange(0, B)
@@ -135,7 +143,10 @@ def _activation_grad(
             tl.store(dp + r, 0.0)
             return
     weight = tl.load(prob + r)
-    if B < I:
+    if TUNED_K3:
+        tl.static_assert(SITU and I == 3072 and B == 1024)
+        columns = tl.full((1024,), 0.0, tl.float32)
+    elif B < I:
         tl.static_assert(B == 1024 and (I == 2304 or I == 3072))
         partial = tl.full((128,), 0.0, tl.float32)
     for block in tl.static_range(triton.cdiv(I, B)):
@@ -146,8 +157,13 @@ def _activation_grad(
         s = tl.sigmoid(g)
         scaled = grad * weight
         if SITU:
-            t1 = libdevice.tanh(g / 4.0)
-            t2 = libdevice.tanh(u / 25.0)
+            if TUNED_K3:
+                # tanh(x) = 2 * sigmoid(2x) - 1 with different FP32 rounding.
+                t1 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
+                t2 = 2.0 * tl.sigmoid(0.08 * u) - 1.0
+            else:
+                t1 = libdevice.tanh(g / 4.0)
+                t2 = libdevice.tanh(u / 25.0)
             a, b = 4.0 * t1, 25.0 * t2
             dg = scaled * b * s * (1.0 - t1 * t1 + a * (1.0 - s))
             du = scaled * (a * s) * (1.0 - t2 * t2)
@@ -158,15 +174,42 @@ def _activation_grad(
             h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
         tl.store(dz + 2 * base + j, dg, j < I)
         tl.store(dz + 2 * base + I + j, du, j < I)
-        if B < I:
+        if TUNED_K3:
+            # Accumulate the three 1024-column spans before reducing across lanes.
+            columns += grad * h
+        elif B < I:
             partial = _accumulate_grad_1024(grad * h, partial, block == 0)
         elif TWO_WARPS:
             tl.static_assert(I == 512 and B == 512)
             tl.store(dp + r, _sum_grad_512(grad * h))
         else:
             tl.store(dp + r, tl.sum(grad * h, 0))
-    if B < I:
+    if TUNED_K3:
+        tl.store(dp + r, tl.sum(columns, 0))
+    elif B < I:
         tl.store(dp + r, _sum_grad_lanes(partial))
+
+
+@triton.jit
+def _k3_combine(slots, out, K: tl.constexpr):
+    # Seven contiguous 512-element spans cover one K3 token without masking.
+    i = tl.program_id(0)
+    row = (i // 7).to(tl.int64)
+    col = (i % 7) * 512 + tl.arange(0, 512)
+    total = tl.full((512,), 0.0, tl.float32)
+    for slot in tl.static_range(K):
+        total += tl.load(slots + (row * K + slot) * 3584 + col).to(tl.float32)
+    tl.store(out + row * 3584 + col, total)
+
+
+def _combine(slots, tuned_k3):
+    if not tuned_k3:
+        return tex.mega_moe_combine(slots)
+    tokens, topk, hidden = slots.shape
+    out = slots.new_empty((tokens, hidden))
+    if tokens:
+        _k3_combine[(tokens * 7,)](slots, out, topk, num_warps=2)
+    return out
 
 
 def _stage(state, group, source, cap, topk, dropped):
@@ -204,12 +247,13 @@ class _Train(torch.autograd.Function):
                 links=links,
                 mask_padding=ctx.mask_padding,
                 situ=plan.situ,
+                tuned_k3=plan.tuned_k3,
             )
             # Backward recomputes h from z; only save raw when the fused kernel fills it.
             raw = raw if raw.numel() else None
             tex._mega_moe_train_linear(y, w2, *args, False, True, True, topk=plan.topk)
             state.handle.barrier(channel=2)
-            out = tex.mega_moe_combine(slots)
+            out = _combine(slots, plan.tuned_k3)
         ctx.save_for_backward(
             packed, z, raw, y, prob, route, tiles, offsets, reduction_rows, links, *weights
         )
@@ -230,6 +274,8 @@ class _Train(torch.autograd.Function):
         state = _workspace(group)
         routed_dy = torch.empty_like(x)
         with state.lock:
+            # Wait for both workspaces before the first group barrier in _stage.
+            scratch = grad_scratch(plan, dy.device) if plan.tuned_k3 else None
             peers, slots = _stage(state, group, dy, cap, plan.topk, plan.dropped)
             args = (route, tiles, peers, group.rank(), cap)
             if plan.fuse_fc2_grads:
@@ -238,7 +284,14 @@ class _Train(torch.autograd.Function):
                 )
             else:
                 dh = tex._mega_moe_train_linear(
-                    routed_dy, w2, *args, True, False, topk=plan.topk, links=links
+                    routed_dy,
+                    w2,
+                    *args,
+                    True,
+                    False,
+                    topk=plan.topk,
+                    links=links,
+                    tuned_k3=plan.tuned_k3,
                 )
                 dw2 = []
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
@@ -258,11 +311,17 @@ class _Train(torch.autograd.Function):
                     route if ctx.mask_padding else None,
                     TWO_WARPS=two_warps,
                     SITU=plan.situ,
-                    num_warps=2 if two_warps else 4,
+                    TUNED_K3=plan.tuned_k3,
+                    num_warps=8 if plan.tuned_k3 else (2 if two_warps else 4),
                 )
             tex._mega_moe_train_linear(dz, w1, *args, False, False, True, topk=plan.topk)
+            if scratch is not None:
+                # Every source slot has one writer. Publish dP before the dX barrier.
+                push_grad(scratch, dp, route)
             state.handle.barrier(channel=2)
-            dx = tex.mega_moe_combine(slots)
+            dx = _combine(slots, plan.tuned_k3)
+            if scratch is not None:
+                dp = collect_grad(scratch, plan)
             state.done.record(torch.cuda.current_stream(x.device))
         dw1 = [torch.empty_like(w) for w in w1]
         if not dw2:
@@ -271,7 +330,7 @@ class _Train(torch.autograd.Function):
         tex.mega_moe_wgrad(dz, x, offsets, dw1, False, reduction_rows)
         return (
             dx,
-            return_grad(dp, route, plan),
+            dp if plan.tuned_k3 else return_grad(dp, route, plan),
             None,
             None,
             None,

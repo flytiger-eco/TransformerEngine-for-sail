@@ -33,13 +33,12 @@ struct Copy_Traits<MegaMoETrainPairedBLoad>
     asm volatile(
         "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
         "[%0], [%1], {%2,%3,%4}, {%5,%6,%7}, {%8,%9}, {%10,%11,%12}, %13;" ::"r"(out),
-        "l"(base), "r"(TRAIN_K), "r"(128), "r"(2), "r"(64), "r"(128), "r"(2),
-        "l"(row), "l"(part), "r"(k), "r"(0), "r"(0), "r"(0));
+        "l"(base), "r"(TRAIN_K), "r"(128), "r"(2), "r"(64), "r"(128), "r"(2), "l"(row), "l"(part),
+        "r"(k), "r"(0), "r"(0), "r"(0));
   }
 };
 }  // namespace cute
 #endif
-
 
 namespace {
 using namespace transformer_engine::rtc;
@@ -63,8 +62,9 @@ constexpr bool kSplitScatter = kTileRows == 128 || kTileCols == 128;
 // shared memory footprint as two 64-wide stages.
 constexpr int kTileK = kTileRows == 128 ? 32 : 64;
 constexpr int kStages = kTileRows == 128 ? 4 : 3;
-using Traits = transformer_engine::grouped_gemm_rtc::GemmTraits<
-    false, NVTE_GG_TRANS_B, 89, B, kTileRows, kTileCols, kTileK, kStages>;
+using Traits =
+    transformer_engine::grouped_gemm_rtc::GemmTraits<false, NVTE_GG_TRANS_B, 89, B, kTileRows,
+                                                     kTileCols, kTileK, kStages>;
 using Gemm =
     cutlass::gemm::kernel::NvteNativeGrouped<Traits::CollectiveMainloop, Traits::CollectiveEpilogue,
                                              false, TRAIN_N, TRAIN_K>;
@@ -77,7 +77,7 @@ static_assert(TRAIN_N % 256 == 0 && TRAIN_K % 256 == 0);
 using NormalMainloop = Traits::CollectiveMainloop;
 using NormalBCopy = NormalMainloop::GmemTiledCopyB;
 using PairedBCopy = cute::TiledCopy<cute::Copy_Atom<cute::MegaMoETrainPairedBLoad, B>,
-                                   NormalBCopy::TiledLayout_TV, NormalBCopy::Tiler_MN>;
+                                    NormalBCopy::TiledLayout_TV, NormalBCopy::Tiler_MN>;
 using ActivationMainloop = cutlass::gemm::collective::CollectiveMma<
     NormalMainloop::ArchTag, NormalMainloop::DispatchPolicy, NormalMainloop::TileShape,
     NormalMainloop::ElementA, NormalMainloop::StrideA, NormalMainloop::ElementB,
@@ -196,8 +196,8 @@ __device__ __forceinline__ float training_sigmoid(float gate) {
 
 struct ActivationEpilogue {
   template <class Acc, class Mma, class Shape>
-  CUTLASS_DEVICE static void store(const MegaMoETrainArgs &p, int start, int column,
-                                   const Acc &acc, Mma mma, Shape shape, int tid) {
+  CUTLASS_DEVICE static void store(const MegaMoETrainArgs &p, int start, int column, const Acc &acc,
+                                   Mma mma, Shape shape, int tid) {
     using namespace cute;
     constexpr int intermediate = TRAIN_N / 2;
     static_assert(decltype(size(acc))::value == 128);
@@ -241,9 +241,8 @@ struct ActivationEpilogue {
           const float b = 25.f * tanhf(u / 25.f);
           const float h = __fmul_rn(__fmul_rn(a, training_sigmoid(g)), b);
 #else
-          const float h = (TRAIN_FAST_FC1 && !live)
-                              ? 0.f
-                              : __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
+          const float h =
+              (TRAIN_FAST_FC1 && !live) ? 0.f : __fmul_rn(__fmul_rn(g, training_sigmoid(g)), u);
 #endif
           // Padding rows stay neutral for FC2/wgrad, matching the masked save path.
           // raw is only stored when requested; backward recomputes h from z otherwise.
@@ -251,12 +250,12 @@ struct ActivationEpilogue {
           y_out[k] = B(live ? __fmul_rn(h, prob) : 0.f);
         }
         *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(z + int64_t(r) * TRAIN_N + c) = gate_out;
-        *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(
-            z + int64_t(r) * TRAIN_N + intermediate + c) = up_out;
+        *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(z + int64_t(r) * TRAIN_N + intermediate +
+                                                         c) = up_out;
         if (!TRAIN_FAST_FC1 && p.raw != nullptr) {
           auto *raw = p.raw + int64_t(start) * intermediate + column * 128;
-          *reinterpret_cast<cutlass::AlignedArray<float, 2> *>(
-              raw + int64_t(r) * intermediate + c) = raw_out;
+          *reinterpret_cast<cutlass::AlignedArray<float, 2> *>(raw + int64_t(r) * intermediate +
+                                                               c) = raw_out;
         }
         *reinterpret_cast<cutlass::AlignedArray<B, 2> *>(y + int64_t(r) * intermediate + c) = y_out;
       }
@@ -323,8 +322,8 @@ __device__ __forceinline__ void scatter_shared(const MegaMoETrainArgs &p, int ti
       const int64_t key = __ldg(route + row);
       if (key < 0) continue;
       const int peer = static_cast<int>(key >> 32);
-      const auto *words = reinterpret_cast<const uint32_t *>(staging + row * kReturnStride) +
-                          (threadIdx.x & 31);
+      const auto *words =
+          reinterpret_cast<const uint32_t *>(staging + row * kReturnStride) + (threadIdx.x & 31);
       const auto value = make_uint2(words[0], words[32]);
       auto *dst = static_cast<B *>(p.peer[peer]) +
                   (int64_t(p.capacity) + static_cast<unsigned>(key)) * TRAIN_N + col * kTileCols;
@@ -490,7 +489,6 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
                             static_cast<int>(threadIdx.x));
   if constexpr (!split) __syncthreads();
 }
-
 
 #if TRAIN_ACTIVATION
 #if TRAIN_VECTOR_FC1
@@ -696,8 +694,8 @@ __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, in
 // The staged schedule assumes four FC1 column tiles and two dgrad2 column tiles.
 constexpr bool kQwenFC1 =
     TRAIN_FAST_FC1 && TRAIN_FANOUT && TRAIN_TOPK == 8 && TRAIN_K == 2048 && TRAIN_N == 1024;
-constexpr bool kQwenDgrad2 = TRAIN_PULL && !NVTE_GG_TRANS_B && TRAIN_FANOUT &&
-                             TRAIN_TOPK == 8 && TRAIN_K == 2048 && TRAIN_N == 512;
+constexpr bool kQwenDgrad2 = TRAIN_PULL && !NVTE_GG_TRANS_B && TRAIN_FANOUT && TRAIN_TOPK == 8 &&
+                             TRAIN_K == 2048 && TRAIN_N == 512;
 constexpr bool kDeepSeek = TRAIN_PULL && !TRAIN_FANOUT && TRAIN_TOPK == 6 && TRAIN_K == 5120 &&
                            ((TRAIN_FAST_FC1 && TRAIN_FC1_MASK && TRAIN_N == 4608) ||
                             (!NVTE_GG_TRANS_B && TRAIN_N == 2304));
@@ -970,6 +968,19 @@ __device__ __forceinline__ void pull_then_project(const MegaMoETrainArgs &p, cha
     // as many output tiles, so it uses more producers and a longer prefix.
     int copy_ctas = NVTE_GG_TRANS_B ? 7 : 10;
     int prefix = p.tiles / (NVTE_GG_TRANS_B ? 4 : 3);
+    if constexpr (TRAIN_FANOUT && TRAIN_K == 3584 && (TRAIN_TOPK == 4 || TRAIN_TOPK == 8)) {
+      // With 14 experts per rank, the longer EP16 case can dedicate more
+      // CTAs to projection. The short EP16 case keeps the default split.
+      if (p.tuned_k3 && ctas == 39) {
+        if constexpr (TRAIN_TOPK == 8) {
+          copy_ctas = NVTE_GG_TRANS_B ? 5 : 8;
+          prefix = p.tiles * (NVTE_GG_TRANS_B ? 25 : 38) / 100;
+        } else if (p.capacity == 131072) {
+          copy_ctas = NVTE_GG_TRANS_B ? 3 : 5;
+          prefix = p.tiles * (NVTE_GG_TRANS_B ? 36 : 54) / 100;
+        }
+      }
+    }
     if constexpr (TRAIN_FANOUT && TRAIN_TOPK == 16 && TRAIN_K == 3584) {
       // Each K3 route head fills later rows on this rank. Fewer peer reads
       // remain after the prefix, so start projecting sooner with more CTAs.

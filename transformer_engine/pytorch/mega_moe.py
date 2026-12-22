@@ -182,7 +182,7 @@ def _run_mega_moe(
         not torch.compiler.is_compiling()
         and not is_fake(x)
         and ep_group is not None
-        and ep_group.size() in (8, 16)
+        and ep_group.size() in (8, 16, 32)
         and x.is_cuda
     ):
         from ._mega_moe_peer import _peer_supported, _workspace
@@ -216,7 +216,7 @@ def _run_mega_moe(
 
                     agree_fallback_mode(x, ep_group, bf16, grad, situ=situ)
     if situ:
-        raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
+        raise NotImplementedError("SiTU-GLU requires the Kimi K3 fused training path")
     return forward(
         x,
         expert_ids,
@@ -249,8 +249,12 @@ def bf16_mega_moe(
     activation="situglu" to compute (4*tanh(gate/4)*sigmoid(gate)) * (25*tanh(up/25))
     on the BF16 projections. Both activations support the K3 shape (112 experts per
     rank, H=3584, I=3072, K=16) in eager fused EP8 training with aligned weights
-    and at least 2048 tokens on one rank. SiTU-GLU requires this path and raises
-    NotImplementedError if it is unavailable.
+    and at least 2048 tokens on one rank. With the same alignment, widths and
+    minimum token count, SiTU-GLU also supports 14 local experts on EP16
+    (K=4 or 16) and EP32 (K=8 or 16). Set NVTE_MOE_EP16_FUSED=1 or
+    NVTE_MOE_EP32_FUSED=1 on all ranks of the corresponding group. Both
+    require cross-host CUDA symmetric memory. SiTU-GLU raises NotImplementedError
+    when fused training is unavailable.
 
     The PPU runtime compiles the expert kernels for the input precision. On
     peer-accessible EP groups, tokens and results travel through symmetric buffers.

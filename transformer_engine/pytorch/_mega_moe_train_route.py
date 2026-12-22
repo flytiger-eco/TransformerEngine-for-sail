@@ -22,6 +22,8 @@ _MAX_LOCAL_EXPERTS = 48
 
 def _expert_capacity(world):
     # All ranks must allocate the same histogram, including ineligible ranks.
+    if world == 32:
+        return 14
     return 112 if world == 8 else _MAX_LOCAL_EXPERTS
 
 
@@ -124,11 +126,14 @@ def _bases(
             | (tl.sum(tokens.to(tl.int64) * topk, 0) + E * 256 >= 2147483648)
         )
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
-        # Producers and owners must agree on the high word of each packed probability.
-        if WORLD == 8 and E == 112:
+        # All ranks must agree on the link encoding and the backward barrier sequence.
+        if (WORLD == 8 and E == 112) or (WORLD >= 16 and E == 14):
             fanout = flags & 16
             mismatch = tl.min(fanout, 0) != tl.max(fanout, 0)
             status = tl.where((status == 0) & mismatch, 7, status)
+            tuned = flags & 32
+            mismatch = tl.min(tuned, 0) != tl.max(tuned, 0)
+            status = tl.where((status == 0) & mismatch, 8, status)
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
         status = tl.where(tl.min(situ, 0) != tl.max(situ, 0), 6, status)
@@ -316,6 +321,7 @@ class TrainingRoute:
     any_dropped: bool
     fuse_fc2_grads: bool
     situ: bool = False
+    tuned_k3: bool = False
 
 
 def stage_source(local, source, cap, topk, dropped):
@@ -354,10 +360,24 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     tokens, k = ids.shape
     hidden = x.size(1)
     slots = ids.numel()
-    k3 = (world, experts, hidden, width, k) == (8, 112, 3584, 3072, 16)
-    k3_fanout = k3 and situ and os.getenv("NVTE_MOE_K3_FANOUT", "1") == "1"
+    k3_ep8 = (world, experts, hidden, width, k) == (8, 112, 3584, 3072, 16)
+    multi_k3 = (
+        world in (16, 32)
+        and (experts, hidden, width) == (14, 3584, 3072)
+        and k in (world // 4, 16)
+        and situ
+    )
+    k3_fanout = (k3_ep8 or multi_k3) and situ and os.getenv("NVTE_MOE_K3_FANOUT", "1") == "1"
+    tuned = (
+        multi_k3
+        and k == world // 4
+        and k3_fanout
+        and os.getenv("NVTE_MOE_K3_TUNED", "0") == "1"
+        and torch.cuda.get_device_properties(x.device).multi_processor_count == 39
+    )
+    standard = world in (8, 16) and not situ and k in (6, 8) and experts <= _MAX_LOCAL_EXPERTS
     eligible = (
-        (k3 or (not situ and k in (6, 8) and experts <= _MAX_LOCAL_EXPERTS))
+        (k3_ep8 or multi_k3 or standard)
         and 0 < width <= 16384
         and width % 256 == 0
         and hidden > 0
@@ -393,7 +413,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
         width,
         tokens,
         k,
-        (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | 2 | int(eligible),
+        (int(tuned) << 5) | (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -414,6 +434,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped = host[world:]
+    if status == 8:
+        raise ValueError("NVTE_MOE_K3_TUNED and device support must match on every rank")
     if status == 7:
         raise ValueError("NVTE_MOE_K3_FANOUT must match on every rank")
     if status == 6:
@@ -481,29 +503,47 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False):
     fuse_fc2_grads = (
         world == 8 and width == 512 and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
     )
+    # Use the group maximum, even when the local number of tokens differs.
+    # Only the 8K and 32K EP64-equivalent loads benefit consistently. Skipped
+    # slots need a separate zero-fill barrier before returning dP.
+    tuned = tuned and not any_dropped and cap * k in (8192 * 16, 32768 * 16)
     plan = TrainingRoute(
-        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ
+        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ, tuned
     )
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
+
+
+def grad_scratch(plan, device):
+    """Join previous readers before the first group barrier of this backward pass."""
+    return _scratch(plan.group, device, (plan.cap * plan.topk + 1) // 2)
+
+
+def push_grad(scratch, dp, route):
+    """Publish owner rows to the sources before the return barrier."""
+    if route.numel():
+        _push_grad[(triton.cdiv(route.numel(), 256),)](
+            route, dp, tuple(scratch.grad_peers), route.numel(), 256
+        )
+
+
+def collect_grad(scratch, plan):
+    """Copy source slots after the return barrier, then release the shared buffer."""
+    values = scratch.grad_peers[plan.group.rank()][: plan.tokens * plan.topk]
+    result = values.view(plan.tokens, plan.topk).clone()
+    scratch.done.record(torch.cuda.current_stream(values.device))
+    return result
 
 
 def return_grad(dp, route, plan):
     """Write the owner gradient to its unique source slot, leaving skipped slots at zero."""
     state = _workspace(plan.group)
     with state.lock:
-        scratch = _scratch(plan.group, dp.device, (plan.cap * plan.topk + 1) // 2)
-        rank = plan.group.rank()
-        values = scratch.grad_peers[rank][: plan.tokens * plan.topk].view(plan.tokens, plan.topk)
+        scratch = grad_scratch(plan, dp.device)
         scratch.handle.barrier(channel=0)
         if plan.any_dropped:
             if plan.dropped:
-                values.zero_()
+                scratch.grad_peers[plan.group.rank()][: plan.tokens * plan.topk].zero_()
             scratch.handle.barrier(channel=1)
-        if route.numel():
-            _push_grad[(triton.cdiv(route.numel(), 256),)](
-                route, dp, tuple(scratch.grad_peers), route.numel(), 256
-            )
+        push_grad(scratch, dp, route)
         scratch.handle.barrier(channel=2)
-        result = values.clone()
-        scratch.done.record(torch.cuda.current_stream(dp.device))
-    return result
+        return collect_grad(scratch, plan)
