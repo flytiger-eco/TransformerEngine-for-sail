@@ -377,6 +377,10 @@ struct Gemm {
 #if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \
     (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K == 512)
         constexpr bool matrix = true;
+#elif defined(NVTE_MOE_NN) && NVTE_MOE_NN && NVTE_MOE_KIMI && !NVTE_MOE_BACKWARD
+        // The K3 forward pass uses the same 8-row layout for the local
+        // gate/up tile and for the peer scatter. Dgrad keeps its scalar store.
+        constexpr bool matrix = Mode == PeerMatrixStore || Mode == LocalBulkStore;
 #else
         constexpr bool matrix = Mode == PeerMatrixStore;
 #endif
@@ -995,7 +999,8 @@ struct Gemm {
 
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
-  template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false>
+  template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
+            bool PadStage = false>
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
     static_assert(DualM && Mode >= 2);
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
@@ -1044,7 +1049,18 @@ struct Gemm {
       issue(k++);
       issue(k++);
     }
-    if (k < blocks) issue(k);
+    if (k < blocks) {
+      issue(k);
+      if constexpr (PadStage) {
+        // K3 dW1 may end a pair after the first K128. Consume the
+        // producer's zero-byte arrival to keep both phases aligned.
+        static_assert(PairScales && LaneOrderedB && Stages == 4 && !SplitCommit);
+        full[cursor % Stages].wait((cursor / Stages) & 1);
+        cute::warpgroup_wait<0>();
+        if (threadIdx.x % 128 == 0) empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
+        ++cursor;
+      }
+    }
     if constexpr (SplitCommit) {
       // The outstanding group can now only write accum[1]. Keep the
       // last stage live until the next iteration signals its barrier.

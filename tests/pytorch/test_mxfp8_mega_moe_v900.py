@@ -443,7 +443,9 @@ def test_v900_mx_bf16_pull_remote_expert(monkeypatch, ep8_group, e, enable_nn):
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
 @pytest.mark.parametrize("accumulate", [False, True])
-@pytest.mark.parametrize("case", ["random", "pull", "scatter"])
+@pytest.mark.parametrize(
+    "case", ["random", "pull", "scatter", "split", "padding", "dx_only", "direct", "dx_short"]
+)
 def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
     """Exercise both static and dynamic panels with an empty rank and dropped slots."""
     from transformer_engine.pytorch import _mega_moe_mx_single as stage
@@ -454,6 +456,7 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(case in ("dx_only", "dx_short"))))
 
     def rand(*shape, std=1.0):
         return torch.empty(shape, dtype=torch.bfloat16, device=device).normal_(std=std)
@@ -464,17 +467,34 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
     weights = [
         torch.nn.Parameter(rand(14, m, n, std=n**-0.5)) for m, n in [(6144, 3584), (3584, 3072)]
     ]
-    # Probe the first two batch boundaries (21 and 27 panels). When the
-    # last batch has just one panel, even idle pull CTAs must publish it.
-    # At 448 panels FC2 starts interleaving expert stripes. Six panels
-    # cannot publish early dH on a 140-CTA grid, while seven can.
-    if case != "random":
-        panels = (
-            (447, 448, 449, 4, 5, 6, 7, 0) if case == "scatter" else (20, 21, 22, 26, 27, 28, 1, 0)
-        )
+    # Cover the old 21/27 and current 18/33 pull boundaries. Even CTAs
+    # without a row must publish the last one-panel batch. At 448 panels
+    # FC2 interleaves stripes. The dH prefix first fires at eight panels.
+    if case not in ("random", "direct"):
+        panels = {
+            "scatter": (447, 448, 449, 4, 5, 6, 7, 0),
+            "pull": (20, 21, 22, 26, 27, 28, 1, 0),
+            "split": (17, 18, 19, 32, 33, 34, 8, 0),
+            "padding": (35, 36, 37, 53, 54, 55, 13, 0),
+            "dx_only": (35, 36, 37, 53, 54, 55, 13, 0),
+            "dx_short": (1, 2, 3, 5, 8, 14, 15, 0),
+        }[case]
         target = (rank + 1) % 8
         ids = torch.full((tokens, 16), -1, dtype=torch.int32, device=device)
-        if case == "scatter":
+        if case in ("padding", "dx_only"):
+            # 36 panels enables per-panel arrivals on the first dH batch.
+            # Alternate full and half-empty final pairs across experts.
+            # The 128th row is still in the first half, 129 needs both.
+            if panels[target]:
+                tail = (1, 127, 128, 129, 255, 256, 128, 129, 1, 127, 128, 129, 255)
+                assigned = 0
+                for expert, last in enumerate(tail):
+                    count = (panels[target] + 12 - expert) // 13
+                    valid = (count - 1) * 256 + last
+                    ids.view(-1)[assigned : assigned + valid] = 14 * target + expert
+                    assigned += valid
+                assert assigned <= ids.numel()
+        elif case in ("scatter", "split"):
             # Keep expert 13 empty and vary the stripe remainder by expert.
             count = panels[target]
             experts = torch.arange(count, dtype=torch.int32, device=device) % 13
@@ -487,7 +507,8 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         # Rank 7 owns no rows. One expert on each other rank is also empty.
         ids = torch.rand(4096, 7 * 13, device=device).topk(16).indices.int()
         ids += ids // 13
-        ids[0] = -1
+        if case == "random":
+            ids[0] = -1
         ids[1, 0] = ids[1, 1]
     p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
     cache = {}
@@ -511,8 +532,9 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         if main:
             fields = main[-1].kwargs
             rows = fields["rows"]
-            if case != "random":
+            if case not in ("random", "direct"):
                 assert rows == panels[rank] * 256
+            assert isinstance(fields["dp"], int) == (nn and case == "direct")
             for call in main:
                 assert call.kwargs["sync"].numel() == 6 + (rows // 256 if nn else 0)
             keys = ("act_csf", "csx", "csdy", "csy")
@@ -533,3 +555,79 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
     result = step(True)
     for got, expected in zip(result, ref, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+def test_v900_mx_nn_early_route(monkeypatch, ep8_group):
+    """Change the active rows between launches and reject unsafe work on every rank."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    rank, device = ep8_group
+    torch.manual_seed(2801 + rank)
+    monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_NN", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "1")
+    tokens = 4096
+    x = torch.randn(tokens, 3584, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x) * 0.125
+    weights = [
+        torch.nn.Parameter(torch.randn(14, n, k, device=device, dtype=x.dtype) * k**-0.5)
+        for n, k in ((6144, 3584), (3584, 3072))
+    ]
+    cache = {}
+    slot = torch.arange(tokens * 16, dtype=torch.int32, device=device).view(tokens, 16)
+
+    def route(experts):
+        return 14 * ((slot + rank) % 8) + (slot // 8 + rank) % experts
+
+    def step(ids, p, early, expected_rows=None):
+        monkeypatch.setenv("NVTE_V900_MOE_EARLY_ROUTE", str(int(early)))
+        for w in weights:
+            w.grad = None
+        x.grad = p.grad = None
+        with patch.object(stage, "_trim", wraps=stage._trim) as trim:
+            y = te.mxfp8_mega_moe(
+                x, ids, p, *weights, ep_group=dist.group.WORLD, activation="k3", weight_cache=cache
+            )
+            if expected_rows is None:
+                trim.assert_not_called()
+            else:
+                trim.assert_called_once()
+                assert trim.call_args.args[1] == expected_rows
+            y.backward(dy)
+        return y.detach(), x.grad, p.grad, *(w.grad for w in weights)
+
+    def check(ids, expected_rows=None, invalidate=False):
+        p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+        ref = step(ids, p, False)
+        if invalidate and rank == 0:
+            cache.clear()
+        actual = step(ids, p, True, expected_rows)
+        for got, want in zip(actual, ref, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    check(route(14), 68096)
+    check(route(13), 66560)
+    check(route(13), invalidate=True)
+    ids = route(14)
+    if rank == 0:
+        ids[1, 0] = -1
+    check(ids)
+    # A rank with more padded rows than the capacity must force all peers
+    # back to the ordinary setup, including the empty owner.
+    ids = route(13)
+    ids[ids >= 98] -= 14
+    check(ids)
+    p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+    ids = route(14)
+    if rank == 3:
+        ids[0, 0] = 112
+    with pytest.raises(ValueError, match="expert IDs"):
+        step(ids, p, True)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(rank != 3)))
+    with pytest.raises(ValueError, match="NN mode"):
+        step(route(14), p, True)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", "1")
+    check(route(14), 68096)
