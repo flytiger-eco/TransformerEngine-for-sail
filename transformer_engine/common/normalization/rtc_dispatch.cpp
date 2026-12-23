@@ -159,6 +159,13 @@ bool try_static_fallback(StaticFallback<ParamsT> static_fallback,
   return true;
 }
 
+std::string rmsnorm_traits(const std::string& traits, NormKernelTarget target) {
+  if (target == NormKernelTarget::V900) {
+    return "::transformer_engine::normalization::V900RMSNormTraits<" + traits + ">";
+  }
+  return traits;
+}
+
 struct KernelEntry {
   std::string label;
   std::string expression;
@@ -190,7 +197,8 @@ void register_launcher(const RowStripKernels& kernels,
                        bool needs_cooperative, int barrier_bytes_per_col,
                        int workspace_bytes_per_col, int dgamma_part_bytes_per_col,
                        StaticFallback<ParamsT> static_fallback, size_t required_row_multiple,
-                       KernelEntry no_amax = {}, int rows_per_cta = 1) {
+                       KernelEntry no_amax = {}, int rows_per_cta = 1,
+                       NormKernelTarget target = NormKernelTarget::Default) {
   auto closure = [kernels, rtc_source, filename, threads_per_cta, dynamic_smem_bytes,
                   ctas_per_row, needs_cooperative, barrier_bytes_per_col, workspace_bytes_per_col,
                   dgamma_part_bytes_per_col, static_fallback, no_amax, rows_per_cta](
@@ -246,7 +254,8 @@ void register_launcher(const RowStripKernels& kernels,
     }
     (void)needs_cooperative;
   };
-  TeNormalizationRegistry<ParamsT>::registerFunction(key, std::move(closure), required_row_multiple);
+  TeNormalizationRegistry<ParamsT>::registerFunction(key, std::move(closure), required_row_multiple,
+                                                     target);
 }
 
 }  // namespace
@@ -344,20 +353,22 @@ void register_ln_fwd_general(DType wt, DType it, DType ot, DType ct, int hidden,
 
 void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidden, int cr, int wm,
                                 int wn, int bl,
-                                StaticFallback<ForwardKernelParams> static_fallback) {
+                                StaticFallback<ForwardKernelParams> static_fallback,
+                                NormKernelTarget target) {
   const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::Forward,
                            wt, it, ot, ct, 0, hidden, false, true);
   const std::string label =
-      concat_strings("rmsnorm_fwd_tuned,w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+      concat_strings(target == NormKernelTarget::V900 ? "rmsnorm_fwd_v900" : "rmsnorm_fwd_tuned",
+                     ",w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
                      ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden,
                      ",cr=", cr, ",wm=", wm, ",wn=", wn, ",bl=", bl);
-  const std::string traits_expr = kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl);
+  const std::string traits_expr =
+      rmsnorm_traits(kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl), target);
   const std::string prefix =
       "&::transformer_engine::normalization::rmsnorm_fwd_tuned_kernel<" + traits_expr;
   const auto kernels = rmsnorm_row_strips(label, prefix, wm, wn);
   KernelEntry no_amax;
-  if (cr == 1 && (wm == 1 || wn == 1) && wt == DType::kBFloat16 && it == wt && ot == wt &&
-      (hidden == 512 || hidden == 1024 || hidden == 1536 || hidden == 3584 || hidden == 7168)) {
+  if (target == NormKernelTarget::V900 && cr == 1 && (wm == 1 || wn == 1)) {
     no_amax = {label + ",no_amax", prefix + ", false, false>"};
   }
   const int threads_per_cta = wm * wn * 32;
@@ -368,7 +379,7 @@ void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   register_launcher<ForwardKernelParams>(
       kernels, string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu,
       "rmsnorm_fwd_kernel.cu", key, threads_per_cta, smem_bytes, cr, /*needs_cooperative=*/cr > 1,
-      barrier_per_col, workspace_per_col, 0, static_fallback, 1, no_amax, wm);
+      barrier_per_col, workspace_per_col, 0, static_fallback, 1, no_amax, wm, target);
 }
 
 void register_rmsnorm_fwd_pipe(DType wt, DType it, DType ot, DType ct, int hidden, int cr, int wm,
@@ -670,17 +681,20 @@ void register_ln_bwd_general(DType wt, DType it, DType ot, DType ct, int hidden,
 
 void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidden, int cr, int wm,
                                 int wn, int bl_main, int bl_final, bool with_add,
-                                StaticFallback<BackwardKernelParams> static_fallback) {
+                                StaticFallback<BackwardKernelParams> static_fallback,
+                                NormKernelTarget target) {
   const auto stage = with_add ? NVTE_Norm_Stage::BackwardAdd : NVTE_Norm_Stage::Backward;
   const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, stage, wt, it, ot, ct, 0,
                            hidden, false, true);
   const std::string add_tag = with_add ? "_add" : "";
   const std::string label = concat_strings(
-      "rmsnorm_bwd_tuned", add_tag, ",w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+      target == NormKernelTarget::V900 ? "rmsnorm_bwd_v900" : "rmsnorm_bwd_tuned", add_tag,
+      ",w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
       ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden, ",cr=", cr,
       ",wm=", wm, ",wn=", wn, ",bl=", bl_main, ",blf=", bl_final);
   const std::string finalize_label = concat_strings(label, ",finalize");
-  const std::string traits = kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl_main);
+  const std::string traits =
+      rmsnorm_traits(kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl_main), target);
   const char* add_flag = with_add ? "true" : "false";
   const auto main_kernels = rmsnorm_row_strips(
       label + ",main",
@@ -692,7 +706,7 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
                      cpp_name_for(ct), ", uint32_t, 1024, ", bl_final, ">");
   const std::string finalize_kexpr =
       concat_strings("&::transformer_engine::normalization::rmsnorm_bwd_finalize_tuned_kernel<",
-                     finalize_traits, ">");
+                     rmsnorm_traits(finalize_traits, target), ">");
   const int threads_per_cta = wm * wn * 32;
   const int smem_bytes = bwd_smem_bytes(ct, hidden, cr, wm, wn);
   const int sizeof_reduce_t = (ct == DType::kFloat32) ? 8 : 4;
@@ -763,7 +777,7 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
     mgr.launch(finalize_label, dim3(finalize_ctas), dim3(finalize_threads_per_cta), 0, stream,
                launch_params.params);
   };
-  TeNormalizationRegistry<BackwardKernelParams>::registerFunction(key, std::move(closure), 1);
+  TeNormalizationRegistry<BackwardKernelParams>::registerFunction(key, std::move(closure), 1, target);
 }
 
 void register_rmsnorm_bwd_general(DType wt, DType it, DType ot, DType ct, int hidden, int wm,

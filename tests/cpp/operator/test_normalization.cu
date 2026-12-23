@@ -387,7 +387,8 @@ INSTANTIATE_TEST_SUITE_P(
       if (dt == DType::kBFloat16) {
         // Low-rank Q, latent experts and residual stream. Include partial row tiles.
         for (size_t hidden : {1536, 3584, 7168}) {
-          for (size_t rows : {1, 129, 4096}) {
+          // 2049 also exercises the last, uneven iteration of a persistent grid.
+          for (size_t rows : {1, 129, 2049, 4096}) {
             for (bool add : {false, true}) {
               v.emplace_back(false, NormType::RMSNorm, dt, dt, std::make_pair(rows, hidden),
                              rows == 129, false, add);

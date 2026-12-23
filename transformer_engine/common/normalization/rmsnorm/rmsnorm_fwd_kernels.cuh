@@ -58,7 +58,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
 
   // These exact BF16 tiles replace general kernels, which use sum(x*x) in FP32.
   // Preserve the two-pass statistics used by the other tuned configurations.
-  constexpr bool direct_rms = detail::is_same_v<output_t, bf16> &&
+  constexpr bool direct_rms = Ktraits::V900_RMSNORM &&
                               (Ktraits::COLS == 1536 || Ktraits::COLS == 3584 ||
                                Ktraits::COLS == 7168);
   using Stats = detail::conditional_t<direct_rms, Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>,

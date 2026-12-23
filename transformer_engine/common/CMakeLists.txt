@@ -777,6 +777,7 @@ make_string_header_from_file(util/math.h
 
 # Norm NVRTC bundled headers + RTC source files
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/normalization/kernel_traits.h"
              "${CMAKE_CURRENT_SOURCE_DIR}/normalization/rmsnorm/rmsnorm_fwd_kernels.cuh"
              "${CMAKE_CURRENT_SOURCE_DIR}/normalization/rmsnorm/rmsnorm_bwd_kernels.cuh")
 make_string_header_from_file(normalization/kernel_params.h

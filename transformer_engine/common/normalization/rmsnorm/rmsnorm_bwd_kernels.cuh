@@ -107,26 +107,40 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
     gamma[it].load_from(params.gamma, idx);
     idx += Ktraits::VEC_COLS_PER_LDG;
   }
-  const int strip_offset = MaskPartialStrip ? static_cast<int>(warp_m) : 0;
-#pragma unroll 1
-  for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
-    const bool row_valid = !MaskPartialStrip || row < params.rows;
-    const compute_t rs_r = row_valid ? static_cast<const compute_t *>(params.rs)[row] : 0.f;
-    Ivec x[LDGS];
-    Ovec dz[LDGS];
+  // The wide BF16 tiles have one row per CTA. Start the next independent
+  // loads while this row is being reduced. Keep the current row's rs in a scalar.
+  constexpr bool preload = Ktraits::V900_RMSNORM && !FusedAdd && !MaskPartialStrip &&
+                           CTAS_PER_ROW == 1 && WARPS_M == 1 && (COLS == 3584 || COLS == 7168);
+  Ivec x[LDGS];
+  Ovec dz[LDGS];
+  compute_t rs_buf;
+  auto load_row = [&](index_t row, bool valid) {
+    rs_buf = valid ? static_cast<const compute_t *>(params.rs)[row] : 0.f;
     index_t idx = row * Ktraits::VEC_COLS + c;
 #pragma unroll
     for (int it = 0; it < LDGS; it++) {
-      if (row_valid) {
-        dz[it].load_from(params.dz, idx);
-        x[it].load_from(params.x, idx);
+      if (valid) {
+        if constexpr (preload) {
+          dz[it].data.vec = __ldcg(static_cast<const typename Ovec::Vec_type *>(params.dz) + idx);
+          x[it].data.vec = __ldcg(static_cast<const typename Ivec::Vec_type *>(params.x) + idx);
+        } else {
+          dz[it].load_from(params.dz, idx);
+          x[it].load_from(params.x, idx);
+        }
       } else {
         dz[it].clear();
         x[it].clear();
       }
       idx += Ktraits::VEC_COLS_PER_LDG;
     }
-
+  };
+  if constexpr (preload) load_row(r, r < static_cast<index_t>(params.rows));
+  const int strip_offset = MaskPartialStrip ? static_cast<int>(warp_m) : 0;
+#pragma unroll 1
+  for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
+    const bool row_valid = !MaskPartialStrip || row < params.rows;
+    if constexpr (!preload) load_row(row, row_valid);
+    const compute_t rs_r = rs_buf;
     compute_t dy[LDGS * NUM_ELTS];
     compute_t y[LDGS * NUM_ELTS];
 
@@ -151,6 +165,12 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
       }
     }
 
+    if constexpr (preload) {
+      const index_t next = static_cast<index_t>(row) + params.ctas_per_col * ROWS_PER_CTA;
+      load_row(next, next < static_cast<index_t>(params.rows));
+    }
+
+    index_t idx;
     dx_add_t<Ivec, Ovec, FusedAdd> temp[LDGS];
     if constexpr (FusedAdd) {
       idx = row * Ktraits::VEC_COLS + c;
@@ -266,13 +286,9 @@ __global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_fi
         dgamma_local.data.elt[it] += dgamma_part.data.elt[it];
       }
     };
-    // Narrow BF16 rows leave too few column blocks to hide the latency of
-    // reading partial gradients. Issue multiple loads in parallel, keeping
-    // each lane's FP32 additions in the original order.
+    // Overlap partial-gradient loads without changing each lane's FP32 addition order.
     constexpr int stride = Kernel_traits::ROWS_PER_CTA;
-    constexpr int cols = Kernel_traits::HIDDEN_SIZE;
-    if constexpr (detail::is_same_v<weight_t, bf16> &&
-                  (cols == 512 || cols == 1024 || cols == 1536)) {
+    if constexpr (Kernel_traits::V900_RMSNORM) {
       if (params.ctas_per_col <= stride) {
         if (warp < params.ctas_per_col) accumulate(warp);
       } else {
