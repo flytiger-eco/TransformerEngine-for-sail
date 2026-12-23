@@ -232,7 +232,9 @@ void register_v900_bf16_backward() {
 
 template <bool Add>
 void register_v900_bf16_backward_tiles() {
-  register_v900_bf16_backward<512, 4, 1, 16, Add>();
+  // Group more rows per CTA to reduce FP32 partials and the 512-wide
+  // weight-gradient reduction. Fused add keeps its original launch.
+  register_v900_bf16_backward<512, Add ? 4 : 16, 1, 16, Add>();
   register_v900_bf16_backward<1024, 4, 1, 16, Add>();
   register_v900_bf16_backward<1536, 1, 2, 16, Add>();
   register_v900_bf16_backward<3584, 1, 4, 8, Add>();

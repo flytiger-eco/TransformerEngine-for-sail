@@ -700,12 +700,19 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
       label + ",main",
       "&::transformer_engine::normalization::rmsnorm_bwd_tuned_kernel<" + traits + ", " + add_flag,
       wm, wn);
+  const bool warp_finalize = target == NormKernelTarget::V900 && !with_add && bl_final == 4 &&
+                             (hidden == 7168 || hidden == 512);
+  const int finalize_threads_per_cta = warp_finalize ? (hidden == 512 ? 256 : 512) : 1024;
+  const int finalize_columns = warp_finalize && hidden == 512 ? 8 : 32;
   const std::string finalize_traits =
       concat_strings("::transformer_engine::normalization::Kernel_traits_finalize<", hidden, ", ",
                      cpp_name_for(wt), ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ",
-                     cpp_name_for(ct), ", uint32_t, 1024, ", bl_final, ">");
+                     cpp_name_for(ct), ", uint32_t, ", finalize_threads_per_cta, ", ", bl_final,
+                     ">");
   const std::string finalize_kexpr =
-      concat_strings("&::transformer_engine::normalization::rmsnorm_bwd_finalize_tuned_kernel<",
+      concat_strings("&::transformer_engine::normalization::",
+                     warp_finalize ? "rmsnorm_bwd_finalize_v900_kernel<"
+                                   : "rmsnorm_bwd_finalize_tuned_kernel<",
                      rmsnorm_traits(finalize_traits, target), ">");
   const int threads_per_cta = wm * wn * 32;
   const int smem_bytes = bwd_smem_bytes(ct, hidden, cr, wm, wn);
@@ -714,12 +721,12 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   const int workspace_per_col = wm * cr * sizeof_reduce_t * 2;
   const int dgamma_part_per_col = hidden * byte_size_of(ct);
   const int colspass = hidden * byte_size_of(ct) / bl_final;
-  const int finalize_ctas = colspass / 32;
-  const int finalize_threads_per_cta = 1024;
+  const int finalize_ctas = colspass / finalize_columns;
 
   auto closure = [main_kernels, finalize_label, finalize_kexpr, threads_per_cta,
                   smem_bytes, cr, wm, barrier_per_col, workspace_per_col, dgamma_part_per_col,
                   finalize_ctas, finalize_threads_per_cta,
+                  narrow = warp_finalize && hidden == 512,
                   static_fallback](LaunchParams<BackwardKernelParams>& launch_params,
                                    const bool configure_params) {
     if (try_static_fallback(static_fallback, launch_params, configure_params)) {
@@ -754,6 +761,16 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
       launch_params.params.ctas_per_col =
           std::min(ceil_div(launch_params.params.rows, wm),
                    launch_params.multiprocessorCount * ctas_per_sm / std::max(cr, 1));
+      // The 512-wide V900 finalize kernel reads 32 partials per iteration.
+      // Drop a short final group only if that adds no main-kernel iterations.
+      if (narrow) {
+        const int grid = launch_params.params.ctas_per_col;
+        const int aligned = grid / 32 * 32;
+        const int tiles = ceil_div(launch_params.params.rows, wm);
+        if (aligned > 0 && aligned < grid && ceil_div(tiles, aligned) == ceil_div(tiles, grid)) {
+          launch_params.params.ctas_per_col = aligned;
+        }
+      }
       if (cr > 1) {
         launch_params.barrier_bytes = barrier_per_col * launch_params.params.ctas_per_col;
         launch_params.workspace_bytes = workspace_per_col * launch_params.params.ctas_per_col;
