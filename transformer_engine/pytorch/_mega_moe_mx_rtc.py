@@ -14,6 +14,8 @@ from cuda.bindings import driver as cu, nvrtc
 
 # Four FP8 data and E8M0 scale stages, their barriers and the BF16 epilogue.
 _SMEM = 4 * 384 * 132 + 4 * 16 + 8 * 8 * 68 * 4
+# NN projections reuse the wgrad scratch, with additional space for the NN pipeline.
+_NN_SMEM = max(_SMEM, 231424)
 _U64 = ct.c_uint64
 
 
@@ -101,11 +103,12 @@ def _module(device, header, source=None):
 
 
 @lru_cache(None)
-def _kernel(device, name, smem, kimi, accumulate, mixed_k=False):
+def _kernel(device, name, smem, kimi, accumulate, mixed_k=False, nn=False):
     backward = name == "nvte_mega_moe_bwd"
     source = (
         f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k)}\n"
         f"#define NVTE_MOE_KIMI {int(kimi)}\n"
+        f"#define NVTE_MOE_NN {int(nn)}\n"
         f"#define NVTE_MOE_BACKWARD {int(backward)}\n"
         f"#define NVTE_MOE_ACCUMULATE {int(accumulate)}\n"
         "#include <nvte/v900_moe.hpp>\n"
@@ -141,6 +144,7 @@ def launch(
     name,
     *,
     kimi,
+    nn=False,
     accumulate=False,
     weights=(),
     peers=(),
@@ -163,7 +167,7 @@ def launch(
         descriptor = _map(*spec)
         ct.memmove(ct.addressof(descriptors) + i * 128, descriptor.getPtr(), 128)
     argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(descriptors))
-    smem = _SMEM if maps else 0
+    smem = (_NN_SMEM if nn else _SMEM) if maps else 0
     mixed_k = (
         bool(maps)
         and os.getenv("NVTE_V900_MOE_FWD_DX_K48", os.getenv("NVTE_V900_MX_FWD_DX_K48")) == "1"
@@ -171,7 +175,7 @@ def launch(
     if kimi and name == "nvte_mega_moe_fwd":
         # K3 can benefit from K48 in FC1/FC2 while dgrad prefers K32.
         mixed_k = os.getenv("NVTE_V900_MOE_FWD_K48", "1" if mixed_k else "0") == "1"
-    func = _kernel(torch.cuda.current_device(), name, smem, kimi, accumulate, mixed_k)
+    func = _kernel(torch.cuda.current_device(), name, smem, kimi, accumulate, mixed_k, nn)
     stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
     if not cooperative:
         _checked(

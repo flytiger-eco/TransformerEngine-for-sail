@@ -6,6 +6,38 @@
 // Specialization of common/cast/mxfp8/v900_quantize.cu for an expert-tiled
 // source. Keep the rounded BF16 activation in registers for both orientations.
 namespace moe_swiglu {
+
+// Match store_vector's 8x68-word private epilogue tile. The 32x32
+// BF16 transpose uses 2048 bytes of each warp's 2176-byte allocation.
+constexpr int ForwardWarpBytes = 8 * 68 * sizeof(unsigned);
+static_assert(32 * 32 * sizeof(B) <= ForwardWarpBytes);
+
+// See _mega_moe_mx_single._apply. Use a wide offset for the padded pitch.
+__device__ __forceinline__ U column_stride(int rows) {
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+  return U(rows) + 128;
+#else
+  return U(rows);
+#endif
+}
+
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+// Emit the SW128 permutation of [K / 128, M, 128] while quantizing A.
+// A whole M256 panel can then use one contiguous bulk copy. The same
+// ordering serves dZ and dY, which are the A operands of dW1 and dW2.
+__device__ __forceinline__ U panel_offset_a(int row, int col, int rows) {
+  const int offset = row * 128 + (col & 127);
+  return U(col / 128) * rows * 128 + (offset ^ ((offset >> 3) & 112));
+}
+
+// Pair the two adjacent M128 scale panels for each pair of K128 steps.
+// This preserves the consumer's in-panel word and byte indices.
+__device__ __forceinline__ int panel_scale_offset_a(int row, int col, int cols) {
+  const int block = (row / 256) * (cols / 256) + col / 256;
+  return block * 2048 + ((row / 128) % 2) * 1024 + scale_off(row & 127, col & 255, 256);
+}
+#endif
+
 // Absolute BF16 magnitudes are ordered as unsigned integers. Ignore NaNs
 // like maxNum(x, 0). Adding 127 sets the high bit iff a lane exceeds
 // 0x7f80 (infinity), without a carry into its neighbour.
@@ -30,12 +62,29 @@ __device__ __forceinline__ unsigned scale_pair(float a, float b) {
 }
 
 __device__ __forceinline__ float inv(Byte e) {
+#if !NVTE_MOE_BACKWARD && NVTE_MOE_KIMI && NVTE_MOE_NN
+  // 2^(127-e) is the E8M0 decode of uint8_t(254-e), including subnormal
+  // 2^-127 at e=254 and canonical NaN from unsigned wraparound at e=255.
+  unsigned value;
+  const unsigned short inv_e = 254u - e;
+  asm("cvt.rn.bf16x2.ue8m0x2 %0, %1;" : "=r"(value) : "h"(inv_e));
+  return __uint_as_float(value << 16);
+#else
   return __uint_as_float(e == 255 ? 0x7fffffffu : e == 254 ? 0x400000u : (254u - e) << 23);
+#endif
 }
 
-__device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
+__device__ __forceinline__ unsigned convert_pair(unsigned v, unsigned f) {
   unsigned short out;
-  unsigned f = (__float_as_uint(s0) >> 16) | (__float_as_uint(s1) & 0xffff0000u);
+#if NVTE_MOE_KIMI && NVTE_MOE_NN
+  // Multiplying BF16 by a power of two preserves every significant bit
+  // needed for E4M3. Keep +0 in the FMA to retain the signed-zero rule.
+  unsigned product;
+  asm("fma.rn.bf16x2 %0, %1, %2, 0x00000000;" : "=r"(product) : "r"(v), "r"(f));
+  const float x = __uint_as_float(product << 16);
+  const float y = __uint_as_float(product & 0xffff0000u);
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(x), "f"(y));
+#else
   asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
       "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
       "fma.rn.f32.bf16 x, a, s, 0f00000000; "
@@ -43,7 +92,12 @@ __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
       "cvt.rn.satfinite.e4m3x2.f32 %0, y, x; }"
       : "=h"(out)
       : "r"(v), "r"(f));
+#endif
   return out;
+}
+
+__device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
+  return convert_pair(v, (__float_as_uint(s0) >> 16) | (__float_as_uint(s1) & 0xffff0000u));
 }
 
 #if NVTE_MOE_KIMI
@@ -95,7 +149,7 @@ __device__ __forceinline__ uint4 activation(const B* src, float prob) {
 
 // The gate/up derivatives are rounded once before forming either MX orientation.
 __device__ __forceinline__ void derivatives(const B* z, const B* dh, float prob, uint4& dg,
-                                            uint4& du, float& partial, bool first) {
+                                            uint4& du, float& partial, bool first, int row = -1) {
   float h0 = 0.f, v0 = 0.f;
   const uint4 gate = *reinterpret_cast<const uint4*>(z);
   const uint4 up = *reinterpret_cast<const uint4*>(z + I);
@@ -109,7 +163,17 @@ __device__ __forceinline__ void derivatives(const B* z, const B* dh, float prob,
     Capped f(a, b);
     reinterpret_cast<B*>(&dg)[j] = B(h * prob * f.up * f.dg);
     reinterpret_cast<B*>(&du)[j] = B(h * prob * f.gate * f.du);
+#if NVTE_MOE_NN
+    // Preserve the reference reduction order and FMA contraction at the
+    // last element of each 4x8 derivative group.
+    const float hg = __fmul_rn(h, f.gate);
+    if (row == 3 && j == 7)
+      partial = __fmaf_rn(hg, f.up, partial);
+    else
+      partial = __fadd_rn(partial, __fmul_rn(hg, f.up));
+#else
     partial += h * f.gate * f.up;
+#endif
 #else
     const float g = clamp_gate(a), u = clamp_up(b);
     const float sig = __fdividef(1.f, 1.f + exp2f(-g * 1.4426950408889634f));
@@ -131,6 +195,78 @@ __device__ __forceinline__ void derivatives(const B* z, const B* dh, float prob,
   }
 }
 
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+// One warp stages a 32x32 BF16 square as 128 vectors. The transpose
+// instruction reads the same square in 8-column strips. XOR both axes
+// to spread successive rows across shared-memory banks.
+constexpr int PanelVectors = 128;
+
+__device__ __forceinline__ int panel_offset(int row, int vec) {
+  return (row ^ ((row >> 2) & 1)) * 4 + (vec ^ (row >> 3));
+}
+
+// Each group of four lanes shares one K32 exponent for 32 BF16 inputs.
+__device__ __forceinline__ uint2 quantize_vector(uint4 v, Byte& e) {
+  // Reduce absolute BF16 pairs first. max.bf16x2 ignores a lone NaN.
+  // Clear a lane that was NaN throughout before the integer shuffle.
+  auto mx = [](unsigned x, unsigned y) {
+    unsigned result;
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(y));
+    return result;
+  };
+  constexpr unsigned mask = 0x7fff7fffu;
+  unsigned a = mx(mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask)), 0u);
+  a = amax2(a, __shfl_xor_sync(0xffffffff, a, 1));
+  a = amax2(a, __shfl_xor_sync(0xffffffff, a, 2));
+  const float m = __uint_as_float(amax2(a, __byte_perm(a, a, 0x1032)) & 0x7fff0000u);
+  e = scale_pair(m, 0);
+#if NVTE_MOE_BACKWARD
+  // Replicate the inverse exponent after the byte subtraction so there
+  // is no borrow between lanes. Keep inv()'s exact NaN payload for 255.
+  const unsigned short code = static_cast<Byte>(254u - e) * 0x101u;
+  unsigned f;
+  asm("cvt.rn.bf16x2.ue8m0x2 %0, %1;" : "=r"(f) : "h"(code));
+  if (e == 255) f = 0x7fff7fffu;
+  return make_uint2(convert_pair(v.x, f) | (convert_pair(v.y, f) << 16),
+                    convert_pair(v.z, f) | (convert_pair(v.w, f) << 16));
+#else
+  const float f = inv(e);
+  return make_uint2(convert(v.x, f, f) | (convert(v.y, f, f) << 16),
+                    convert(v.z, f, f) | (convert(v.w, f, f) << 16));
+#endif
+}
+
+// A nonzero pitch reads directly from the existing BF16 pull tile. The
+// activation path supplies the swizzled, warp-private panel instead.
+template <int Cols, int Pitch = 0>
+__device__ __forceinline__ void encode_columns(const uint4* panel, Byte* col, Byte* sc, int x0,
+                                               int y0, int rows, int first, int height) {
+  const int lane = threadIdx.x % 32;
+  Byte scale = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = lane / 8 * 2 + (lane % 8 / 2) * 8 + lane % 2;
+    const int offset = Pitch ? r * Pitch + i : panel_offset(r, i);
+    const unsigned ptr = static_cast<unsigned>(__cvta_generic_to_shared(panel + offset));
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(ptr)
+                 : "memory");
+    const int c = x0 + i * 8 + lane / 4;
+    Byte e;
+    const int y = y0 + (lane & 3) * 8;
+    const U dst = NVTE_MOE_BACKWARD ? panel_offset_a(c, y, Cols) : c * column_stride(rows) + y;
+    *reinterpret_cast<uint2*>(col + dst) = quantize_vector(v, e);
+    if ((lane & 3) == i) scale = e;
+  }
+  // Retain one exponent per lane and issue a single warp-wide store.
+  const int x = x0 + (lane & 3) * 8 + lane / 4;
+  sc[NVTE_MOE_BACKWARD ? panel_scale_offset_a(x, y0 - first, height)
+                       : scale_off_b(x, y0 - first, height)] = scale;
+}
+#else
+
 template <int cols, bool Input = false>
 __device__ __forceinline__ void encode(const Args& args, char* smem, int x0, int y0,
                                        const uint4 (&in)[4]) {
@@ -139,14 +275,14 @@ __device__ __forceinline__ void encode(const Args& args, char* smem, int x0, int
   const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
   const auto* offsets = reinterpret_cast<const int*>(args.offsets);
   const int first = offsets[expert], height = offsets[expert + 1] - first;
-  const int base = first * cols, local_y = y0 - first;
+  const int scale_base = first * (cols / 32), local_y = y0 - first;
   auto* row = reinterpret_cast<Byte*>(Input ? args.src : args.act);
   auto* sr = reinterpret_cast<Byte*>(Input ? args.src_sf : args.act_sf);
   auto* col =
       reinterpret_cast<Byte*>(Input ? (NVTE_MOE_BACKWARD ? args.cdy : args.cx) : args.act_col);
   auto* sc =
       reinterpret_cast<Byte*>(Input ? (NVTE_MOE_BACKWARD ? args.csdy : args.csx) : args.act_csf);
-  const int start = y * cols + x;
+  const U start = U(y) * cols + x;
   uint4 mag[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -187,7 +323,7 @@ __device__ __forceinline__ void encode(const Args& args, char* smem, int x0, int
 #pragma unroll
       for (int k = 0; k < 2; k++) {
         const int c = x + 2 * j + k;
-        const int idx = base / 32 + scale_off(c, local_y, height);
+        const int idx = scale_base + scale_off(c, local_y, height);
         sc[idx] = e >> (8 * k);
       }
     }
@@ -200,7 +336,7 @@ __device__ __forceinline__ void encode(const Args& args, char* smem, int x0, int
 
   // Transpose each 4x4 quadrant in registers. Padding the shared
   // pitch lets lanes exchange their packed words before coalesced stores.
-  auto* tile = reinterpret_cast<unsigned(*)[32][9]>(smem);
+  auto* tile = reinterpret_cast<unsigned(*)[32][8]>(smem);
 #pragma unroll
   for (int j = 0; j < 2; j++) {
     unsigned a = reinterpret_cast<unsigned*>(&result[0])[j];
@@ -212,41 +348,88 @@ __device__ __forceinline__ void encode(const Args& args, char* smem, int x0, int
       unsigned ab = __byte_perm(a, b, 0x5140 + k * 0x2222);
       unsigned cd = __byte_perm(c, d, 0x5140 + k * 0x2222);
       int r = (lane % 4) * 8 + 4 * j + 2 * k;
+      r ^= r >> 3;
       tile[warp][r][lane / 4] = __byte_perm(ab, cd, 0x5410);
-      tile[warp][r + 1][lane / 4] = __byte_perm(ab, cd, 0x7632);
+      tile[warp][r ^ 1][lane / 4] = __byte_perm(ab, cd, 0x7632);
     }
   }
   __syncwarp();
 #pragma unroll
-  for (int i = 0; i < 8; i++) {
-    const int r = i * 4 + lane / 8;
-    const int dst = (x0 + r) * int(args.rows) + y0 + lane % 8 * 4;
-    *reinterpret_cast<unsigned*>(col + dst) = tile[warp][r][lane % 8];
+  for (int i = 0; i < 2; i++) {
+    const int r = i * 16 + lane / 2;
+    const U dst = (x0 + r) * column_stride(args.rows) + y0 + (lane & 1) * 16;
+    *reinterpret_cast<uint4*>(col + dst) =
+        reinterpret_cast<const uint4*>(tile[warp][r ^ (r >> 3)])[lane & 1];
   }
   __syncwarp();
 }
 
+#endif
+
 // One warp per 32 x 32 square. The peer protocol already provides the
 // 256-row tile to expert map, including repeated offsets for empty experts.
-__device__ __forceinline__ void forward(const Args& args, char* smem) {
+template <int Width>
+__device__ __forceinline__ void forward(const Args& args, char* smem, int m, int n, int begin,
+                                        int end, int stride) {
   const int lane = threadIdx.x % 32;
-  constexpr int tiles = (I / 32);
-  for (int j = warp_id(); j < int(args.rows) / 32 * tiles; j += warp_count()) {
-    int x0 = j % tiles * 32, y0 = j / tiles * 32;
+  constexpr int tiles = Width / 32;
+  for (int j = begin; j < end; j += stride) {
+    int x0 = n + j % tiles * 32, y0 = m + j / tiles * 32;
     const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
+#if NVTE_MOE_KIMI && NVTE_MOE_NN
+    // Consume each BF16 vector immediately and retain only its unquantized
+    // copy in warp-private scratch for the independent column reduction.
+    const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
+    const auto* offsets = reinterpret_cast<const int*>(args.offsets);
+    const int first = offsets[expert], height = offsets[expert + 1] - first;
+    auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32) * ForwardWarpBytes);
+    auto* row = reinterpret_cast<Byte*>(args.act);
+    auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+    auto* col = reinterpret_cast<Byte*>(args.act_col);
+    auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
+    Byte scale = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const auto v = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
+      panel[panel_offset(lane / 4 * 4 + i, lane % 4)] = v;
+      Byte e;
+      *reinterpret_cast<uint2*>(row + panel_offset_a(y + i, x, args.rows)) = quantize_vector(v, e);
+      if ((lane & 3) == i) scale = e;
+    }
+    sr[panel_scale_offset_a(y + (lane & 3), x0, I)] = scale;
+    __syncwarp();
+    encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height);
+    __syncwarp();
+#else
     uint4 in[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) in[i] = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
 
     encode<I>(args, smem, x0, y0, in);
+#endif
   }
 }
-__device__ __forceinline__ void backward(const Args& args, char* smem) {
+__device__ __forceinline__ void backward(const Args& args, char* smem, bool early = false) {
   const int lane = threadIdx.x % 32;
   constexpr int tiles = 32;
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+  // Each ticket owns one 32-row strip and one 32-column group across
+  // every 1024 channels, including its dP partials. Independent counters
+  // keep the prefix and the remaining tickets disjoint even on overshoot.
+  using namespace moe_schedule;
+  const int prefix = early_panels(int(args.rows)) * 256;
+  const int start = early ? 0 : prefix;
+  const int end = early ? prefix : int(args.rows);
+  auto* counter = reinterpret_cast<int*>(args.sync) + (early ? early_queue : late_queue);
+  while (true) {
+    int j = lane == 0 ? atomicAdd(counter, 1) : 0;
+    j = __shfl_sync(0xffffffff, j, 0) + start;
+    if (j >= end) break;
+#else
   for (int j = warp_id(); j < int(args.rows) / 32 * tiles; j += warp_count()) {
+#endif
     int x0 = j % tiles * 32, y0 = j / tiles * 32;
     const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
     const auto* z = reinterpret_cast<const B*>(args.z);
@@ -256,6 +439,55 @@ __device__ __forceinline__ void backward(const Args& args, char* smem) {
     float partial[4] = {};
 #pragma unroll 1
     for (int off = 0; x0 + off < I; off += 1024) {
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+      const int warp = threadIdx.x / 32;
+      const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
+      const auto* offsets = reinterpret_cast<const int*>(args.offsets);
+      const int first = offsets[expert], height = offsets[expert + 1] - first;
+      const int cols = 2 * I;
+      auto* row = reinterpret_cast<Byte*>(args.act);
+      auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+      auto* col = reinterpret_cast<Byte*>(args.act_col);
+      auto* sc = reinterpret_cast<Byte*>(args.act_csf);
+      static_assert(12 * PanelVectors * sizeof(uint4) <= PG::SharedStorageSize);
+      auto* trans = reinterpret_cast<uint4*>(smem) + warp * PanelVectors;
+      // Emit both row orientations immediately. Keep dUp in registers
+      // until the same 32x32 transpose panel is free after dGate.
+      uint4 saved_up[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        uint4 dg, du;
+        derivatives(z + U(y + i) * (2 * I) + x + off, dh + U(y + i) * I + x + off, probs[y + i], dg,
+                    du, partial[i], off == 0, i);
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          uint4 v = u ? du : dg;
+          int r = (lane / 4) * 4 + i, c = x + off + u * I;
+          if (u) {
+            saved_up[i] = v;
+          } else {
+            trans[panel_offset(r, lane % 4)] = v;
+          }
+          Byte e;
+          *reinterpret_cast<uint2*>(row + panel_offset_a(y + i, c, args.rows)) =
+              quantize_vector(v, e);
+          if ((lane & 3) == 0) sr[panel_scale_offset_a(y + i, c, cols)] = e;
+        }
+      }
+      __syncwarp();
+#pragma unroll 2
+      for (int u = 0; u < 2; ++u) {
+        if (u) {
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 4; ++i) trans[panel_offset(lane / 4 * 4 + i, lane % 4)] = saved_up[i];
+          __syncwarp();
+        }
+        encode_columns<cols>(trans, col, sc + first * (cols / 32),
+                             x0 + off + u * I, y0, int(args.rows), first, height);
+      }
+      __syncwarp();
+#else
       uint4 dg[4], du[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i)
@@ -287,6 +519,7 @@ __device__ __forceinline__ void backward(const Args& args, char* smem) {
         encode<2 * I>(args, smem, x0 + off + u * I, y0, grad);
         __syncwarp();
       }
+#endif
     }
 #pragma unroll
     for (int i = 0; i < 4; i++) sums[(y + i) * 128 + x / 8] = partial[i];
@@ -294,7 +527,14 @@ __device__ __forceinline__ void backward(const Args& args, char* smem) {
 }
 __device__ __forceinline__ void reduce_prob(const Args& args) {
   const int lane = threadIdx.x % 32;
-  for (int y = warp_id(); y < args.rows; y += warp_count()) {
+#if NVTE_MOE_NN && NVTE_MOE_KIMI
+  // The three helper warps in each dW1 CTA own disjoint rows.
+  const int start = int(blockIdx.x) * 3 + int(threadIdx.x / 32) - 9;
+  const int step = gridDim.x * 3;
+#else
+  const int start = warp_id(), step = warp_count();
+#endif
+  for (int y = start; y < args.rows; y += step) {
     const auto* sums = reinterpret_cast<const float*>(args.sums) + y * 128;
     float p[4];
 #pragma unroll

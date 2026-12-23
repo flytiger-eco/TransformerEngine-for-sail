@@ -219,6 +219,59 @@ def test_v900_mx_weight_list_guards():
             tex._v900_mxfp8_multi_quantize(invalid)
 
 
+@pytest.mark.parametrize("stacked", [False, True])
+def test_v900_mx_nn_weight_pack(stacked):
+    """Unswizzle each physical NN panel and compare both K32 quantizations with NT."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    torch.manual_seed(217)
+    e, m, k = 14, 256, 384
+    w = torch.randn(e, m, k, dtype=torch.bfloat16, device="cuda")
+    w[0, :32, :32] = 0
+    w[-1, ::32, ::8] *= 512
+    weights = [w] if stacked else list(reversed(w.unbind()))
+    cache = {}
+    nt = stage._pack(weights, cache, "fc1", True)
+    nn = stage._pack(weights, cache, "fc1", True, nn=True)
+    assert nn is stage._pack(weights, cache, "fc1", True, nn=True)
+
+    def unpack(packed, rows, cols):
+        # Each 128-column slab stores SW128 rows. The sector number within
+        # each 128-byte row is XORed with the low three bits of the row.
+        physical = packed.view(e, cols // 128, rows, 128)
+        sector = torch.arange(rows, device=packed.device)[:, None] % 8
+        offsets = torch.arange(128, device=packed.device) ^ (sector * 16)
+        logical = physical.gather(-1, offsets.expand_as(physical))
+        return logical.transpose(1, 2).reshape(e, rows, cols)
+
+    def lane_order(scales):
+        # Convert each set of 32 scale vectors from logical B rows
+        # to consumer lanes. Each 16-byte vector stays intact.
+        return scales.view(-1, 4, 8, 16).transpose(1, 2).reshape(-1)
+
+    def check_layout(ref, result):
+        row, col, sr, sc = result
+        assert torch.equal(unpack(row, m, k), ref[0].view(e, m, k))
+        assert torch.equal(unpack(col, k, m), ref[1].view(e, k, m))
+        assert torch.equal(sr, lane_order(ref[2]))
+        assert torch.equal(sc, lane_order(ref[3]))
+
+    check_layout(nt, nn)
+    # Identical master tensors and cache slot, but conventional scale order.
+    plain = stage._pack(weights, cache, "fc1", False, nn=True)
+    assert plain is not nn
+    assert torch.equal(plain[2], nt[2])
+    assert torch.equal(plain[3], nt[3])
+    check_layout(nt, stage._pack(weights, cache, "fc1", True, nn=True))
+    assert stage._pack(weights, cache, "fc1", True) is not nn
+    if stacked:
+        w.grad = torch.randn_like(w)
+        updated = stage._pack(weights, cache, "fc1", True, sgd_lr=0.125, nn=True)
+        assert updated is stage._pack(weights, cache, "fc1", True, nn=True)
+        check_layout(stage._pack(weights, None, "fc1", True), updated)
+        assert not torch.equal(nn[0], updated[0])
+
+
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
 @pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 24576, 32768])
 def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
@@ -314,8 +367,8 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-@pytest.mark.parametrize("e", [1, 14, 112])
-def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
+@pytest.mark.parametrize("e,enable_nn", [(1, True), (14, False), (14, True), (112, True)])
+def test_v900_mx_bf16_pull_remote_expert(monkeypatch, ep8_group, e, enable_nn):
     """One remote expert per rank. Identical seeds allow a local FP32 oracle."""
     from transformer_engine.pytorch import _mega_moe_mx_single as stage
 
@@ -345,8 +398,10 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
     w1, w2 = stacked(a), stacked(b)
     args = (w1, w2) if kimi else ([w1[0]], [w2[0]])
     opts = dict(activation="k3") if kimi else dict(clamp_value=10.0)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(enable_nn)))
     with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
         y = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
+        monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(not enable_nn)))
         y.backward(dy)
     assert [c.args[0] for c in dispatch.call_args_list] == [
         "mx_weight_nt",
@@ -354,6 +409,8 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
         "nvte_mega_moe_fwd",
         "nvte_mega_moe_bwd",
     ]
+    for call in dispatch.call_args_list:
+        assert call.kwargs["nn"] == (e == 14 and enable_nn)
     for call in dispatch.call_args_list[-2:]:
         assert call.kwargs["grid"] == (140 if e == 14 else 141)
     del dispatch
@@ -382,3 +439,97 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
             ids.fill_(-1)
             empty = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
             assert not torch.count_nonzero(empty)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("case", ["random", "pull", "scatter"])
+def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
+    """Exercise both static and dynamic panels with an empty rank and dropped slots."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    rank, device = ep8_group
+    torch.manual_seed(807 + rank)
+    monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
+
+    def rand(*shape, std=1.0):
+        return torch.empty(shape, dtype=torch.bfloat16, device=device).normal_(std=std)
+
+    tokens = 8192 if case == "scatter" else 4096
+    x = rand(tokens, 3584).requires_grad_()
+    dy = rand(tokens, 3584, std=0.125)
+    weights = [
+        torch.nn.Parameter(rand(14, m, n, std=n**-0.5)) for m, n in [(6144, 3584), (3584, 3072)]
+    ]
+    # Probe the first two batch boundaries (21 and 27 panels). When the
+    # last batch has just one panel, even idle pull CTAs must publish it.
+    # At 448 panels FC2 starts interleaving expert stripes. Six panels
+    # cannot publish early dH on a 140-CTA grid, while seven can.
+    if case != "random":
+        panels = (
+            (447, 448, 449, 4, 5, 6, 7, 0) if case == "scatter" else (20, 21, 22, 26, 27, 28, 1, 0)
+        )
+        target = (rank + 1) % 8
+        ids = torch.full((tokens, 16), -1, dtype=torch.int32, device=device)
+        if case == "scatter":
+            # Keep expert 13 empty and vary the stripe remainder by expert.
+            count = panels[target]
+            experts = torch.arange(count, dtype=torch.int32, device=device) % 13
+            ids.view(-1, 256)[:count] = 14 * target + experts[:, None]
+        else:
+            rows = panels[target] * 256
+            ids[: min(rows, tokens), 0] = 14 * target
+            ids[: max(rows - tokens, 0), 1] = 14 * target + 1
+    else:
+        # Rank 7 owns no rows. One expert on each other rank is also empty.
+        ids = torch.rand(4096, 7 * 13, device=device).topk(16).indices.int()
+        ids += ids // 13
+        ids[0] = -1
+        ids[1, 0] = ids[1, 1]
+    p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+    cache = {}
+
+    def step(nn):
+        monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(nn)))
+        x.grad = p.grad = None
+        for w in weights:
+            w.grad = None
+            if accumulate:
+                w.main_grad = torch.full_like(w, 0.125, dtype=torch.float32)
+                w.grad_added_to_main_grad = False
+        with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
+            y = te.mxfp8_mega_moe(
+                x, ids, p, *weights, ep_group=dist.group.WORLD, weight_cache=cache, activation="k3"
+            )
+            y.backward(dy)
+        main = [c for c in dispatch.call_args_list if c.args[0].startswith("nvte_mega_moe_")]
+        assert len(main) == (0 if rank == 7 else 2)
+        assert all(c.kwargs["nn"] == nn for c in main)
+        if main:
+            fields = main[-1].kwargs
+            rows = fields["rows"]
+            if case != "random":
+                assert rows == panels[rank] * 256
+            for call in main:
+                assert call.kwargs["sync"].numel() == 6 + (rows // 256 if nn else 0)
+            keys = ("act_csf", "csx", "csdy", "csy")
+            for spec, key in zip(fields["maps"][4:], keys, strict=True):
+                data, channels, stride, _ = spec
+                assert stride == rows + (128 if nn else 0)
+                assert data.shape == (channels, stride)
+                assert fields[key].numel() == channels * rows // 32
+        if accumulate:
+            assert all(w.grad_added_to_main_grad for w in weights)
+        dw = [w.main_grad if accumulate else w.grad for w in weights]
+        for grad in dw:
+            untouched = grad if rank == 7 else grad[-1]
+            assert torch.all(untouched == (0.125 if accumulate else 0))
+        return y.detach(), x.grad, p.grad, *dw
+
+    ref = step(False)
+    result = step(True)
+    for got, expected in zip(result, ref, strict=True):
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
