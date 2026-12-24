@@ -126,13 +126,35 @@ def test_scope(path, expected):
     assert bool(GATE.SCOPE.search(path)) == expected
 
 
-def workflow_config():
+def workflow_config(name="ppu-890-rtc-grouped-gemm-gate"):
     import yaml
 
     return yaml.load(
-        (ROOT / ".github/workflows/ppu-890-rtc-grouped-gemm-gate.yml").read_text(),
+        (ROOT / ".github/workflows" / f"{name}.yml").read_text(),
         Loader=yaml.BaseLoader,
     )
+
+
+@pytest.mark.parametrize(
+    "name,benchmark,publisher",
+    [
+        ("ppu-890-rtc-grouped-gemm-gate", "gate", "publish"),
+        ("ppu-890-mega-moe-replay", "replay", "publish"),
+        ("ppu-build-890", "qwen-ep16", "publish-ep16"),
+    ],
+)
+def test_fork_pr_runs_benchmark_without_publishing(name, benchmark, publisher):
+    workflow = workflow_config(name)
+    assert "pull_request" in workflow["on"] and "pull_request_target" not in workflow["on"]
+    job = workflow["jobs"][benchmark]
+    assert "if" not in job  # GitHub applies the repository's fork approval policy.
+    assert job.get("permissions", workflow["permissions"]) == {"contents": "read"}
+    assert job["steps"][0]["with"]["persist-credentials"] == "false"
+
+    publish = workflow["jobs"][publisher]
+    assert publish["needs"] == benchmark
+    assert "github.event_name == 'pull_request'" in publish["if"]
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in publish["if"]
 
 
 def test_workflow_paths_match_scope():
@@ -691,12 +713,8 @@ def test_report_paths_after_failed_step(tmp_path, missing):
 def test_workflow_publisher_isolated():
     workflow = workflow_config()
     gate, publisher = workflow["jobs"]["gate"], workflow["jobs"]["publish"]
-    assert gate["permissions"] == {"contents": "read"}
     assert publisher["permissions"] == {"contents": "write", "pull-requests": "write"}
-    assert publisher["needs"] == "gate"
     assert "always()" in publisher["if"] and "!cancelled()" in publisher["if"]
-    assert "head.repo.full_name == github.repository" in publisher["if"]
-    assert "github.event_name == 'pull_request'" in publisher["if"]
     assert publisher["steps"][0]["uses"] == "actions/download-artifact@v4"
     publish = publisher["steps"][-1]
     assert publish["env"]["PR_NUMBER"] == "${{ github.event.pull_request.number }}"
@@ -1004,14 +1022,8 @@ def test_workflow_bootstraps_cpu_python():
 
 
 def test_workflow_and_shell_syntax():
-    yaml = pytest.importorskip("yaml")
     path = ROOT / ".github/workflows/ppu-890-rtc-grouped-gemm-gate.yml"
-    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-    assert "pull_request" in workflow["on"] and "pull_request_target" not in workflow["on"]
-    job = workflow["jobs"]["gate"]
-    assert "head.repo.full_name == github.repository" in job["if"]
-    steps = job["steps"]
-    assert steps[0]["with"]["persist-credentials"] == "false"
+    steps = workflow_config()["jobs"]["gate"]["steps"]
     for step in steps:
         command = step.get("run") or step.get("with", {}).get("command")
         if not command:

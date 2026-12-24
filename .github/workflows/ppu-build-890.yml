@@ -189,7 +189,6 @@ jobs:
   qwen-ep16:
     name: Qwen EP16 fused MegaMoE (2 nodes × 8 PPUs)
     needs: build
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: k8s-runner-group-cpu-flytiger
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
