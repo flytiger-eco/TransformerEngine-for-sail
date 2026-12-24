@@ -540,6 +540,26 @@ def _rand_scales(shape, lo=118, hi=138):
     return torch.randint(lo, hi, shape, dtype=torch.uint8, device="cuda")
 
 
+@pytest.mark.parametrize("rows", [[256], [128, 384] * 7])
+def test_grouped_swizzled_columnwise_regroup(rows):
+    """Regroup independently swizzled experts into one global scale layout."""
+    k = 3584
+    logical = _rand_scales((k, sum(rows) // 32))
+    parts = logical.split([r // 32 for r in rows], dim=1)
+    packed = [
+        _ref_pack_ue8m0(part, k, r).view(torch.uint8).flatten()
+        for part, r in zip(parts, rows)
+    ]
+    scales = torch.cat(packed)
+    regroup = scale_layout.grouped_activation_columnwise_prepacked
+    actual = regroup(scales, rows, k, swizzled=True)
+    expected = _ref_pack_ue8m0(logical, k, sum(rows))
+    assert actual.is_contiguous() and actual.dtype == expected.dtype
+    assert torch.equal(actual, expected)
+    assert regroup(scales[:-1], rows, k, swizzled=True) is None
+    assert regroup(scales, [0, *rows], k, swizzled=True) is None
+
+
 def test_prepacked_rowwise_scale_layouts():
     # Dense / grouped activation rowwise: compact needs one permutation, swizzled is a view.
     rows = [256, 512]

@@ -240,17 +240,7 @@ def _grouped_columnwise_swizzled_to_global(sf_flat, rows, padded_k):
         return None
     if len(chunks) == 1:
         return chunks[0].reshape(-1)
-    out = torch.empty(
-        (cols_tiles, total_row_tiles, 512),
-        dtype=sf_flat.dtype,
-        device=sf_flat.device,
-    )
-    pos = 0
-    for chunk in chunks:
-        row_tiles = chunk.shape[1]
-        out[:, pos: pos + row_tiles, :] = chunk
-        pos += row_tiles
-    return out.reshape(-1)
+    return torch.cat(chunks, dim=1).reshape(-1)
 
 
 def grouped_activation_columnwise_prepacked(sf_flat, rows, k, swizzled):
