@@ -555,6 +555,332 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_pipe_ker
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// V900-specific RMSNorm forward kernels (dispatched only when
+// cuda::sm_arch() == 90 && is_ppu_device()).
+// Uses single-pass scalar sum-of-squares reduction, packed bf162/half2
+// conversions, and optional static SMEM gamma staging.
+// ---------------------------------------------------------------------------
+template <typename Ktraits, bool MaskPartialStrip = false, bool GammaSmem = false>
+__global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_v900_tuned_kernel(
+    ForwardKernelParams params) {
+  enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
+  enum { WARPS_N = Ktraits::WARPS_N };
+  enum { WARPS_M = Ktraits::WARPS_M };
+  enum { THREADS_PER_ROW = Ktraits::THREADS_PER_ROW };
+  enum { VEC_COLS_PER_LDG = Ktraits::VEC_COLS_PER_LDG };
+  enum { BYTES_PER_ROW = Ktraits::BYTES_PER_ROW };
+  enum { LDGS = Ktraits::LDGS };
+  enum { NUM_ELTS = Ktraits::NUM_ELTS };
+  enum { CTAS_PER_ROW = Ktraits::CTAS_PER_ROW };
+  enum { COLS = Ktraits::COLS };
+
+  using output_t = typename Ktraits::output_t;
+  using index_t = typename Ktraits::index_t;
+  using compute_t = typename Ktraits::compute_t;
+  using weight_t = typename Ktraits::weight_t;
+  using Ivec = typename Ktraits::Ivec;
+  using Ovec = typename Ktraits::Ovec;
+  using Wvec = typename Ktraits::Wvec;
+  using SumReducer = transformer_engine::Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>;
+
+  static_assert(!GammaSmem || (CTAS_PER_ROW == 1 && COLS * sizeof(weight_t) <= 32 * 1024),
+                "V900 forward gamma SMEM staging requires single-CTA row within 32 KiB");
+
+  extern __shared__ char smem_[];
+  __shared__ weight_t smem_gamma[GammaSmem ? COLS : 1];
+
+  const index_t tidx = threadIdx.x;
+  const index_t bidn = blockIdx.x % CTAS_PER_ROW;
+  const index_t bidm = blockIdx.x / CTAS_PER_ROW;
+  const index_t lane = tidx % THREADS_PER_WARP;
+  const index_t warp = tidx / THREADS_PER_WARP;
+  const index_t warp_m = warp / WARPS_N;
+  const index_t warp_n = warp % WARPS_N;
+
+  const index_t r = bidm * ROWS_PER_CTA + warp_m;
+  const index_t c = bidn * THREADS_PER_ROW + warp_n * THREADS_PER_WARP + lane;
+
+  SumReducer sum_reducer(params, bidm, bidn, warp_m, warp_n, lane, smem_);
+  Sum<compute_t> sum_op;
+
+  compute_t *rs_ptr = static_cast<compute_t *>(params.rs);
+
+  Wvec gamma[GammaSmem ? 1 : LDGS];
+  if constexpr (GammaSmem) {
+    for (index_t v = tidx; v < Ktraits::VEC_COLS; v += Ktraits::THREADS_PER_CTA) {
+      Wvec gtmp;
+      gtmp.load_from(params.gamma, v);
+      gtmp.store_to(smem_gamma, v);
+    }
+    __syncthreads();
+  } else {
+    index_t idx = c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      gamma[it].load_from(params.gamma, idx);
+      idx += VEC_COLS_PER_LDG;
+    }
+  }
+
+  constexpr compute_t rn = 1.f / compute_t(Ktraits::COLS);
+  const compute_t g_shift = params.zero_centered_gamma ? compute_t(1.f) : compute_t(0.f);
+
+  constexpr bool fp8_out =
+      detail::is_same_v<output_t, fp8e4m3> || detail::is_same_v<output_t, fp8e5m2>;
+  compute_t scale = compute_t(1.f);
+  if constexpr (fp8_out) {
+    if (params.scale != nullptr) {
+      scale = *reinterpret_cast<compute_t *>(params.scale);
+    }
+  }
+  compute_t amax = 0;
+  const bool requires_amax = params.amax != nullptr;
+
+  auto visit_row = [&](auto row, bool row_valid) {
+    Ivec x[LDGS];
+    size_t idx = static_cast<size_t>(row) * Ktraits::VEC_COLS + c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      if (row_valid) {
+        x[it].load_from(params.x, idx);
+      }
+      idx += VEC_COLS_PER_LDG;
+    }
+    compute_t sum_sq = 0.f;
+    if (row_valid) {
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        compute_t xf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(x[it], xf);
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          sum_sq = fmaf(xf[jt], xf[jt], sum_sq);
+        }
+      }
+    }
+
+    sum_sq = sum_reducer.allreduce(sum_sq, sum_op);
+    if (!row_valid) return;
+
+    compute_t rs = rsqrtf(rn * sum_sq + params.epsilon);
+
+    if (bidn == 0 && warp_n == 0 && lane == 0) {
+      rs_ptr[row] = rs;
+    }
+
+    idx = static_cast<size_t>(row) * Ktraits::VEC_COLS + c;
+#pragma unroll
+    for (int it = 0; it < LDGS; it++) {
+      Wvec g_vec;
+      if constexpr (GammaSmem) {
+        g_vec.load_from(smem_gamma, c + it * VEC_COLS_PER_LDG);
+      } else {
+        g_vec = gamma[it];
+      }
+      compute_t xf[NUM_ELTS], gf[NUM_ELTS], of[NUM_ELTS];
+      rmsnorm_detail::unpack_vec_to_compute(x[it], xf);
+      rmsnorm_detail::unpack_vec_to_compute(g_vec, gf);
+      Ovec zv;
+      if (!requires_amax && !fp8_out) {
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          of[jt] = (rs * xf[jt]) * (gf[jt] + g_shift);
+        }
+        rmsnorm_detail::pack_compute_to_vec(of, zv);
+      } else {
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          compute_t temp_output = (gf[jt] + g_shift) * (rs * xf[jt]);
+          if (requires_amax) {
+            __builtin_assume(amax >= 0);
+            if constexpr (fp8_out) {
+              amax = fmaxf(amax, fabsf(temp_output));
+            } else {
+              output_t out_t_val = output_t(temp_output);
+              amax = fmaxf(amax, fabsf(compute_t(out_t_val)));
+            }
+          }
+          if constexpr (fp8_out) {
+            temp_output = temp_output * scale;
+          }
+          of[jt] = temp_output;
+        }
+        rmsnorm_detail::pack_compute_to_vec(of, zv);
+      }
+      zv.store_to(params.z, idx);
+      idx += VEC_COLS_PER_LDG;
+    }
+  };
+
+  if constexpr (MaskPartialStrip) {
+    const int strip_offset = static_cast<int>(warp_m);
+    for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
+      visit_row(row, row < params.rows);
+    }
+  } else {
+    for (int row = r; row < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
+      visit_row(row, true);
+    }
+  }
+
+  if (requires_amax) {
+    amax = reduce_max<WARPS_M * WARPS_N>(amax, warp);
+    if (tidx == 0) {
+      static_assert(transformer_engine::detail::is_same<compute_t, float>::value);
+      atomicMaxFloat(reinterpret_cast<compute_t *>(params.amax), amax);
+    }
+  }
+  if constexpr (fp8_out) {
+    if (blockIdx.x == 0 && tidx == 0 && params.scale_inv != nullptr) {
+      reciprocal<compute_t>(reinterpret_cast<compute_t *>(params.scale_inv), scale);
+    }
+  }
+}
+
+// Sub-warp forward kernel for small hidden sizes on V900 (e.g. N=128 BF16/FP16).
+// 16 threads/row = 2 rows/warp with full 16B coalesced uint4 loads/stores,
+// packed bf162/half2 conversions, and zero __syncthreads().
+template <typename weight_t, typename input_t, typename output_t, typename compute_t,
+          typename index_t, uint32_t HIDDEN_SIZE, uint32_t THREADS_PER_ROW,
+          uint32_t THREADS_PER_CTA, uint32_t BYTES_PER_LDG>
+__global__ __launch_bounds__(THREADS_PER_CTA) void rmsnorm_fwd_v900_subwarp_kernel(
+    ForwardKernelParams params) {
+  enum { NUM_ELTS = BYTES_PER_LDG / sizeof(input_t) };
+  enum { VEC_COLS = HIDDEN_SIZE / NUM_ELTS };
+  enum { LDGS = VEC_COLS / THREADS_PER_ROW };
+  enum { ROWS_PER_WARP = THREADS_PER_WARP / THREADS_PER_ROW };
+  enum { WARPS_PER_CTA = THREADS_PER_CTA / THREADS_PER_WARP };
+  enum { ROWS_PER_CTA = THREADS_PER_CTA / THREADS_PER_ROW };
+
+  static_assert(THREADS_PER_ROW > 0 && (THREADS_PER_ROW & (THREADS_PER_ROW - 1)) == 0);
+  static_assert(THREADS_PER_ROW <= THREADS_PER_WARP);
+  static_assert(LDGS * THREADS_PER_ROW * NUM_ELTS == HIDDEN_SIZE);
+  static_assert(THREADS_PER_CTA % THREADS_PER_WARP == 0);
+
+  using Ivec = Vec<input_t, NUM_ELTS>;
+  using Ovec = Vec<output_t, NUM_ELTS>;
+  using Wvec = Vec<weight_t, NUM_ELTS>;
+
+  const index_t tidx = threadIdx.x;
+  const index_t warp = tidx / THREADS_PER_WARP;
+  const index_t lane = tidx % THREADS_PER_WARP;
+  const index_t row_in_warp = lane / THREADS_PER_ROW;
+  const index_t col = lane % THREADS_PER_ROW;
+
+  const index_t warp_row0 = blockIdx.x * ROWS_PER_CTA + warp * ROWS_PER_WARP;
+  const index_t stride = params.ctas_per_col * ROWS_PER_CTA;
+
+  const compute_t g_shift = params.zero_centered_gamma ? compute_t(1.f) : compute_t(0.f);
+  compute_t g_f[LDGS][NUM_ELTS];
+#pragma unroll
+  for (int it = 0; it < LDGS; it++) {
+    Wvec gv;
+    gv.load_from(params.gamma, col + it * THREADS_PER_ROW);
+    rmsnorm_detail::unpack_vec_to_compute(gv, g_f[it]);
+#pragma unroll
+    for (int jt = 0; jt < NUM_ELTS; jt++) {
+      g_f[it][jt] += g_shift;
+    }
+  }
+
+  constexpr compute_t rn = 1.f / compute_t(HIDDEN_SIZE);
+  constexpr bool fp8_out =
+      detail::is_same_v<output_t, fp8e4m3> || detail::is_same_v<output_t, fp8e5m2>;
+  compute_t scale = compute_t(1.f);
+  if constexpr (fp8_out) {
+    if (params.scale != nullptr) {
+      scale = *reinterpret_cast<compute_t *>(params.scale);
+    }
+  }
+  compute_t amax = 0;
+  const bool requires_amax = params.amax != nullptr;
+  compute_t *rs_ptr = static_cast<compute_t *>(params.rs);
+
+  for (index_t base = warp_row0; base < params.rows; base += stride) {
+    const index_t row = base + row_in_warp;
+    const bool row_valid = row < params.rows;
+
+    Ivec xv[LDGS];
+    compute_t sum_sq = 0.f;
+    if (row_valid) {
+      size_t idx = static_cast<size_t>(row) * VEC_COLS + col;
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        xv[it].load_from(params.x, idx);
+        idx += THREADS_PER_ROW;
+        compute_t xf[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(xv[it], xf);
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; jt++) {
+          sum_sq = fmaf(xf[jt], xf[jt], sum_sq);
+        }
+      }
+    }
+
+#pragma unroll
+    for (int offset = THREADS_PER_ROW / 2; offset > 0; offset >>= 1) {
+      sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset, THREADS_PER_ROW);
+    }
+
+    if (row_valid) {
+      compute_t rs = rsqrtf(rn * sum_sq + params.epsilon);
+      if (col == 0) {
+        rs_ptr[row] = rs;
+      }
+      size_t idx = static_cast<size_t>(row) * VEC_COLS + col;
+#pragma unroll
+      for (int it = 0; it < LDGS; it++) {
+        compute_t xf[NUM_ELTS], of[NUM_ELTS];
+        rmsnorm_detail::unpack_vec_to_compute(xv[it], xf);
+        Ovec zv;
+        if (!requires_amax && !fp8_out) {
+#pragma unroll
+          for (int jt = 0; jt < NUM_ELTS; jt++) {
+            of[jt] = (rs * xf[jt]) * g_f[it][jt];
+          }
+          rmsnorm_detail::pack_compute_to_vec(of, zv);
+        } else {
+#pragma unroll
+          for (int jt = 0; jt < NUM_ELTS; jt++) {
+            compute_t temp_output = (rs * xf[jt]) * g_f[it][jt];
+            if (requires_amax) {
+              __builtin_assume(amax >= 0);
+              if constexpr (fp8_out) {
+                amax = fmaxf(amax, fabsf(temp_output));
+              } else {
+                output_t out_t_val = output_t(temp_output);
+                amax = fmaxf(amax, fabsf(compute_t(out_t_val)));
+              }
+            }
+            if constexpr (fp8_out) {
+              temp_output = temp_output * scale;
+            }
+            of[jt] = temp_output;
+          }
+          rmsnorm_detail::pack_compute_to_vec(of, zv);
+        }
+        zv.store_to(params.z, idx);
+        idx += THREADS_PER_ROW;
+      }
+    }
+  }
+
+  if (requires_amax) {
+    amax = reduce_max<WARPS_PER_CTA>(amax, warp);
+    if (tidx == 0) {
+      static_assert(transformer_engine::detail::is_same<compute_t, float>::value);
+      atomicMaxFloat(reinterpret_cast<compute_t *>(params.amax), amax);
+    }
+  }
+  if constexpr (fp8_out) {
+    if (blockIdx.x == 0 && tidx == 0 && params.scale_inv != nullptr) {
+      reciprocal<compute_t>(reinterpret_cast<compute_t *>(params.scale_inv), scale);
+    }
+  }
+}
+
 }  // namespace normalization
 }  // namespace transformer_engine
 
