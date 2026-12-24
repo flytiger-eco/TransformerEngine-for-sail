@@ -45,14 +45,16 @@ _launch = single.launch
 
 def resources(accumulate, k48, fwd_only):
     out = {}
+    nn = os.getenv("NVTE_V900_MOE_NN") == "1"
     for direction in ["fwd", "bwd"]:
         fn = rtc._kernel(
             torch.cuda.current_device(),
             "nvte_mega_moe_" + direction,
-            rtc._SMEM,
+            rtc._NN_SMEM if nn else rtc._SMEM,
             True,
             accumulate and direction == "bwd",
             k48 or (direction == "fwd" and fwd_only),
+            nn,
         )
         out[direction] = {
             key: rtc._checked(

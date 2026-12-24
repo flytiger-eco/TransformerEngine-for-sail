@@ -27,8 +27,15 @@ namespace gmma = cute::SM90::GMMA;
 // SW128 panels. K-major panels have 64 BF16 (128 FP8) elements per row.
 // An MN-major BF16 panel is 64 columns wide and contains all 64 K rows.
 __device__ __forceinline__ uint64_t descriptor(const void* p, bool mn) {
+#if defined(NVTE_MOE_NN) && NVTE_MOE_NN
+  // Every lane of a warp issues the same shared descriptor. Move the
+  // address to a scalar register once, before adding the K-step offsets.
+  const auto address = __ppu_read_firstlane(unsigned(__cvta_generic_to_shared(p)) >> 4);
+  return uint64_t(address) | (mn ? 512ull << 16 : 0) | (64ull << 32) | (1ull << 62);
+#else
   return (__cvta_generic_to_shared(p) >> 4) | (mn ? 512ull << 16 : 0) |
          (64ull << 32) | (1ull << 62);
+#endif
 }
 
 template <typename T>
@@ -343,6 +350,7 @@ struct Gemm {
   // Only selected by the fused MegaMoE kernels. e.d points to one
   // signed destination address per padded row instead of a contiguous tile.
   static constexpr int PeerMatrixStore = 15;
+  static constexpr int LocalBulkStore = 16;
 
   // Each warp owns sixteen rows. Transpose the accumulator fragments in
   // 32-column strips so adjacent lanes can store a full vector apiece.
@@ -369,6 +377,10 @@ struct Gemm {
 #if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \
     (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K == 512)
         constexpr bool matrix = true;
+#elif defined(NVTE_MOE_NN) && NVTE_MOE_NN && !NVTE_MOE_BACKWARD
+        // The NN forward pass uses the same 8-row layout for the local
+        // gate/up tile and for the peer scatter. Dgrad keeps its scalar store.
+        constexpr bool matrix = Mode == PeerMatrixStore || Mode == LocalBulkStore;
 #else
         constexpr bool matrix = Mode == PeerMatrixStore;
 #endif
@@ -421,7 +433,9 @@ struct Gemm {
     (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K && NVTE_GG_COMMON_K <= 1024)
           const auto v = __ppu_shared_load_bulk_b32x2(tile + i * 68);
 #else
-          const auto v = make_uint2(tile[i * 68 + lane], tile[i * 68 + lane + 32]);
+          const auto v = Mode == LocalBulkStore
+                             ? __ppu_shared_load_bulk_b32x2(tile + i * 68)
+                             : make_uint2(tile[i * 68 + lane], tile[i * 68 + lane + 32]);
 #endif
 #if defined(NVTE_GG_DIRECT_MX) || (NVTE_GG_SHORT_WGRAD && NVTE_GG_MX_TMA)
           // Every consumer owns disjoint output tiles. No peer reads the
@@ -985,7 +999,8 @@ struct Gemm {
 
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
-  template <int Mode, bool ClipK, bool PairScales>
+  template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
+            bool PadStage = false>
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
     static_assert(DualM && Mode >= 2);
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
@@ -1000,7 +1015,9 @@ struct Gemm {
     static_assert(MX && !TB && DualM);
     const int ib = BM * factor + lane * 4;
 #else
-    const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + (lane % 4 * 8 + lane / 4) * 4;
+    // MegaMoE can store the B scale vector in lane order at quantization.
+    const int index = LaneOrderedB ? lane : lane % 4 * 8 + lane / 4;
+    const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + index * 4;
 #endif
     float accum[2][1][64]{};
     auto issue = [&](int k) {
@@ -1032,7 +1049,18 @@ struct Gemm {
       issue(k++);
       issue(k++);
     }
-    if (k < blocks) issue(k);
+    if (k < blocks) {
+      issue(k);
+      if constexpr (PadStage) {
+        // NN dW1 may end a pair after the first K128. Consume the
+        // producer's zero-byte arrival to keep both phases aligned.
+        static_assert(PairScales && LaneOrderedB && Stages == 4 && !SplitCommit);
+        full[cursor % Stages].wait((cursor / Stages) & 1);
+        cute::warpgroup_wait<0>();
+        if (threadIdx.x % 128 == 0) empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
+        ++cursor;
+      }
+    }
     if constexpr (SplitCommit) {
       // The outstanding group can now only write accum[1]. Keep the
       // last stage live until the next iteration signals its barrier.

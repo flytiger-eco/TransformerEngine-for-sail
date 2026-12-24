@@ -229,22 +229,62 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   master tile. Dgrad uses the separately scaled transposed weights. An optional
   per-layer `weight_cache` dictionary reuses the packs across microbatches.
   Clear it at optimizer steps and after alias writes that bypass version tracking.
-* `nvte_mega_moe_fwd` pulls X, runs FC1, the weighted activation and FC2,
-  and scatters results to the original BF16 return slots. It retains the
-  columnwise X and activation operands for dW.
-* `nvte_mega_moe_bwd` pulls dY, evaluates dH, the activation gradient, dX
-  scatter, routing probability gradients and both weight gradients. It reuses
-  X and forms columnwise dY during the pull. Eligible MCore weights support
-  in-place FP32 `main_grad` accumulation.
-* Each direction uses one cooperative main launch with grid barriers between
-  dependent phases. Routing, source staging, weight refresh, peer barriers and
-  final combine run separately. The six K-major GEMMs use shared/shared MMA
-  with four internal TMA stages. The default instruction width is K32.
+* Set `NVTE_V900_MOE_NN=1` on all ranks for EP8 with 14 local K3 experts
+  or six local DeepSeek V4.1 experts. All ranks must agree. Autograd saves the
+  selected layout until backward. NN uses two forward kernels and two or three
+  backward kernels on 140 CTAs for K3 and 141 for DeepSeek. Both use lane-ordered
+  B scales. Each pull stages 32 rows, quantizing the previous row while fetching
+  the next. DeepSeek splits H=5120 into two independent 2560-column stripes to
+  fit shared memory and assigns 36 CTAs to overlap subsequent pulls with FC1.
+  Its FC2 producer follows the consumer ring across tiles because K=2304 uses
+  18 stages. The six-expert path retains the DeepSeek clamp and its derivatives.
+* In the NN forward pass, `nvte_mega_moe_fwd` overlaps the next X pull with
+  FC1 and the weighted activation. The two FC1 projections share a CTA.
+  Eleven warps synchronize the activation handoff while the TMA warp can
+  refill the ring. The stream then launches `nvte_mega_moe_fwd_fc2` to write
+  the original BF16 return slots. The owner retains columnwise X and
+  activation operands for the weight gradients.
+* With both NN weight packs current, `NVTE_V900_MOE_EARLY_ROUTE=1`
+  (default) lets the GPU start the next projection while the host reads
+  the routing summary. It still constructs fresh counts, routes and
+  probabilities for each call. The allocation covers the local slot
+  count rounded up to 256 plus one 256-row panel per expert. The device
+  checks all eight padded owner sizes, participation, shape agreement,
+  invalid IDs and dropped slots before pushing or computing. The physical
+  pitch stays fixed while the active range can change each call.
+  A cache miss on any rank, a dropped slot or excess demand selects the
+  ordinary route path for the entire group. Invalid IDs still raise.
+  Set the switch to 0 to disable early submission.
+* In the NN backward pass, `nvte_mega_moe_bwd` pulls dY, then distributes
+  activation gradient work across dH, dW2 and dX. At 36 or more panels,
+  dH can consume each of the first 18 panels once its eight 32-row
+  groups have arrived (eight arrivals for K3 and 16 for DeepSeek). In dX-only mixed K mode, the main kernel computes
+  the first part of dX while three helper warps finish activation gradients.
+  The 288-thread `nvte_mega_moe_bwd_dx` then processes the last
+  `floor(0.39 * panels)` panels on the same stream. Both parts share
+  the original tensor strides and have separate work counters.
+  Once all peers have scattered dX, the peer barrier
+  releases the staged dY buffer. In `nvte_mega_moe_bwd_wgrad` two helper
+  warps return dP through that buffer while one sums the source dX slots
+  in FP32 in the original Top-K order. The source clones dP after the next peer barrier.
+  If any rank has dropped slots, every rank uses the original gradient
+  return path to keep those slots zero.
+  dW1 skips an all-padding final K128 block and retires a zero-byte TMA
+  stage to preserve the paired scale layout across experts.
+  Eligible MCore weights support in-place FP32 `main_grad` accumulation.
+  An owner with no routed rows still joins the peer barrier and combines
+  its local tokens.
+* Other supported layouts keep a single main launch in each direction.
+  The six K-major GEMMs use shared/shared MMA with four internal TMA stages.
+  The default instruction width is K32.
   `NVTE_V900_MOE_FWD_DX_K48=1` opts the projections into 48 + 48 + 32 for
   each K128 panel. If unset it inherits `NVTE_V900_MX_FWD_DX_K48`. The fused
-  dW stays on K32. For K3, `NVTE_V900_MOE_FWD_K48` overrides the setting
+  dW stays on K32. For K3 or DeepSeek NN, `NVTE_V900_MOE_FWD_K48` overrides the setting
   for forward alone. Leave it unset to preserve the joint setting. The K48
   instruction order may change rounding. Scale groups stay at 32 values.
+  For K3 or DeepSeek NN, set `NVTE_V900_MOE_DX_K48=1` with the joint setting disabled
+  to use mixed K only for dX in backward. dH and both weight gradients
+  stay on K32. Enable the same options on all eight ranks.
 
 The old two-stage source quantizer, scale-transfer controls and separate
 activation repacks have been removed. The independent RTC GroupedTensor
@@ -260,9 +300,11 @@ The first call compiles the modules in process with the SDK NVRTC compiler.
 ```bash
 export NVTE_USE_CUTLASS_GROUPED_GEMM=1 NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
 export NVTE_MOE_EP8_FUSED=1 NVTE_V900_MAIN_GRAD=1
-python -m pytest -q tests/pytorch/test_v900_moe_layout.py tests/pytorch/test_v900_bf16_pull.py
-torchrun --standalone --nproc-per-node=8 -m pytest -q \
-  tests/pytorch/test_mxfp8_mega_moe_v900.py -k mx_bf16_pull
+export NVTE_V900_MOE_NN=1 NVTE_V900_MOE_FWD_DX_K48=0 NVTE_V900_MOE_FWD_K48=1
+export NVTE_V900_MOE_DX_K48=1 NVTE_V900_MOE_EARLY_ROUTE=1
+python -m pytest -q --noconftest tests/pytorch/test_v900_moe_layout.py tests/pytorch/test_v900_bf16_pull.py
+torchrun --standalone --nproc-per-node=8 -m pytest -q --noconftest \
+  tests/pytorch/test_mxfp8_mega_moe_v900.py
 ```
 
 #### Fixed-token K3 replay
@@ -275,20 +317,90 @@ Run the CPU audit and tests before the 8-rank device replay.
 python benchmarks/gemm/ep64_routes.py --world 8 32 --tokens 4096 8192
 python -m pytest -q --noconftest benchmarks/gemm/test_ep64_routes.py
 torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_v900_ep64.py \
-  --overlay "$PR_INCLUDE" "$NEW_INCLUDE" --grids 141 140 --seeds 73 9129 --out paired.jsonl
+  --overlay "$NVTE_CUTLASS3_INCLUDE_DIR" "$NVTE_CUTLASS3_INCLUDE_DIR" \
+  --grids 140 140 --fwd-k48 1 --tokens 4096 8192 --seeds 73 9129 \
+  --warmup 4 --steps 12 --rounds 2 --out paired.jsonl
 ```
 
 Use complete include directories containing `nvte/v900_moe.hpp` and
-matching Python modules with 14-expert support. The first overlay supplies
-the numerical reference. The optional grid override reproduces the PR's
-141-CTA launch alongside the tuned 140-CTA launch. The benchmark compares outputs, dX, dP and both
+matching Python modules with 14-expert support. Both overlays must implement
+the same entry points and peer-barrier protocol as the Python launcher.
+For a comparison with a single-launch revision such as `cab4c58d`, load
+that revision's Python launcher and headers together. The example above
+isolates the forward instruction choice within the current revision.
+The first overlay supplies the numerical reference. The benchmark compares outputs, dX, dP and both
 dWs before reversing the order of the warmed-up variants. Each JSONL block
 stores the route hash, expert counts, maximum rank error and maximum rank
 event times in ms for forward, backward and total. Use a fresh output file.
 `--fwd-k48 1` enables forward-only K48 on the second overlay. Use two
 identical overlay paths and `--grids 140 140` to isolate this option.
 `--accumulate` also compares two microbatches with FP32 main gradients.
-The event intervals exclude route generation and initial weight packing.
+The event intervals exclude synthetic ID generation and initial weight
+packing. They include route construction, activation quantization, peer
+transfers, synchronization and output reduction. With two seeds, two ABBA
+rounds and 12 steps per block, each variant contributes 96 timings per size.
+Compute total throughput gain from the median of the measured total events
+as `100 * (baseline_ms / candidate_ms - 1)`. Report the two token counts
+separately. The overlay test compares TE variants. A DeepEP + DeepGEMM
+comparison also needs the external training baseline and its cached weights.
+
+#### R7.9b paired reference results
+
+On one V900P node the external reference used DeepEP with DeepGEMM
+`4bf6f71e4b136b76a48ac25a088fc0646fa36639`, per-expert NN forward
+and input gradients, and grouped TN weight gradients. Use the switches
+above on every rank. Keep one W1/W2 cache per layer and per side.
+The external replay warms up each block, executes ABBA twice for each
+seed and size, and checks for exactly eight weight packs per rank on
+each side over the four fresh parameter pairs. It uses a separate event
+for each end-to-end interval. Medians for the two phases need not add
+up to the median of the full step.
+
+| Tokens per rank | Phase | Reference P50 ms | TE P50 ms | Throughput gain | TE P90 ms | TE TFU |
+|---|---|---:|---:|---:|---:|---:|
+| 4096 | Forward | 5.7229 | 4.0821 | 40.20% | 4.1423 | 40.52% |
+| 4096 | Backward | 8.9533 | 6.8778 | 30.18% | 6.9661 | 48.10% |
+| 4096 | Full step | 14.6456 | 10.9701 | 33.50% | 11.1809 | 45.23% |
+| 8192 | Forward | 10.6510 | 7.8709 | 35.32% | 8.0240 | 42.03% |
+| 8192 | Backward | 17.1237 | 13.3531 | 28.24% | 13.6138 | 49.55% |
+| 8192 | Full step | 27.7511 | 21.2382 | 30.67% | 21.5506 | 46.73% |
+
+TFU counts unpadded useful work at 2617.344 TFLOP/s per device. The
+forward FLOP count is `6 * tokens * 16 * 3584 * 3072`. Backward counts
+twice that amount. The fixed R5.1 reference medians of 14.68165 and
+27.79764 ms give full-step gains of 33.83% and 30.89% respectively.
+An independent repeat measured 10.9822 and 21.2906 ms, gains of 33.52%
+and 30.74% over the corresponding paired baselines. The 8K backward
+phase remains below a 30% gain.
+
+The largest relative error against the external reference was 0.002573
+across output, dX, dP, dW1 and dW2. Against `cab4c58d`, only dX changed
+in the folded and random-route comparisons, including FP32 accumulation.
+The largest absolute difference was 0.00048828125. Use
+`NVTE_V900_MOE_DX_K48=0` to retain K32 dX with the joint switch off.
+
+#### K3 training smoke run
+
+For the separate end-to-end check, use the same K3 training image, K48
+peak convention and optimizer on both sides. The adapter consumes
+MCore's pre-quantized weight orientations and refreshes the SW128 layout
+once per layer per optimizer step. The timed training step includes
+this conversion. The training baseline uses DeepGEMM `7ea224fa` and
+NCCL-EP, so its gain is separate from the single-layer table.
+
+The 12-block run used 9 KDA and 3 MLA blocks, AttnRes 16, 112 experts,
+Top-16, TP1/PP1/EP8, 8192 tokens, global batch 256, GA32, Muon,
+FP8 parameter gathering and no activation recomputation. With synthetic
+data and forced balanced routing, run five steps per side, average
+steps 2 and 3, and profile step 4. The original and optimized times were
+31.48575 and 28.92900 s. K48 MFU rose from 28.33% to 30.83% (+2.50
+percentage points). Step throughput rose 8.84%. Peak allocated memory
+on rank 0 rose from 172.03 to 183.39 GB.
+
+Each rank ran 1920 forwards and backwards, with 120 weight conversions
+and 1860 accepted early forwards. On the traced rank the five projection,
+gradient and combine kernels each ran 384 times in step 4. No step was
+skipped or reported NaN. This short run does not establish convergence.
 
 The EP32 audit remaps a token's remote destination ranks injectively,
 retaining host locality, rank groups and local expert indices. EP8

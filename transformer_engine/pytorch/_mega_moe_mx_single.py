@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # See LICENSE for license information.
 
-"""V900 EP8 BF16 pull and local MXFP8, one cooperative projection kernel per direction."""
+"""V900 EP8 BF16 pull, local MXFP8 projections and peer reduction."""
 
 import struct
 
@@ -20,19 +20,22 @@ def _views(weights):
     return weights
 
 
-def _cache_key(weights):
+def _cache_key(weights, nn, kimi):
     stream = torch.cuda.current_stream(weights[0].device).cuda_stream
     # Inference weights lack version counters. Packs created under inference_mode
     # cannot be saved for backward by a subsequent training call either.
     if torch.is_inference_mode_enabled() or any(w.is_inference() for w in weights):
         return None
-    return stream, tuple((id(w), w.data_ptr(), w.shape, w._version) for w in weights)
+    # NN packs B scales in consumer lane order. Keep model-specific packs
+    # distinct when reusing a cache across calls with the same master.
+    layout = nn, nn and kimi
+    return stream, layout, tuple((id(w), w.data_ptr(), w.shape, w._version) for w in weights)
 
 
-def _pack(weights, cache, slot, kimi, *, sgd_lr=None):
-    """Build independent row and transposed K32 blocks from BF16 masters."""
+def _pack(weights, cache, slot, kimi, *, sgd_lr=None, nn=False):
+    """Build independent K32 blocks for both axes in the selected physical layout."""
     ref = weights[0]
-    key = _cache_key(weights) if cache is not None else None
+    key = _cache_key(weights, nn, kimi) if cache is not None else None
     if key is not None and sgd_lr is None:
         hit = cache.get(slot)
         if hit is not None and hit[0] == key:
@@ -59,6 +62,7 @@ def _pack(weights, cache, slot, kimi, *, sgd_lr=None):
     launch(
         "mx_weight_nt",
         kimi=kimi,
+        nn=nn,
         weights=views,
         rows=m,
         k=k,
@@ -73,20 +77,47 @@ def _pack(weights, cache, slot, kimi, *, sgd_lr=None):
     )
     if sgd_lr is not None:
         torch.autograd.graph.increment_version(ref)
-        key = _cache_key(weights)
+        key = _cache_key(weights, nn, kimi)
     packed = row, col, sr, sc
     if cache is not None and key is not None:
         cache[slot] = key, packed
     return packed
 
 
-def _mx(ref, m, n):
-    q = ref.new_empty((m, n), dtype=torch.uint8)
+def cached_weights(weights, cache, kimi):
+    """Require current master versions, stream and both NN packs before queueing work."""
+    half = len(weights) // 2
+    pair = []
+    for name, group in (("fc1", weights[:half]), ("fc2", weights[half:])):
+        hit = cache.get(name)
+        if hit is None or len(hit) != 2 or hit[0] != _cache_key(group, True, kimi):
+            return None
+        pair.append(hit[1])
+    return pair
+
+
+def _mx(ref, m, n, *, pad=0):
+    q = ref.new_empty((m, n + pad), dtype=torch.uint8)
     return q, q.new_empty(m * n // 32)
 
 
-def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backward=None):
-    """Map the same [M,K] x [N,K] descriptors for FC1/FC2 and their gradients."""
+def _apply(
+    plan,
+    peers,
+    route,
+    tiles,
+    offsets,
+    prob,
+    z,
+    first,
+    second,
+    *,
+    backward=None,
+    nn=False,
+    combine=None,
+    gate=None,
+):
+    """Map the projection weights as [E*K,N] for NN or [E*N,K] for NT."""
     rows, twice_i = z.shape
     experts = offsets.numel() - 1
     i, h = twice_i // 2, peers[0].size(1)
@@ -94,7 +125,11 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
     n, k = (i, twice_i) if back else (twice_i, i)
     q, sf = _mx(z, rows, h)
     y, sy = _mx(z, rows, k)
-    c, sc = _mx(z, k, rows)
+    # NN pads X and H for Wgrad's strided B reads. dZ and dY use
+    # contiguous SW128 panels for A. Keep their original allocation sizes
+    # for compatibility. The extra sectors are unused, including for scales.
+    pad = 128 if nn else 0
+    c, sc = _mx(z, k, rows, pad=pad)
     if not rows:
         # No TMA maps can be encoded for a zero token dimension. The owner
         # still joins the peer barriers and receives its own remote outputs.
@@ -109,20 +144,27 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
     w2, s2 = second
     maps = [
         (q, rows, h, 256),
-        (w1, experts * n, h, 128),
+        (w1, experts * h, n, 128) if nn else (w1, experts * n, h, 128),
         (y, rows, k, 256),
-        (w2, experts * h, k, 128),
+        (w2, experts * k, h, 128) if nn else (w2, experts * h, k, 128),
     ]
     if not back:
-        cx, csx = _mx(z, h, rows)
-        extra = dict(cx=cx, csx=csx)
+        cx, csx = _mx(z, h, rows, pad=pad)
+        extra = dict(cx=cx, csx=csx, data=gate if gate is not None else 0)
     else:
         cx, csx, cy, csy, outputs, accumulate = backward
-        cdy, csdy = _mx(z, h, rows)
+        cdy, csdy = _mx(z, h, rows, pad=pad)
         maps.extend(
-            ((c, k, rows, 256), (cx, h, rows, 128), (cdy, h, rows, 256), (cy, i, rows, 128))
+            (
+                (c, k, c.size(1), 256),
+                (cx, h, cx.size(1), 128),
+                (cdy, h, cdy.size(1), 256),
+                (cy, i, cy.size(1), 128),
+            )
         )
-        dp = torch.empty_like(prob)
+        # With no dropped routes every source slot is overwritten. Once
+        # dX is published, the dW1 helpers may reuse the staged dY space.
+        dp = 0 if nn and not plan.any_dropped else torch.empty_like(prob)
         extra = dict(
             cx=cx,
             csx=csx,
@@ -136,9 +178,20 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
             weights=_views(outputs),
             accumulate=accumulate,
         )
+        if nn:
+            # The dW1 helpers sum our source slots after all peers finish dX.
+            # Only the private result can survive workspace reuse.
+            slots, dx = combine
+            extra.update(
+                input=slots,
+                out=dx,
+                k=plan.tokens,
+                combine_barrier=_workspace(plan.group).handle,
+            )
     launch(
         "nvte_mega_moe_bwd" if back else "nvte_mega_moe_fwd",
         kimi=h == 3584,
+        nn=nn,
         peers=peers,
         maps=maps,
         # A 140-CTA grid spans five full sets of 28 output panels for K3.
@@ -156,12 +209,16 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
         src=q,
         src_sf=sf,
         dest=torch.empty_like(route),
-        sync=tiles.new_zeros(6),
+        # Six phase counters plus at most one ready counter per 256-row
+        # panel, independent of the pull batch size chosen by the kernel.
+        sync=tiles.new_zeros(6 + (rows // 256 if nn else 0)),
         z=z,
         act=y,
         act_sf=sy,
         act_col=c,
         act_csf=sc,
+        sa=w1,
+        sb=w2,
         w1_sf=s1,
         w2_sf=s2,
         **extra,
@@ -172,6 +229,22 @@ def _apply(plan, peers, route, tiles, offsets, prob, z, first, second, *, backwa
     return cx, csx, c, sc
 
 
+def queue_forward(x, plan, peers, route, tiles, offsets, prob, packed, gate, width):
+    """Use the reserved row pitch for all buffers and a device-side bound for work."""
+    (w1, t1, s1, st1), (w2, t2, s2, st2) = packed
+    z = x.new_empty(route.numel(), 2 * width)
+    saved = _apply(
+        plan, peers, route, tiles, offsets, prob, z, (w1, s1), (w2, s2), nn=True, gate=gate
+    )
+    return z, *saved, t1, st1, t2, st2
+
+
+def _trim(saved, rows):
+    # Wgrad's B descriptors use the physical stride of the two saved
+    # matrices. Only Z needs a row view for the backward launch.
+    return saved[0][:rows], *saved[1:]
+
+
 class MXTrain(torch.autograd.Function):
     """Only owner-private storage may survive the combine barrier."""
 
@@ -180,10 +253,21 @@ class MXTrain(torch.autograd.Function):
         plan, route, tiles, offsets, prob, (peers, slots), _, _ = peer
         half = len(weights) // 2
         kimi = x.size(1) == 3584
-        w1, t1, s1, st1 = _pack(weights[:half], cache, "fc1", kimi)
-        w2, t2, s2, st2 = _pack(weights[half:], cache, "fc2", kimi)
+        # Backward must consume the same layout even if the environment changes.
+        nn = plan.nn
+        ctx.nn = nn
+        if plan.queued is not None:
+            _workspace(plan.group).handle.barrier(channel=2)
+            ctx.plan = plan
+            ctx.save_for_backward(
+                route, tiles, offsets, prob, *_trim(plan.queued, route.numel()), *weights
+            )
+            plan.queued = None
+            return tex.mega_moe_combine(slots)
+        w1, t1, s1, st1 = _pack(weights[:half], cache, "fc1", kimi, nn=nn)
+        w2, t2, s2, st2 = _pack(weights[half:], cache, "fc2", kimi, nn=nn)
         z = x.new_empty(route.numel(), weights[0].size(-2))
-        inputs = _apply(plan, peers, route, tiles, offsets, prob, z, (w1, s1), (w2, s2))
+        inputs = _apply(plan, peers, route, tiles, offsets, prob, z, (w1, s1), (w2, s2), nn=nn)
         _workspace(plan.group).handle.barrier(channel=2)
         ctx.plan = plan
         ctx.save_for_backward(route, tiles, offsets, prob, z, *inputs, t1, st1, t2, st2, *weights)
@@ -208,6 +292,11 @@ class MXTrain(torch.autograd.Function):
                 state.handle.barrier(channel=1)
                 accumulate = all(v900_gemm.has_main_grad(w) for w in weights)
                 outputs = [w.main_grad if accumulate else torch.empty_like(w) for w in weights]
+                dx = (
+                    torch.empty_like(dy, memory_format=torch.contiguous_format)
+                    if ctx.nn and route.numel()
+                    else None
+                )
                 dp = _apply(
                     plan,
                     peers,
@@ -219,10 +308,22 @@ class MXTrain(torch.autograd.Function):
                     (t2, st2),
                     (t1, st1),
                     backward=(cx, csx, cy, csy, outputs, accumulate),
+                    nn=ctx.nn,
+                    combine=(slots, dx),
                 )
-                state.handle.barrier(channel=2)
-                dx = tex.mega_moe_combine(slots)
-                dprob = return_grad(dp, route, plan)
+                if dx is None:
+                    # This also covers an empty owner with live source tokens.
+                    state.handle.barrier(channel=2)
+                    dx = tex.mega_moe_combine(slots)
+                if ctx.nn and not plan.any_dropped:
+                    # Empty owners must participate too. Clone before the
+                    # next forward or backward can reuse the peer workspace.
+                    state.handle.barrier(channel=0)
+                    count = plan.tokens * plan.topk
+                    local = peers[plan.group.rank()].view(torch.float32).view(-1)
+                    dprob = local[:count].view(plan.tokens, plan.topk).clone()
+                else:
+                    dprob = return_grad(dp, route, plan)
                 if accumulate:
                     outputs = [v900_gemm.mark_accumulated(w) for w in weights]
                 return dx, dprob, None, None, *outputs

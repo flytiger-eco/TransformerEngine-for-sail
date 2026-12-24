@@ -235,9 +235,64 @@ def test_v900_mx_weight_list_guards():
             tex._v900_mxfp8_multi_quantize(invalid)
 
 
+@pytest.mark.parametrize("stacked", [False, True])
+def test_v900_mx_nn_weight_pack(stacked):
+    """Unswizzle each physical NN panel and compare both K32 quantizations with NT."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    torch.manual_seed(217)
+    e, m, k = 14, 256, 384
+    w = torch.randn(e, m, k, dtype=torch.bfloat16, device="cuda")
+    w[0, :32, :32] = 0
+    w[-1, ::32, ::8] *= 512
+    weights = [w] if stacked else list(reversed(w.unbind()))
+    cache = {}
+    nt = stage._pack(weights, cache, "fc1", True)
+    nn = stage._pack(weights, cache, "fc1", True, nn=True)
+    assert nn is stage._pack(weights, cache, "fc1", True, nn=True)
+
+    def unpack(packed, rows, cols):
+        # Each 128-column slab stores SW128 rows. The sector number within
+        # each 128-byte row is XORed with the low three bits of the row.
+        physical = packed.view(e, cols // 128, rows, 128)
+        sector = torch.arange(rows, device=packed.device)[:, None] % 8
+        offsets = torch.arange(128, device=packed.device) ^ (sector * 16)
+        logical = physical.gather(-1, offsets.expand_as(physical))
+        return logical.transpose(1, 2).reshape(e, rows, cols)
+
+    def lane_order(scales):
+        # Convert each set of 32 scale vectors from logical B rows
+        # to consumer lanes. Each 16-byte vector stays intact.
+        return scales.view(-1, 4, 8, 16).transpose(1, 2).reshape(-1)
+
+    def check_layout(ref, result):
+        row, col, sr, sc = result
+        assert torch.equal(unpack(row, m, k), ref[0].view(e, m, k))
+        assert torch.equal(unpack(col, k, m), ref[1].view(e, k, m))
+        assert torch.equal(sr, lane_order(ref[2]))
+        assert torch.equal(sc, lane_order(ref[3]))
+
+    check_layout(nt, nn)
+    # Both models consume lane-ordered scales. Keep the model in the cache key.
+    plain = stage._pack(weights, cache, "fc1", False, nn=True)
+    assert plain is not nn
+    check_layout(nt, plain)
+    check_layout(nt, stage._pack(weights, cache, "fc1", True, nn=True))
+    assert stage._pack(weights, cache, "fc1", True) is not nn
+    if stacked:
+        w.grad = torch.randn_like(w)
+        updated = stage._pack(weights, cache, "fc1", True, sgd_lr=0.125, nn=True)
+        assert updated is stage._pack(weights, cache, "fc1", True, nn=True)
+        check_layout(stage._pack(weights, None, "fc1", True), updated)
+        assert not torch.equal(nn[0], updated[0])
+
+
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-@pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 24576, 32768])
-def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
+@pytest.mark.parametrize(
+    "tokens,nn",
+    [(n, False) for n in (2048, 4096, 8192, 16384, 24576, 32768)] + [(4096, True), (8192, True)],
+)
+def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens, nn):
     """Check both cooperative kernels against the generic TE path on the original BF16 inputs."""
     from transformer_engine.pytorch import _mega_moe_mx_single as stage, _mega_moe_mx as mx
 
@@ -245,6 +300,8 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
     monkeypatch.setenv("NVTE_V900_MX_DW_K48", "1")
     monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(nn)))
+    monkeypatch.setenv("NVTE_V900_MOE_EARLY_ROUTE", "1")
     torch.manual_seed(410 + rank)
 
     def sample(m, n):
@@ -287,6 +344,7 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
         got = step(x, dy, cache)
     names = [c.args[0] for c in dispatch.call_args_list]
     assert names == ["mx_weight_nt", "mx_weight_nt", "nvte_mega_moe_fwd", "nvte_mega_moe_bwd"]
+    assert all(c.kwargs["nn"] == nn for c in dispatch.call_args_list)
     del dispatch
     assert all(torch.isfinite(v.norm()) for v in got)
     assert all(torch.count_nonzero(v[0]) == 0 for v in got[:3])
@@ -314,10 +372,16 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
             return
         with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
             repeat = step(x, dy, cache)
-        assert [c.args[0] for c in dispatch.call_args_list] == [
-            "nvte_mega_moe_fwd",
-            "nvte_mega_moe_bwd",
-        ]
+        calls = list(dispatch.call_args_list)
+        if nn:
+            # Dropped slots cancel the queued launch on the device. Only the
+            # ordinary launch may consume the new routes, using cached packs.
+            queued = calls.pop(0)
+            assert queued.args[0] == "nvte_mega_moe_fwd"
+            assert queued.kwargs["data"].item() == -1
+        assert [c.args[0] for c in calls] == ["nvte_mega_moe_fwd", "nvte_mega_moe_bwd"]
+        assert calls[0].kwargs["data"] == 0
+        del calls
         assert all(torch.equal(a, b) for a, b in zip(got, repeat, strict=True))
         del repeat, dispatch
         before = cache.copy()
@@ -330,14 +394,14 @@ def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-@pytest.mark.parametrize("e", [1, 14, 112])
-def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
+@pytest.mark.parametrize("e,enable_nn", [(1, True), (6, True), (14, False), (14, True), (112, True)])
+def test_v900_mx_bf16_pull_remote_expert(monkeypatch, ep8_group, e, enable_nn):
     """One remote expert per rank. Identical seeds allow a local FP32 oracle."""
     from transformer_engine.pytorch import _mega_moe_mx_single as stage
 
     rank, device = ep8_group
     torch.manual_seed(65)
-    kimi = e != 1
+    kimi = e in (14, 112)
     h, i, top = (3584, 3072, 16) if kimi else (5120, 2304, 6)
     n = 4096
 
@@ -359,10 +423,12 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
         return v.requires_grad_()
 
     w1, w2 = stacked(a), stacked(b)
-    args = (w1, w2) if kimi else ([w1[0]], [w2[0]])
+    args = (w1, w2) if kimi else (list(w1.unbind()), list(w2.unbind()))
     opts = dict(activation="k3") if kimi else dict(clamp_value=10.0)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(enable_nn)))
     with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
         y = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
+        monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(not enable_nn)))
         y.backward(dy)
     assert [c.args[0] for c in dispatch.call_args_list] == [
         "mx_weight_nt",
@@ -370,6 +436,8 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
         "nvte_mega_moe_fwd",
         "nvte_mega_moe_bwd",
     ]
+    for call in dispatch.call_args_list:
+        assert call.kwargs["nn"] == (e in (6, 14) and enable_nn)
     for call in dispatch.call_args_list[-2:]:
         assert call.kwargs["grid"] == (140 if e == 14 else 141)
     del dispatch
@@ -398,3 +466,199 @@ def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
             ids.fill_(-1)
             empty = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
             assert not torch.count_nonzero(empty)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize(
+    "case", ["random", "pull", "scatter", "split", "padding", "dx_only", "direct", "dx_short"]
+)
+def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
+    """Exercise both static and dynamic panels with an empty rank and dropped slots."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    rank, device = ep8_group
+    torch.manual_seed(807 + rank)
+    monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(case in ("dx_only", "dx_short"))))
+
+    def rand(*shape, std=1.0):
+        return torch.empty(shape, dtype=torch.bfloat16, device=device).normal_(std=std)
+
+    tokens = 8192 if case == "scatter" else 4096
+    x = rand(tokens, 3584).requires_grad_()
+    dy = rand(tokens, 3584, std=0.125)
+    weights = [
+        torch.nn.Parameter(rand(14, m, n, std=n**-0.5)) for m, n in [(6144, 3584), (3584, 3072)]
+    ]
+    # Cover the old 21/27 and current 18/33 pull boundaries. Even CTAs
+    # without a row must publish the last one-panel batch. At 448 panels
+    # FC2 interleaves stripes. The dH prefix first fires at eight panels.
+    if case not in ("random", "direct"):
+        panels = {
+            "scatter": (447, 448, 449, 4, 5, 6, 7, 0),
+            "pull": (20, 21, 22, 26, 27, 28, 1, 0),
+            "split": (17, 18, 19, 32, 33, 34, 8, 0),
+            "padding": (35, 36, 37, 53, 54, 55, 13, 0),
+            "dx_only": (35, 36, 37, 53, 54, 55, 13, 0),
+            "dx_short": (1, 2, 3, 5, 8, 14, 15, 0),
+        }[case]
+        target = (rank + 1) % 8
+        ids = torch.full((tokens, 16), -1, dtype=torch.int32, device=device)
+        if case in ("padding", "dx_only"):
+            # 36 panels enables per-panel arrivals on the first dH batch.
+            # Alternate full and half-empty final pairs across experts.
+            # The 128th row is still in the first half, 129 needs both.
+            if panels[target]:
+                tail = (1, 127, 128, 129, 255, 256, 128, 129, 1, 127, 128, 129, 255)
+                assigned = 0
+                for expert, last in enumerate(tail):
+                    count = (panels[target] + 12 - expert) // 13
+                    valid = (count - 1) * 256 + last
+                    ids.view(-1)[assigned : assigned + valid] = 14 * target + expert
+                    assigned += valid
+                assert assigned <= ids.numel()
+        elif case in ("scatter", "split"):
+            # Keep expert 13 empty and vary the stripe remainder by expert.
+            count = panels[target]
+            experts = torch.arange(count, dtype=torch.int32, device=device) % 13
+            ids.view(-1, 256)[:count] = 14 * target + experts[:, None]
+        else:
+            rows = panels[target] * 256
+            ids[: min(rows, tokens), 0] = 14 * target
+            ids[: max(rows - tokens, 0), 1] = 14 * target + 1
+    else:
+        # Rank 7 owns no rows. One expert on each other rank is also empty.
+        ids = torch.rand(4096, 7 * 13, device=device).topk(16).indices.int()
+        ids += ids // 13
+        if case == "random":
+            ids[0] = -1
+        ids[1, 0] = ids[1, 1]
+    p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+    cache = {}
+
+    def step(nn):
+        monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(nn)))
+        x.grad = p.grad = None
+        for w in weights:
+            w.grad = None
+            if accumulate:
+                w.main_grad = torch.full_like(w, 0.125, dtype=torch.float32)
+                w.grad_added_to_main_grad = False
+        with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
+            y = te.mxfp8_mega_moe(
+                x, ids, p, *weights, ep_group=dist.group.WORLD, weight_cache=cache, activation="k3"
+            )
+            y.backward(dy)
+        main = [c for c in dispatch.call_args_list if c.args[0].startswith("nvte_mega_moe_")]
+        assert len(main) == (0 if rank == 7 else 2)
+        assert all(c.kwargs["nn"] == nn for c in main)
+        if main:
+            fields = main[-1].kwargs
+            rows = fields["rows"]
+            if case not in ("random", "direct"):
+                assert rows == panels[rank] * 256
+            assert isinstance(fields["dp"], int) == (nn and case == "direct")
+            for call in main:
+                assert call.kwargs["sync"].numel() == 6 + (rows // 256 if nn else 0)
+            keys = ("act_csf", "csx", "csdy", "csy")
+            for spec, key in zip(fields["maps"][4:], keys, strict=True):
+                data, channels, stride, _ = spec
+                assert stride == rows + (128 if nn else 0)
+                assert data.shape == (channels, stride)
+                assert fields[key].numel() == channels * rows // 32
+        if accumulate:
+            assert all(w.grad_added_to_main_grad for w in weights)
+        dw = [w.main_grad if accumulate else w.grad for w in weights]
+        for grad in dw:
+            untouched = grad if rank == 7 else grad[-1]
+            assert torch.all(untouched == (0.125 if accumulate else 0))
+        return y.detach(), x.grad, p.grad, *dw
+
+    ref = step(False)
+    result = step(True)
+    for got, expected in zip(result, ref, strict=True):
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+@pytest.mark.parametrize("kimi", [True, False])
+def test_v900_mx_nn_early_route(monkeypatch, ep8_group, kimi):
+    """Change the active rows between launches and reject unsafe work on every rank."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    rank, device = ep8_group
+    torch.manual_seed(2801 + rank)
+    monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_NN", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "1")
+    tokens = 4096
+    e, top, h, width = (14, 16, 3584, 3072) if kimi else (6, 6, 5120, 2304)
+    options = dict(activation="k3") if kimi else dict(clamp_value=10.0)
+    x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x) * 0.125
+    weights = [
+        torch.nn.Parameter(torch.randn(e, n, k, device=device, dtype=x.dtype) * k**-0.5)
+        for n, k in ((2 * width, h), (h, width))
+    ]
+    args = weights if kimi else [list(w.unbind()) for w in weights]
+    cache = {}
+    slot = torch.arange(tokens * top, dtype=torch.int32, device=device).view(tokens, top)
+
+    def route(experts):
+        return e * ((slot + rank) % 8) + (slot // 8 + rank) % experts
+
+    def step(ids, p, early, expected_rows=None):
+        monkeypatch.setenv("NVTE_V900_MOE_EARLY_ROUTE", str(int(early)))
+        for w in weights:
+            w.grad = None
+        x.grad = p.grad = None
+        with patch.object(stage, "_trim", wraps=stage._trim) as trim:
+            y = te.mxfp8_mega_moe(
+                x, ids, p, *args, ep_group=dist.group.WORLD, weight_cache=cache, **options
+            )
+            if expected_rows is None:
+                trim.assert_not_called()
+            else:
+                trim.assert_called_once()
+                assert trim.call_args.args[1] == expected_rows
+            y.backward(dy)
+        return y.detach(), x.grad, p.grad, *(w.grad for w in weights)
+
+    def check(ids, expected_rows=None, invalidate=False):
+        p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+        ref = step(ids, p, False)
+        if invalidate and rank == 0:
+            cache.clear()
+        actual = step(ids, p, True, expected_rows)
+        for got, want in zip(actual, ref, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    check(route(e), 68096 if kimi else 24576)
+    check(route(e - 1), 66560 if kimi else 25600)
+    check(route(e - 1), invalidate=True)
+    ids = route(e)
+    if rank == 0:
+        ids[1, 0] = -1
+    check(ids)
+    # A rank with more padded rows than the capacity must force all peers
+    # back to the ordinary setup, including the empty owner.
+    ids = route(e - 1)
+    ids[ids >= 7 * e] -= e
+    check(ids)
+    p = torch.rand(ids.shape, device=device).softmax(-1).requires_grad_()
+    ids = route(e)
+    if rank == 3:
+        ids[0, 0] = 8 * e
+    with pytest.raises(ValueError, match="expert IDs"):
+        step(ids, p, True)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", str(int(rank != 3)))
+    with pytest.raises(ValueError, match="NN mode"):
+        step(route(e), p, True)
+    monkeypatch.setenv("NVTE_V900_MOE_NN", "1")
+    check(route(e), 68096 if kimi else 24576)

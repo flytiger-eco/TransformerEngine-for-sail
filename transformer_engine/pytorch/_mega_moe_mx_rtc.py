@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # See LICENSE for license information.
 
-"""In-process NVRTC and cooperative launches for V900 single-launch MegaMoE."""
+"""In-process NVRTC and cooperative launches for V900 MegaMoE."""
 
 import ctypes as ct
 from functools import lru_cache
@@ -14,6 +14,8 @@ from cuda.bindings import driver as cu, nvrtc
 
 # Four FP8 data and E8M0 scale stages, their barriers and the BF16 epilogue.
 _SMEM = 4 * 384 * 132 + 4 * 16 + 8 * 8 * 68 * 4
+# NN projections reuse the wgrad scratch, with additional space for the NN pipeline.
+_NN_SMEM = max(_SMEM, 231424)
 _U64 = ct.c_uint64
 
 
@@ -100,12 +102,31 @@ def _module(device, header, source=None):
     return _checked(cu.cuModuleLoadData(_compile(header, source)))
 
 
+def _dx_only(name, enabled, mixed_k):
+    # The joint switch takes precedence. A separate choice keeps dH and
+    # both weight gradients on K32 while changing only the final dX dot.
+    return (
+        enabled
+        and name.startswith("nvte_mega_moe_bwd")
+        and not mixed_k
+        and os.getenv("NVTE_V900_MOE_DX_K48") == "1"
+    )
+
+
+def _kernel(device, name, smem, kimi, accumulate, mixed_k=False, nn=False):
+    return _kernel_for_mode(
+        device, name, smem, kimi, accumulate, mixed_k, nn, _dx_only(name, kimi or nn, mixed_k)
+    )
+
+
 @lru_cache(None)
-def _kernel(device, name, smem, kimi, accumulate, mixed_k=False):
-    backward = name == "nvte_mega_moe_bwd"
+def _kernel_for_mode(device, name, smem, kimi, accumulate, mixed_k, nn, dx_only):
+    backward = name.startswith("nvte_mega_moe_bwd")
     source = (
-        f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k)}\n"
+        f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k or dx_only)}\n"
+        f"#define NVTE_MOE_DX_ONLY {int(dx_only)}\n"
         f"#define NVTE_MOE_KIMI {int(kimi)}\n"
+        f"#define NVTE_MOE_NN {int(nn)}\n"
         f"#define NVTE_MOE_BACKWARD {int(backward)}\n"
         f"#define NVTE_MOE_ACCUMULATE {int(accumulate)}\n"
         "#include <nvte/v900_moe.hpp>\n"
@@ -116,6 +137,9 @@ def _kernel(device, name, smem, kimi, accumulate, mixed_k=False):
         attr = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
         _checked(cu.cuFuncSetAttribute(fn, attr, smem))
     return fn
+
+
+_kernel.cache_clear = _kernel_for_mode.cache_clear
 
 
 def _map(tensor, rows, cols, height):
@@ -141,6 +165,7 @@ def launch(
     name,
     *,
     kimi,
+    nn=False,
     accumulate=False,
     weights=(),
     peers=(),
@@ -148,6 +173,7 @@ def launch(
     grid=141,
     threads=256,
     cooperative=True,
+    combine_barrier=None,
     **fields,
 ):
     """Pass TMA descriptors by value. Cooperative residency is required by the producer warps."""
@@ -160,26 +186,50 @@ def launch(
     args.weights = (_U64 * 224)(*(w.data_ptr() for w in weights))
     descriptors = (_U64 * 128)()
     for i, spec in enumerate(maps):
+        # NN pulls contiguous SW128 panels except for the two strided
+        # B operands (saved X and activation) of the weight gradients.
+        if nn and i not in (5, 7):
+            continue
         descriptor = _map(*spec)
         ct.memmove(ct.addressof(descriptors) + i * 128, descriptor.getPtr(), 128)
     argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(descriptors))
-    smem = _SMEM if maps else 0
+    smem = (_NN_SMEM if nn else _SMEM) if maps else 0
     mixed_k = (
         bool(maps)
         and os.getenv("NVTE_V900_MOE_FWD_DX_K48", os.getenv("NVTE_V900_MX_FWD_DX_K48")) == "1"
     )
-    if kimi and name == "nvte_mega_moe_fwd":
-        # K3 can benefit from K48 in FC1/FC2 while dgrad prefers K32.
+    if (kimi or nn) and name == "nvte_mega_moe_fwd":
+        # FC1 and FC2 can benefit from K48 while dgrad prefers K32.
         mixed_k = os.getenv("NVTE_V900_MOE_FWD_K48", "1" if mixed_k else "0") == "1"
-    func = _kernel(torch.cuda.current_device(), name, smem, kimi, accumulate, mixed_k)
+    device = torch.cuda.current_device()
+    func = _kernel(device, name, smem, kimi, accumulate, mixed_k, nn)
     stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
     if not cooperative:
         _checked(
             cu.cuLaunchKernel(func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv), 0)
         )
         return
-    _checked(
-        cu.cuLaunchCooperativeKernel(
-            func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv)
+    launch_args = (grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv))
+    tail = None
+    finish_dx = None
+    if nn:
+        # Resolve all functions before the first launch. The stream boundary
+        # isolates register lifetimes while keeping the same by-value ABI.
+        backward = name == "nvte_mega_moe_bwd"
+        if backward != (combine_barrier is not None):
+            raise ValueError("NN backward needs a peer barrier before dW1")
+        suffix = "_wgrad" if backward else "_fc2"
+        tail = _kernel(device, name + suffix, smem, kimi, accumulate, mixed_k, nn)
+        if _dx_only(name, kimi or nn, mixed_k):
+            finish_dx = _kernel(device, name + "_dx", smem, kimi, accumulate, mixed_k, nn)
+    _checked(cu.cuLaunchCooperativeKernel(func, *launch_args))
+    if finish_dx is not None:
+        _checked(
+            cu.cuLaunchCooperativeKernel(
+                finish_dx, grid, 1, 1, 288, 1, 1, smem, stream, ct.addressof(argv)
+            )
         )
-    )
+    if tail is not None:
+        if combine_barrier is not None:
+            combine_barrier.barrier(channel=2)
+        _checked(cu.cuLaunchCooperativeKernel(tail, *launch_args))
