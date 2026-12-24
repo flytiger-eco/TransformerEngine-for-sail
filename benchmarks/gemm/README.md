@@ -516,6 +516,15 @@ torchrun --nnodes=2 --nproc-per-node=8 --node-rank="$NODE_RANK" \
 python qa/L0_pytorch_mega_moe_rtc/verify_ep16.py qwen-ep16.json
 ```
 
+## 890P performance CI for pull requests
+
+The RTC GroupGemm gate, MegaMoE EP8 replay and Qwen EP16 replay use the same
+change filters for forks and same-repository PRs. GitHub applies the repository's
+fork approval policy. Review the changes before approving a run because these
+jobs execute PR code on internal PPUs with write access to shared storage.
+For fork PRs, see the Actions job summaries and artifacts for results. Only
+same-repository PRs publish charts and comments back to GitHub.
+
 The two-node Qwen CI job measures merge-base MegaMoE, PR MegaMoE and DeepEP with TE RTC
 GroupGEMM on the same 16 PPUs and route capture. The second sweep reverses their order.
 The baseline uses the path selected by its own wheel. The report records how many
