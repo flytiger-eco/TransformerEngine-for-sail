@@ -14,14 +14,14 @@ static_assert(32 * 32 * sizeof(B) <= ForwardWarpBytes);
 
 // See _mega_moe_mx_single._apply. Use a wide offset for the padded pitch.
 __device__ __forceinline__ U column_stride(int rows) {
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   return U(rows) + 128;
 #else
   return U(rows);
 #endif
 }
 
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
 // Emit the SW128 permutation of [K / 128, M, 128] while quantizing A.
 // A whole M256 panel can then use one contiguous bulk copy. The same
 // ordering serves dZ and dY, which are the A operands of dW1 and dW2.
@@ -62,7 +62,7 @@ __device__ __forceinline__ unsigned scale_pair(float a, float b) {
 }
 
 __device__ __forceinline__ float inv(Byte e) {
-#if !NVTE_MOE_BACKWARD && NVTE_MOE_KIMI && NVTE_MOE_NN
+#if !NVTE_MOE_BACKWARD && NVTE_MOE_NN
   // 2^(127-e) is the E8M0 decode of uint8_t(254-e), including subnormal
   // 2^-127 at e=254 and canonical NaN from unsigned wraparound at e=255.
   unsigned value;
@@ -76,7 +76,7 @@ __device__ __forceinline__ float inv(Byte e) {
 
 __device__ __forceinline__ unsigned convert_pair(unsigned v, unsigned f) {
   unsigned short out;
-#if NVTE_MOE_KIMI && NVTE_MOE_NN
+#if NVTE_MOE_NN
   // Multiplying BF16 by a power of two preserves every significant bit
   // needed for E4M3. Keep +0 in the FMA to retain the signed-zero rule.
   unsigned product;
@@ -192,7 +192,7 @@ __device__ __forceinline__ void derivatives(uint4 gate, uint4 up, uint4 grad, fl
   }
 }
 
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
 // One warp stages a 32x32 BF16 square as 128 vectors. The transpose
 // instruction reads the same square in 8-column strips. XOR both axes
 // to spread successive rows across shared-memory banks.
@@ -388,7 +388,7 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
     const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
-#if NVTE_MOE_KIMI && NVTE_MOE_NN
+#if NVTE_MOE_NN
     // Consume each BF16 vector immediately and retain only its unquantized
     // copy in warp-private scratch for the independent column reduction.
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
@@ -435,7 +435,7 @@ enum class Part { Prefix, Middle, Suffix };
 __device__ __forceinline__ void backward(const Args& args, char* smem, Part part = Part::Middle) {
   const int lane = threadIdx.x % 32;
   constexpr int tiles = 32;
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   // Each ticket owns one 32-row strip and one 32-column group across
   // every 1024 channels, including its dP partials. Independent counters
   // keep the prefix and the remaining tickets disjoint even on overshoot.
@@ -461,7 +461,7 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
     const auto* probs = reinterpret_cast<const float*>(args.prob);
     const auto* dh = reinterpret_cast<const B*>(args.dh);
     auto* sums = reinterpret_cast<float*>(args.sums);
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
     const int warp = threadIdx.x / 32;
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
     const auto* offsets = reinterpret_cast<const int*>(args.offsets);
@@ -486,7 +486,7 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
     const auto* h = dh + U(y) * I + x;
     float partial[4] = {};
 #pragma unroll 1
-    for (int off = 0; off < I; off += 1024) {
+    for (int off = 0; x0 + off < I; off += 1024) {
       // Load four rows before starting any activation math. Keep dUp in registers
       // until the same 32x32 transpose panel is free after dGate.
       uint4 saved_up[4];
@@ -603,7 +603,7 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
 }
 __device__ __forceinline__ void reduce_prob(const Args& args) {
   const int lane = threadIdx.x % 32;
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   const int start = int(blockIdx.x) * 2 + int(threadIdx.x / 32) - 10;
   const int step = gridDim.x * 2;
   constexpr int group = 8;
@@ -633,7 +633,7 @@ __device__ __forceinline__ void reduce_prob(const Args& args) {
     }
     if (lane < group) {
       const int y = base + lane;
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
       if (!args.dp) {
         // The peer barrier before dW1 released the staged dY region.
         // The dX slots at cap * H are live and remain untouched.
@@ -650,7 +650,7 @@ __device__ __forceinline__ void reduce_prob(const Args& args) {
       }
     }
   }
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   if (!args.dp) flush();
 #endif
 }

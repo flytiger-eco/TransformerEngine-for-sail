@@ -27,7 +27,7 @@ namespace gmma = cute::SM90::GMMA;
 // SW128 panels. K-major panels have 64 BF16 (128 FP8) elements per row.
 // An MN-major BF16 panel is 64 columns wide and contains all 64 K rows.
 __device__ __forceinline__ uint64_t descriptor(const void* p, bool mn) {
-#if defined(NVTE_MOE_NN) && NVTE_MOE_NN && NVTE_MOE_KIMI
+#if defined(NVTE_MOE_NN) && NVTE_MOE_NN
   // Every lane of a warp issues the same shared descriptor. Move the
   // address to a scalar register once, before adding the K-step offsets.
   const auto address = __ppu_read_firstlane(unsigned(__cvta_generic_to_shared(p)) >> 4);
@@ -377,8 +377,8 @@ struct Gemm {
 #if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \
     (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K == 512)
         constexpr bool matrix = true;
-#elif defined(NVTE_MOE_NN) && NVTE_MOE_NN && NVTE_MOE_KIMI && !NVTE_MOE_BACKWARD
-        // The K3 forward pass uses the same 8-row layout for the local
+#elif defined(NVTE_MOE_NN) && NVTE_MOE_NN && !NVTE_MOE_BACKWARD
+        // The NN forward pass uses the same 8-row layout for the local
         // gate/up tile and for the peer scatter. Dgrad keeps its scalar store.
         constexpr bool matrix = Mode == PeerMatrixStore || Mode == LocalBulkStore;
 #else
@@ -1052,7 +1052,7 @@ struct Gemm {
     if (k < blocks) {
       issue(k);
       if constexpr (PadStage) {
-        // K3 dW1 may end a pair after the first K128. Consume the
+        // NN dW1 may end a pair after the first K128. Consume the
         // producer's zero-byte arrival to keep both phases aligned.
         static_assert(PairScales && LaneOrderedB && Stages == 4 && !SplitCommit);
         full[cursor % Stages].wait((cursor / Stages) & 1);

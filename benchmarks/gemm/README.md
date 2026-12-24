@@ -210,13 +210,15 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   master tile. Dgrad uses the separately scaled transposed weights. An optional
   per-layer `weight_cache` dictionary reuses the packs across microbatches.
   Clear it at optimizer steps and after alias writes that bypass version tracking.
-* Set `NVTE_V900_MOE_NN=1` on all ranks for the K3 layout with 14 local
-  experts. The routing header checks that peers agree on NN mode. Autograd
-  saves the layout selected for this call. The NN path uses two forward
-  kernels and two or three backward kernels on a 140-CTA grid. Each pull stages 32
-  complete rows before the shared memory is reused for matrix tiles.
-  Each warp quantizes its previous row while fetching the next one.
-  Column quantization starts when the full BF16 tile is visible.
+* Set `NVTE_V900_MOE_NN=1` on all ranks for EP8 with 14 local K3 experts
+  or six local DeepSeek V4.1 experts. All ranks must agree. Autograd saves the
+  selected layout until backward. NN uses two forward kernels and two or three
+  backward kernels on 140 CTAs for K3 and 141 for DeepSeek. Both use lane-ordered
+  B scales. Each pull stages 32 rows, quantizing the previous row while fetching
+  the next. DeepSeek splits H=5120 into two independent 2560-column stripes to
+  fit shared memory and assigns 36 CTAs to overlap subsequent pulls with FC1.
+  Its FC2 producer follows the consumer ring across tiles because K=2304 uses
+  18 stages. The six-expert path retains the DeepSeek clamp and its derivatives.
 * In the NN forward pass, `nvte_mega_moe_fwd` overlaps the next X pull with
   FC1 and the weighted activation. The two FC1 projections share a CTA.
   Eleven warps synchronize the activation handoff while the TMA warp can
@@ -236,8 +238,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   Set the switch to 0 to disable early submission.
 * In the NN backward pass, `nvte_mega_moe_bwd` pulls dY, then distributes
   activation gradient work across dH, dW2 and dX. At 36 or more panels,
-  dH can consume each of the first 18 panels as its eight 32-row
-  producers arrive. In dX-only mixed K mode, the main kernel computes
+  dH can consume each of the first 18 panels once its eight 32-row
+  groups have arrived (eight arrivals for K3 and 16 for DeepSeek). In dX-only mixed K mode, the main kernel computes
   the first part of dX while three helper warps finish activation gradients.
   The 288-thread `nvte_mega_moe_bwd_dx` then processes the last
   `floor(0.39 * panels)` panels on the same stream. Both parts share
@@ -245,7 +247,7 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   Once all peers have scattered dX, the peer barrier
   releases the staged dY buffer. In `nvte_mega_moe_bwd_wgrad` two helper
   warps return dP through that buffer while one sums the source dX slots
-  in FP32 in Top-16 order. The source clones dP after the next peer barrier.
+  in FP32 in the original Top-K order. The source clones dP after the next peer barrier.
   If any rank has dropped slots, every rank uses the original gradient
   return path to keep those slots zero.
   dW1 skips an all-padding final K128 block and retires a zero-byte TMA
@@ -258,10 +260,10 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   The default instruction width is K32.
   `NVTE_V900_MOE_FWD_DX_K48=1` opts the projections into 48 + 48 + 32 for
   each K128 panel. If unset it inherits `NVTE_V900_MX_FWD_DX_K48`. The fused
-  dW stays on K32. For K3, `NVTE_V900_MOE_FWD_K48` overrides the setting
+  dW stays on K32. For K3 or DeepSeek NN, `NVTE_V900_MOE_FWD_K48` overrides the setting
   for forward alone. Leave it unset to preserve the joint setting. The K48
   instruction order may change rounding. Scale groups stay at 32 values.
-  For K3, set `NVTE_V900_MOE_DX_K48=1` with the joint setting disabled
+  For K3 or DeepSeek NN, set `NVTE_V900_MOE_DX_K48=1` with the joint setting disabled
   to use mixed K only for dX in backward. dH and both weight gradients
   stay on K32. Enable the same options on all eight ranks.
 

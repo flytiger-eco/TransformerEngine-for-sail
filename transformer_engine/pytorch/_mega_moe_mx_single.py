@@ -26,7 +26,7 @@ def _cache_key(weights, nn, kimi):
     # cannot be saved for backward by a subsequent training call either.
     if torch.is_inference_mode_enabled() or any(w.is_inference() for w in weights):
         return None
-    # Only K3 NN packs B scales in consumer lane order. Keep that layout
+    # NN packs B scales in consumer lane order. Keep model-specific packs
     # distinct when reusing a cache across calls with the same master.
     layout = nn, nn and kimi
     return stream, layout, tuple((id(w), w.data_ptr(), w.shape, w._version) for w in weights)
@@ -84,13 +84,13 @@ def _pack(weights, cache, slot, kimi, *, sgd_lr=None, nn=False):
     return packed
 
 
-def cached_weights(weights, cache):
+def cached_weights(weights, cache, kimi):
     """Require current master versions, stream and both NN packs before queueing work."""
     half = len(weights) // 2
     pair = []
     for name, group in (("fc1", weights[:half]), ("fc2", weights[half:])):
         hit = cache.get(name)
-        if hit is None or len(hit) != 2 or hit[0] != _cache_key(group, True, True):
+        if hit is None or len(hit) != 2 or hit[0] != _cache_key(group, True, kimi):
             return None
         pair.append(hit[1])
     return pair
@@ -125,7 +125,7 @@ def _apply(
     n, k = (i, twice_i) if back else (twice_i, i)
     q, sf = _mx(z, rows, h)
     y, sy = _mx(z, rows, k)
-    # K3 NN pads X and H for Wgrad's strided B reads. dZ and dY use
+    # NN pads X and H for Wgrad's strided B reads. dZ and dY use
     # contiguous SW128 panels for A. Keep their original allocation sizes
     # for compatibility. The extra sectors are unused, including for scales.
     pad = 128 if nn else 0
@@ -211,7 +211,7 @@ def _apply(
         dest=torch.empty_like(route),
         # Six phase counters plus at most one ready counter per 256-row
         # panel, independent of the pull batch size chosen by the kernel.
-        sync=tiles.new_zeros(6 + (rows // 256 if nn and h == 3584 else 0)),
+        sync=tiles.new_zeros(6 + (rows // 256 if nn else 0)),
         z=z,
         act=y,
         act_sf=sy,
@@ -229,10 +229,10 @@ def _apply(
     return cx, csx, c, sc
 
 
-def queue_forward(x, plan, peers, route, tiles, offsets, prob, packed, gate):
+def queue_forward(x, plan, peers, route, tiles, offsets, prob, packed, gate, width):
     """Use the reserved row pitch for all buffers and a device-side bound for work."""
     (w1, t1, s1, st1), (w2, t2, s2, st2) = packed
-    z = x.new_empty(route.numel(), 6144)
+    z = x.new_empty(route.numel(), 2 * width)
     saved = _apply(
         plan, peers, route, tiles, offsets, prob, z, (w1, s1), (w2, s2), nn=True, gate=gate
     )

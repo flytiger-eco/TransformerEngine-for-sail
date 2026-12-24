@@ -48,7 +48,7 @@ struct Args {
   // The projected row count may be known on device before the host has
   // consumed the EP summary. A negative value cancels a guarded launch.
   __device__ __forceinline__ int active_rows() const {
-#if NVTE_MOE_KIMI && NVTE_MOE_NN && !NVTE_MOE_BACKWARD
+#if NVTE_MOE_NN && !NVTE_MOE_BACKWARD
     if (data) return __ldg(reinterpret_cast<const int*>(data));
 #endif
     return int(rows);
@@ -70,11 +70,11 @@ __device__ __forceinline__ int scale_off(int row, int c, int k) {
   return ((row >> 7) * (k >> 7) + (c >> 7)) * 512 + ((row & 31) * 4 + ((row >> 5) & 3)) * 4 +
          ((c >> 5) & 3);
 }
-// K3 NN consumes each 16-byte B scale vector in lane order. Permute
+// NN consumes each 16-byte B scale vector in lane order. Permute
 // only the low five row bits within the standard 128x128 scale panel.
 // Both orientations of W, and the saved X and H for Wgrad, use this order.
 __device__ __forceinline__ int scale_off_b(int row, int c, int k) {
-#if NVTE_MOE_KIMI && NVTE_MOE_NN
+#if NVTE_MOE_NN
   const int lane = (row & 7) * 4 + ((row >> 3) & 3);
   row = (row & ~31) | lane;
 #endif
@@ -196,20 +196,25 @@ __device__ __forceinline__ void grid_sync(int* signal) {
 __device__ __forceinline__ int warp_id() { return (blockIdx.x * blockDim.x + threadIdx.x) / 32; }
 __device__ __forceinline__ int warp_count() { return gridDim.x * (blockDim.x / 32); }
 
-// K3 NN overlaps the pull of later batches with the first projection.
+// NN overlaps the pull of later batches with the first projection.
 // The first pull batch reserves no low ready slot.
-// In K3 NN backward, slots 4, 5 and 6 hold the dH prefix completion
+// In NN backward, slots 4, 5 and 6 hold the dH prefix completion
 // count, middle activation tickets and early activation tickets. After
 // grid_sync(+2), slot 1 no longer has any waiters. It then counts suffix
 // tickets with an initial value of gridDim.x. Slot 4 continues counting
 // from the number of dH publishers to include each dX helper warp.
 namespace moe_schedule {
-constexpr bool overlap = NVTE_MOE_NN && NVTE_MOE_KIMI;
-constexpr int pull_ctas = NVTE_MOE_BACKWARD ? 48 : 24;
+constexpr bool overlap = NVTE_MOE_NN;
+// A wider DeepSeek row requires more pull workers to keep FC1 fed.
+// The backward split also has to leave CTAs for the shorter dH projection.
+constexpr int pull_ctas = NVTE_MOE_BACKWARD ? 48 : (H == 5120 ? 36 : 24);
 constexpr int batch_panels = NVTE_MOE_BACKWARD ? 18 : 33;
 constexpr int tail_percent = NVTE_MOE_BACKWARD ? 16 : 17;
 constexpr int ready_offset = 6;
-// For long dH projections the first pull uses one arrival per 32 rows.
+// A 32-row H5120 BF16 tile exceeds the shared workspace. Publish a
+// panel only after both disjoint 2560-column stripes of every group.
+constexpr int pull_parts = H == 5120 ? 2 : 1;
+constexpr int arrivals = 8 * pull_parts;
 // Reserve the last batch_panels counters. Later batches use lower slots
 // 1..(panels-1)/batch_panels, leaving slot 0 for the activation queue.
 __device__ __forceinline__ bool publish_first(int rows) {
@@ -251,11 +256,13 @@ __device__ __forceinline__ int suffix_start(int rows) {
 // source row and writes them in the final expert order for both quantizers.
 __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, int end,
                                           int workers) {
-  constexpr int stride = moe_schedule::overlap ? H : (H == 3584 ? 1792 : 1280);
+  constexpr int stride =
+      moe_schedule::overlap ? H / moe_schedule::pull_parts : (H == 3584 ? 1792 : 1280);
   // Eight extra BF16s shift the bank index between successive rows.
   constexpr int pitch = stride + 8;
   constexpr int parts = H / stride;
   static_assert(H % stride == 0 && stride % 256 == 0);
+  static_assert(!moe_schedule::overlap || stride % 512 == 0);
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
   // encode() uses the first 32x9 words of each warp for its transpose.
   // NN transposes from the same 32-row tile. Both directions can use
@@ -274,7 +281,7 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
       y += (int(a.rank) * groups / 8) * 32;
       if (y >= end) y -= end - begin;
     }
-    // For a full-width pull a warp owns a complete row. Launch the next
+    // A warp owns a row within one stripe. Launch the next
     // read before quantizing its previous row, then drain without a read.
     // The non-NN path still uses one cooperative 32-row quantization pass.
     constexpr int drain = moe_schedule::overlap ? 1 : 0;
@@ -302,17 +309,17 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
           for (int j = 0; j < stride / 256; ++j) v[j] = __ppu_global_ldcg_bulk_b32x4(src + j * 256);
         }
       }
-#if NVTE_MOE_KIMI && NVTE_MOE_NN
+#if NVTE_MOE_NN
       auto* bytes = reinterpret_cast<Byte*>(a.src);
       auto* scales = reinterpret_cast<Byte*>(a.src_sf);
       const int prev = r - warps;
       if (prev >= 0 && prev < 32) {
         const auto* current = tile + prev * pitch;
         const int out_row = y + prev;
-        const int first = int(moe_swiglu::panel_offset_a(out_row, lane * 8, int(a.rows)));
-        const int first_scale = moe_swiglu::panel_scale_offset_a(out_row, lane * 8, H);
+        const int first = int(moe_swiglu::panel_offset_a(out_row, x + lane * 8, int(a.rows)));
+        const int first_scale = moe_swiglu::panel_scale_offset_a(out_row, x + lane * 8, H);
 #pragma unroll 1
-        for (int pair = 0; pair < H / 512; ++pair) {
+        for (int pair = 0; pair < stride / 512; ++pair) {
           const auto* base = current + pair * 512 + lane * 8;
           const uint4 left = *reinterpret_cast<const uint4*>(base);
           const uint4 right = *reinterpret_cast<const uint4*>(base + 256);
@@ -340,7 +347,7 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
       if constexpr (moe_schedule::overlap) __syncwarp();
     }
     __syncthreads();
-#if NVTE_MOE_KIMI && NVTE_MOE_NN
+#if NVTE_MOE_NN
     // X or dY already resides in shared memory for all 32 rows, so both
     // orientations can read the BF16 tile directly. No FP8 transpose.
     const int expert = reinterpret_cast<const int*>(a.tiles)[y / 256];
@@ -386,8 +393,8 @@ __device__ __forceinline__ void pull_bf16(const Args& a, char* smem) {
         __syncthreads();
         if (!threadIdx.x) {
           auto* counts = sync + ready_offset + rows / 256 - batch_panels;
-          for (int task = blockIdx.x; task < 8 * batch_panels; task += gridDim.x)
-            atomicAdd(counts + task / 8, 1);
+          for (int task = blockIdx.x; task < arrivals * batch_panels; task += gridDim.x)
+            atomicAdd(counts + task / arrivals, 1);
         }
         __syncthreads();
       } else {
@@ -434,7 +441,7 @@ __device__ __forceinline__ void project(const Args& a, const Maps& maps, char* s
 #endif
 
 #if NVTE_MOE_BACKWARD
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
 // dW2 only reads dY and the saved activation, so it can run alongside
 // the activation gradient. dW1 consumes dZ and runs after dX.
 using WeightGemm = Gemm<false, true, 2, NVTE_MOE_ACCUMULATE, 256, 128, 4, false, true, false>;
@@ -592,14 +599,14 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_bwd(
   pull_bf16(a, smem);
   project<I, H, false, true>(a, maps, smem);
   grid_sync(sync + 1);
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   wgrad2_and_swiglu(a, maps, smem);
 #else
   moe_swiglu::backward(a, smem);
 #endif
   grid_sync(sync + 2);
   project<H, 2 * I, true, true>(a, maps, smem);
-#if NVTE_MOE_NN && NVTE_MOE_KIMI
+#if NVTE_MOE_NN
   __syncthreads();
   flush();
 }
@@ -622,13 +629,14 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_bwd_wgrad(
     const __grid_constant__ Args a, const __grid_constant__ Maps maps) {
   extern __shared__ __align__(1024) char smem[];
   WeightGemm::start_tma(smem);
-  // Two MMA groups and one producer group share 3 * 168 registers
-  // per lane. Each complete warpgroup changes its allocation together.
+  // Split 3 * 168 registers between the two MMA groups and one producer
+  // group. DeepSeek combines only six dX slots per token in the latter.
+  constexpr int consumer_regs = H == 5120 ? 192 : 176;
   if (threadIdx.x >= 256) {
-    __ppu_setmaxnreg_dec(152);
+    __ppu_setmaxnreg_dec(3 * 168 - 2 * consumer_regs);
     wgrad_tiles<true, false>(a, maps, smem);
   } else {
-    __ppu_setmaxnreg_inc(176);
+    __ppu_setmaxnreg_inc(consumer_regs);
     wgrad_tiles<false, false>(a, maps, smem);
   }
   if (threadIdx.x >= 288 && threadIdx.x < 320) {
@@ -668,7 +676,7 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_fwd(
   auto* sync = reinterpret_cast<int*>(a.sync);
   pull_bf16(a, smem);
   project<2 * I, H, false, false>(a, maps, smem);
-#if !(NVTE_MOE_NN && NVTE_MOE_KIMI)
+#if !NVTE_MOE_NN
   grid_sync(sync + 1);
   moe_swiglu::forward<I>(a, smem, 0, 0, warp_id(), int(a.rows) / 32 * (I / 32), warp_count());
   grid_sync(sync + 2);

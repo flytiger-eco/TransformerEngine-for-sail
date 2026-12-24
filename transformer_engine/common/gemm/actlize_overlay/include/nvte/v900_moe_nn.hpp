@@ -159,7 +159,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             const int batch = j / (cols * batch_panels);
             if constexpr (dh) {
               if (!batch && publish_first(e.m)) {
-                wait_ready(counter + ready_offset + e.m / 256 - batch_panels + panel, 8);
+                wait_ready(counter + ready_offset + e.m / 256 - batch_panels + panel, arrivals);
               }
             }
             if (i == 0 && batch != ready) {
@@ -183,7 +183,9 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
           auto* weights = reinterpret_cast<const char*>(Scatter ? a.sb : a.sa) + U(g) * K * N;
 #pragma unroll 2
           for (int q = 0; q < steps; ++q, ++cursor) {
-            int s = q % 4;
+            // DeepSeek FC2 advances 18 stages per tile. Both sides of the
+            // ring must keep their phase across tile boundaries.
+            int s = steps % 4 == 0 ? q % 4 : cursor % 4;
             if (cursor >= 4) empty[s].wait(((cursor / 4) & 1) ^ 1);
             char* stage = smem + s * PG::StageBytes;
             auto* bar = reinterpret_cast<uint64_t*>(full + s);
@@ -191,13 +193,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             cute::SM90_BULK_COPY_G2S::copy(weights + (q * N + n) * 128, bar, stage + 256 * 128,
                                            16384);
             auto load_a = [&] {
-#if NVTE_MOE_KIMI
               const auto* src = reinterpret_cast<const char*>(Scatter ? a.act : a.src);
               cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage, 32768);
-#else
-              constexpr int map = Scatter ? 2 : 0;
-              cute::SM90_TMA_LOAD_2D::copy(maps.map[map], bar, 0, stage, q * 128, m);
-#endif
             };
             // FWD benefits from issuing both large panels before the scales.
             // Dgrad has a shorter MMA schedule and prefers Scale before A.
@@ -206,15 +203,9 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             }
             if (q % 2 == 0) {
               auto* sc = smem + 4 * PG::StageBytes + s * PG::ScaleBytes;
-#if NVTE_MOE_KIMI
               static_assert(K % 256 == 0);
               const auto* src = sa + (U(m / 128) * steps + 2 * q) * 512;
               cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
-#else
-              const auto* src = sa + (U(m / 128) * steps + q) * 512;
-              cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 1024);
-              cute::SM90_BULK_COPY_G2S::copy(src + steps * 512, bar, sc + 1024, 1024);
-#endif
               cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + q) * 512, bar,
                                              sc + 2048, 1024);
             }
@@ -223,7 +214,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             }
           }
         } else {
-          ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, NVTE_MOE_KIMI>(
+          ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true>(
               e, m, n, smem, cursor);
         }
       }

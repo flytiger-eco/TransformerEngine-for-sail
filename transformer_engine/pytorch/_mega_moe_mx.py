@@ -334,7 +334,11 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
                 if state.fused is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.fused.done)
                 fused_mx = shape_ok and group.size() == 8 and aligned
-                nn = kimi and e == 14 and os.getenv("NVTE_V900_MOE_NN") == "1"
+                nn = (
+                    fused_mx
+                    and e == (14 if kimi else 6)
+                    and os.getenv("NVTE_V900_MOE_NN") == "1"
+                )
                 with torch.no_grad():
                     cached = None
                     if (
@@ -345,7 +349,7 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
                     ):
                         from ._mega_moe_mx_single import cached_weights
 
-                        cached = cached_weights(weights, weight_cache)
+                        cached = cached_weights(weights, weight_cache, kimi)
                     peer = prepare(
                         x,
                         ids,

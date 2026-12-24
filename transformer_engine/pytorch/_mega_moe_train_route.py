@@ -429,9 +429,9 @@ def prepare(
         and scratch is not None
         and eligible
         and fused_mx
-        and kimi
-        and experts == 14
-        and limit * (2 * width) <= 2147483647
+        and nn
+        and experts == (14 if kimi else 6)
+        and limit * max(hidden, 2 * width) <= 2147483647
         and scratch.storage.numel() >= 2 * limit
         and state.peer_views is not None
         and state.peer_views[0] == (((1 + k) * tokens, hidden), x.dtype)
@@ -523,11 +523,22 @@ def prepare(
         packed_prob = torch.empty(limit, dtype=torch.float32, device=x.device)
         tiles = torch.empty(limit // 256, **kwargs)
         _unpack[(limit // 256,)](
-            scratch.peers[rank], offsets, sizes, route, packed_prob, None, tiles, experts, 16, gate
+            scratch.peers[rank],
+            offsets,
+            sizes,
+            route,
+            packed_prob,
+            None,
+            tiles,
+            experts,
+            triton.next_power_of_2(experts),
+            gate,
         )
         plan = TrainingRoute(group, tokens, tokens, k, False, False, fused_mx=True, nn=True)
         try:
-            queued = queue_forward(x, plan, peers, route, tiles, offsets, packed_prob, cached, gate)
+            queued = queue_forward(
+                x, plan, peers, route, tiles, offsets, packed_prob, cached, gate, width
+            )
         finally:
             scratch.done.record(stream)
             state.done.record(stream)
