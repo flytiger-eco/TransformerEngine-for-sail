@@ -34,6 +34,8 @@ def _assert_bytes(actual, expected):
         ([0] * 32 + [128, 256], 256, True),
         ([128, 896], 5120, False),
         ([128, 0, 3968], 5120, True),
+        # Search across more than a warp of experts on the large dual-output path.
+        ([0, 128, 0, 384] * 16, 3072, False),
     ],
 )
 def test_group_quantize_bytes(monkeypatch, row, col, swizzled, sizes, k, precompute):
@@ -81,14 +83,15 @@ def test_group_quantize_uniform(monkeypatch):
     _assert_bytes(tex.group_quantize(x, q, 4, None), ref)
 
 
-def test_group_quantize_graph_replay(monkeypatch):
+@pytest.mark.parametrize("block,cols", [(128, 512), (1024, 3584)])
+def test_group_quantize_graph_replay(monkeypatch, block, cols):
     """Replay with changing active rows, empty experts and device-side weight caching."""
     q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
     q.optimize_for_gemm = True
     monkeypatch.setenv(_SWITCH, "1")
     with torch.cuda.stream(torch.cuda.Stream()):
-        x = torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16)
-        dims = torch.tensor([256, 0, 768], device="cuda", dtype=torch.int64)
+        x = torch.randn(8 * block, cols, device="cuda", dtype=torch.bfloat16)
+        dims = torch.tensor([2 * block, 0, 6 * block], device="cuda", dtype=torch.int64)
         noop = torch.zeros(1, device="cuda")
         tex.group_quantize(x, q, 3, dims, None, None, noop)
         graph = torch.cuda.CUDAGraph()
@@ -96,7 +99,8 @@ def test_group_quantize_graph_replay(monkeypatch):
             out = tex.group_quantize(x, q, 3, dims, None, None, noop)
 
         monkeypatch.setenv(_SWITCH, "0")
-        for sizes in ([256, 0, 768], [0, 128, 256], [0, 0, 0], [128, 640, 256]):
+        for counts in ([2, 0, 6], [0, 1, 2], [0, 0, 0], [1, 5, 2]):
+            sizes = [n * block for n in counts]
             dims.copy_(torch.tensor(sizes, device="cuda", dtype=torch.int64))
             for name in _FIELDS:
                 getattr(out, name).fill_(37)

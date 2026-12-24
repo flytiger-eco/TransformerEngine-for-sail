@@ -1,6 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // See LICENSE for license information.
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -10,6 +11,7 @@
 #include "../../common.h"
 #include "../../rtc/mega_moe.h"
 #include "../../util/cuda_runtime.h"
+#include "../../util/ptx.cuh"
 #include "../../util/system.h"
 #include "v900_quantize.h"
 
@@ -139,6 +141,230 @@ __device__ __forceinline__ void store_panel(Byte* dst, Byte* scales, int by, int
   }
 }
 
+__device__ __forceinline__ void transpose_panel(int64_t count, int groups, int y0, int rows,
+                                                int& first, int& height) {
+  const int lane = threadIdx.x % 32;
+  if (groups == 1) {
+    if (__shfl_sync(0xffffffff, count, 0) != rows || rows % 128) asm volatile("trap;");
+  } else {
+    // Each expert starts a fresh set of scale panels. Find this warp's
+    // expert on device. Repeated boundaries are valid for empty experts.
+    if (__any_sync(0xffffffff, count < 0 || count > rows || count % 128)) {
+      asm volatile("trap;");
+      return;
+    }
+    unsigned end = count;
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+      unsigned prev = __shfl_up_sync(0xffffffff, end, d);
+      if (lane >= d) end += prev;
+    }
+    if (__shfl_sync(0xffffffff, end, 31) != rows) {
+      asm volatile("trap;");
+      return;
+    }
+    const int g = __ffs(__ballot_sync(0xffffffff, y0 < end)) - 1;
+    height = __shfl_sync(0xffffffff, int(count), g);
+    first = __shfl_sync(0xffffffff, end, g) - height;
+  }
+}
+
+// Both load paths own a 32x32 square per warp. The caller places the
+// four packed vectors from each lane in the layout used for its stores.
+template <Output Mode, bool weights, typename Store>
+__device__ __forceinline__ void quantize_warp(const uint4 (&in)[4], const uint4 (&mag)[4], int lane,
+                                              unsigned& er, unsigned& ec, Store store) {
+  constexpr bool write_row = Mode != Output::kColumn;
+  constexpr bool write_col = Mode != Output::kRow;
+  unsigned inv_row = 0, inv_col = 0;
+  if constexpr (write_row) {
+    unsigned ar[4];
+    // Reduce-scatter four local row maxima over the four adjacent lanes.
+    // Lane t owns row t. Each row needs just one exponent calculation.
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const uint4 m4 = mag[i];
+      ar[i] = amax2(amax2(m4.x, m4.y), amax2(m4.z, m4.w));
+    }
+    er = reduce_pair<2>(reduce_pair<1>(ar[0], ar[1], lane), reduce_pair<1>(ar[2], ar[3], lane),
+                        lane);
+    er = amax2(er, __byte_perm(er, er, 0x1032));
+    er = exponents(er, inv_row);
+  }
+
+  unsigned invs[4];
+  if constexpr (write_col) {
+    unsigned ac[4];
+    // For columns, lane bits 3 and 4 select one pair, bit 2 selects the
+    // scale byte to write. Both lanes need the pair for conversion.
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      unsigned a = reinterpret_cast<const unsigned*>(&mag[0])[j];
+#pragma unroll
+      for (int i = 1; i < 4; i++) {
+        a = amax2(a, reinterpret_cast<const unsigned*>(&mag[i])[j]);
+      }
+      ac[j] = a;
+    }
+    ec = reduce_pair<16>(reduce_pair<8>(ac[0], ac[1], lane), reduce_pair<8>(ac[2], ac[3], lane),
+                         lane);
+    ec = amax2(ec, __shfl_xor_sync(0xffffffff, ec, 4));
+    ec = exponents(ec, inv_col);
+
+    // Keep the low three lane bits and select each group of eight by immediate.
+    asm("shfl.sync.idx.b32 %0, %1, 0, 0x071f, 0xffffffff;" : "=r"(invs[0]) : "r"(inv_col));
+    asm("shfl.sync.idx.b32 %0, %1, 8, 0x071f, 0xffffffff;" : "=r"(invs[1]) : "r"(inv_col));
+    asm("shfl.sync.idx.b32 %0, %1, 16, 0x071f, 0xffffffff;" : "=r"(invs[2]) : "r"(inv_col));
+    asm("shfl.sync.idx.b32 %0, %1, 24, 0x071f, 0xffffffff;" : "=r"(invs[3]) : "r"(inv_col));
+  }
+
+  // Convert each live BF16 pair once per requested direction.
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    float f = 0;
+    if constexpr (write_row) f = __uint_as_float(__shfl_sync(0xffffffff, inv_row, i, 4) << 16);
+    uint2 packed = {}, column = {};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const unsigned v = reinterpret_cast<const unsigned*>(&in[i])[j];
+      if constexpr (write_row) {
+        reinterpret_cast<unsigned*>(&packed)[j / 2] |= convert<weights>(v, f, f) << (16 * (j % 2));
+      }
+      if constexpr (write_col) {
+        const float s0 = __uint_as_float(invs[j] << 16);
+        const float s1 = __uint_as_float(invs[j] & 0xffff0000u);
+        reinterpret_cast<unsigned*>(&column)[j / 2] |= convert<weights>(v, s0, s1)
+                                                       << (16 * (j % 2));
+      }
+    }
+    store(i, packed, column);
+  }
+}
+
+// Each CTA spans one 128-column scale panel. It issues the second 8 KiB load
+// before consuming the first, sharing the expert lookup and both output buffers.
+template <Output Mode>
+__global__ void __launch_bounds__(128)
+    v900_stream_mxfp8(const __grid_constant__ CUtensorMap map, const int64_t* splits,
+                      const int64_t* offsets, const float* noop, int groups, int rows, int cols,
+                      Byte* __restrict__ row, Byte* __restrict__ col, Byte* __restrict__ sr,
+                      Byte* __restrict__ sc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  static_assert(Mode == Output::kBoth || Mode == Output::kTranspose);
+  constexpr bool transpose = Mode == Output::kTranspose;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int tx = blockIdx.x * 2, by = blockIdx.y;
+  const int y = by * 64;
+  if constexpr (!transpose) {
+    // Both decisions are uniform across the CTA and must be read on each replay.
+    if (noop && *noop == 1.0f) return;
+    if (y * cols >= offsets[groups]) return;
+  }
+
+  __shared__ __align__(1024) uint4 stages[2][64][8];
+  __shared__ uint64_t ready[2];
+  __shared__ int2 expert;
+  __shared__ __align__(16) uint2 data_r[4][16][2][4];
+  union alignas(16) Columns {
+    uint2 original[4][16][2][4];
+    uint2 stripe[8][2][4][4][2];
+  };
+  __shared__ Columns data_c;
+  __shared__ __align__(16) Byte rs[32][4], cs[32][4];
+
+  // Only the issuing lane uses each barrier. Each slot is filled once.
+  auto issue = [&](int s) {
+    ptx::mbarrier_init(&ready[s], 1);
+    ptx::fence_proxy_async_shared_cta();
+    ptx::mbarrier_arrive_expect_tx(&ready[s], sizeof(stages[s]));
+    ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(reinterpret_cast<uint64_t*>(stages[s]),
+                                                      reinterpret_cast<const uint64_t*>(&map),
+                                                      (tx + s) * 64, y, &ready[s]);
+  };
+  if (threadIdx.x == 0) {
+    issue(0);
+    issue(1);
+  }
+
+  // A 64-row band cannot cross a 128-aligned expert boundary.
+  if (warp == 1) {
+    int first = 0, height = rows;
+    if constexpr (transpose) {
+      transpose_panel(lane < groups ? splits[lane] : 0, groups, y, rows, first, height);
+    } else {
+      grouped_panel(offsets, splits, groups, y, rows, cols, first, height);
+    }
+    if (lane == 0) expert = make_int2(first, height);
+  }
+
+#pragma unroll 1
+  for (int t = 0; t < 2; ++t) {
+    const int bx = tx + t;
+    if (threadIdx.x == 0) {
+      ptx::mbarrier_wait_parity(&ready[t], 0);
+      ptx::mbarrier_invalid(&ready[t]);
+    }
+    // Publish the current input and finish reading the previous output.
+    __syncthreads();
+    const int first = expert.x, height = expert.y;
+    uint4 in[4], mag[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint4 v = stages[t][warp / 2 * 32 + lane / 4 + i * 8][warp % 2 * 4 + lane % 4];
+      in[i] = v;
+      mag[i] = make_uint4(magnitude(v.x), magnitude(v.y), magnitude(v.z), magnitude(v.w));
+    }
+    unsigned er, ec;
+    quantize_warp<Mode, false>(in, mag, lane, er, ec, [&](int i, uint2 r, uint2 c) {
+      data_r[i][warp / 2 * 8 + lane / 4][warp % 2][lane % 4] = r;
+      if constexpr (transpose) {
+        // Pair rows r and r+4 into 16 bytes. Each half warp supplies one matrix.
+        data_c
+            .stripe[warp % 2 * 4 + lane % 4][i % 2][warp / 2 * 2 + i / 2][lane / 4 % 4][lane / 16] =
+            c;
+      } else {
+        data_c.original[i][warp / 2 * 8 + lane / 4][warp % 2][lane % 4] = c;
+      }
+    });
+
+    // Undo the 8-row spacing of the four source vectors in each lane.
+    rs[lane / 4 + lane % 4 * 8][warp] = ((er + 64u) >> 7) - 8;
+    cs[lane % 4 * 8 + lane / 4][warp % 2 * 2 + warp / 2] =
+        ((ec + 0x00400040u) >> (7 + (lane & 4) * 4)) - 8;
+    __syncthreads();
+    if (warp == 0) {
+      const int pr = (by / 2 * (cols / 128) + bx / 2) * 512;
+      const int pc = first * (cols / 32) + (bx / 2 * (height / 128) + (y - first) / 128) * 512;
+      store_panel<64, 64>(sr + pr + lane * 16, rs[lane], by, bx);
+      store_panel<64, 64>(sc + pc + lane * 16, cs[lane], bx, by);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int m = y + i * 32 + lane / 4 + warp * 8;
+      const int dst = m * cols + bx * 64 + lane % 4 * 16;
+      *reinterpret_cast<uint4*>(row + dst) =
+          *reinterpret_cast<uint4*>(&data_r[warp][i * 8 + lane / 4][lane / 2 % 2][lane % 2 * 2]);
+      if constexpr (transpose) {
+        const int x8 = warp * 2 + i;
+        const unsigned a =
+            __cvta_generic_to_shared(&data_c.stripe[x8][lane / 16][lane / 4 % 4][lane % 4][0]);
+        uint4 z;
+        asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
+                     : "r"(a)
+                     : "memory");
+        const int out =
+            first * cols + (bx * 64 + x8 * 8 + lane / 4) * height + (y - first) + lane % 4 * 16;
+        *reinterpret_cast<uint4*>(col + out) = z;
+      } else {
+        *reinterpret_cast<uint4*>(col + dst) = *reinterpret_cast<uint4*>(
+            &data_c.original[warp][i * 8 + lane / 4][lane / 2 % 2][lane % 2 * 2]);
+      }
+    }
+  }
+#endif
+}
+
 // Four source rows by eight columns per lane. One warp owns a complete
 // 32x32 square, so neither scale reduction crosses a warp boundary.
 template <int TileRows, int TileCols, Output Mode, typename Input>
@@ -205,28 +431,8 @@ __global__ void __launch_bounds__(TileRows* TileCols / 32)
     if (splits && ((write_col && swizzled) || (blockIdx.x == 0 && warp == 0))) {
       grouped_panel(src.offsets, splits, groups, y0, rows, cols, first, height);
     }
-  } else if (splits && groups == 1) {
-    if (__shfl_sync(0xffffffff, count, 0) != rows || rows % 128) asm volatile("trap;");
   } else if (splits) {
-    // Each expert starts a fresh set of scale panels. Find this warp's
-    // expert on device. Repeated boundaries are valid for empty experts.
-    if (__any_sync(0xffffffff, count < 0 || count > rows || count % 128)) {
-      asm volatile("trap;");
-      return;
-    }
-    unsigned end = count;
-#pragma unroll
-    for (int d = 1; d < 32; d *= 2) {
-      unsigned prev = __shfl_up_sync(0xffffffff, end, d);
-      if (lane >= d) end += prev;
-    }
-    if (__shfl_sync(0xffffffff, end, 31) != rows) {
-      asm volatile("trap;");
-      return;
-    }
-    const int g = __ffs(__ballot_sync(0xffffffff, y0 < end)) - 1;
-    height = __shfl_sync(0xffffffff, int(count), g);
-    first = __shfl_sync(0xffffffff, end, g) - height;
+    transpose_panel(count, groups, y0, rows, first, height);
   }
   // Each expert begins on a 128-row boundary. A CTA covers a full
   // 128x4 GEMM scale panel, a half panel or a quarter panel.
@@ -237,74 +443,19 @@ __global__ void __launch_bounds__(TileRows* TileCols / 32)
                                    (blockIdx.y * TileRows - first) / 128) *
                                       512;
 
-  unsigned er = 0, ec = 0, inv_row = 0, inv_col = 0;
+  unsigned er = 0, ec = 0;
   __shared__ __align__(16) uint2 rows_buf[4][TileRows / 4][kWarpCols][4];
   __shared__ __align__(16) uint2 cols_buf[4][TileRows / 4][kWarpCols][4];
   __shared__ __align__(16) Byte rs[32][kWarps], cs[32][kWarps];
 
-  if constexpr (write_row) {
-    unsigned ar[4];
-    // Reduce-scatter four local row maxima over the four adjacent lanes.
-    // Lane t owns row t. Each row needs just one exponent calculation.
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      const uint4 m4 = mag[i];
-      ar[i] = amax2(amax2(m4.x, m4.y), amax2(m4.z, m4.w));
-    }
-    er = reduce_pair<2>(reduce_pair<1>(ar[0], ar[1], lane), reduce_pair<1>(ar[2], ar[3], lane),
-                        lane);
-    er = amax2(er, __byte_perm(er, er, 0x1032));
-    er = exponents(er, inv_row);
-  }
-
-  unsigned invs[4];
-  if constexpr (write_col) {
-    unsigned ac[4];
-    // For columns, lane bits 3 and 4 select one pair, bit 2 selects the
-    // scale byte to write. Both lanes need the pair for conversion.
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      unsigned a = reinterpret_cast<unsigned*>(&mag[0])[j];
-#pragma unroll
-      for (int i = 1; i < 4; i++) {
-        a = amax2(a, reinterpret_cast<unsigned*>(&mag[i])[j]);
-      }
-      ac[j] = a;
-    }
-    ec = reduce_pair<16>(reduce_pair<8>(ac[0], ac[1], lane), reduce_pair<8>(ac[2], ac[3], lane),
-                         lane);
-    ec = amax2(ec, __shfl_xor_sync(0xffffffff, ec, 4));
-    ec = exponents(ec, inv_col);
-
-#pragma unroll
-    for (int j = 0; j < 4; j++) invs[j] = __shfl_sync(0xffffffff, inv_col, (lane % 8) + j * 8);
-  }
-
-  // Convert each live BF16 pair once per requested direction.
   uint2 result[4] = {};
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    float f = 0;
-    if constexpr (write_row) f = __uint_as_float(__shfl_sync(0xffffffff, inv_row, i, 4) << 16);
-    uint2 packed = {};
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const unsigned v = reinterpret_cast<unsigned*>(&in[i])[j];
-      if constexpr (write_row) {
-        reinterpret_cast<unsigned*>(&packed)[j / 2] |= convert<weights>(v, f, f) << (16 * (j % 2));
-      }
-      if constexpr (write_col) {
-        const float s0 = __uint_as_float(invs[j] << 16);
-        const float s1 = __uint_as_float(invs[j] & 0xffff0000u);
-        reinterpret_cast<unsigned*>(&result[i])[j / 2] |= convert<weights>(v, s0, s1)
-                                                          << (16 * (j % 2));
-      }
-    }
+  quantize_warp<Mode, weights>(in, mag, lane, er, ec, [&](int i, uint2 packed, uint2 column) {
     const int stripe = (warp / kWarpCols) * 8 + lane / 4;
     const int slot = (warp % kWarpCols) ^ (TileCols == 64 ? 0 : lane / 4 % 4);
     if constexpr (write_row) rows_buf[i][stripe][slot][lane % 4] = packed;
-    if constexpr (write_col && !transpose) cols_buf[i][stripe][slot][lane % 4] = result[i];
-  }
+    if constexpr (write_col && !transpose) cols_buf[i][stripe][slot][lane % 4] = column;
+    if constexpr (transpose) result[i] = column;
+  });
 
   if constexpr (write_row) rs[lane][warp] = ((er + 64u) >> 7) - 8;
   if constexpr (write_col) {
@@ -406,10 +557,34 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
   // On V900P the smaller CTA avoids a long last wave for small grids.
   using Small = std::integral_constant<int, 64>;
   using Large = std::integral_constant<int, 128>;
+  constexpr int kLarge = 20 * 1024 * 1024;
   const auto total = int64_t{rows} * cols * batches;
+  // Use TMA for contiguous activations with explicit splits and both outputs.
+  // This grid uses a 64-row tile, so check its y extent independently.
+  if constexpr (Mode == Output::kBoth ||
+                (Mode == Output::kTranspose && !std::is_same_v<Input, WeightList>)) {
+    GroupedInput input;
+    if constexpr (Mode == Output::kBoth) {
+      input = src;
+    } else {
+      input = {src, nullptr, nullptr, true};
+    }
+    if (splits && input.swizzled && row_stride == cols && rows % 128 == 0 && cols % 128 == 0 &&
+        total >= kLarge && rows / 64 <= 65535 &&
+        reinterpret_cast<uintptr_t>(input.data) % 16 == 0) {
+      CUtensorMap map{};
+      SimpleTensor tensor(const_cast<unsigned short*>(input.data), {}, DType::kBFloat16);
+      create_2D_tensor_map(map, tensor, rows, cols, 64, 64, cols, 0, 16);
+      v900_stream_mxfp8<Mode><<<dim3(cols / 128, rows / 64), 128, 0, stream>>>(
+          map, splits, input.offsets, input.noop, groups, rows, cols, static_cast<Byte*>(row),
+          static_cast<Byte*>(col), static_cast<Byte*>(sr), static_cast<Byte*>(sc));
+      NVTE_CHECK_CUDA(cudaGetLastError());
+      return;
+    }
+  }
   if (total < 5 * 1024 * 1024)
     launch(Small{}, Small{});
-  else if (total < 20 * 1024 * 1024)
+  else if (total < kLarge)
     launch(Small{}, Large{});
   else
     launch(Large{}, Large{});

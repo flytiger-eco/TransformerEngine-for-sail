@@ -142,9 +142,10 @@ def ep8_group():
         ([128], 128),
         ([0, 128, 0, 384, 256, 0], 512),
         ([128, 0] * 16, 256),
-        # Exactly 5 and 20 Mi elements exercise the two larger V900 tiles.
+        # Exercise the dispatch boundaries at 5 and 20 Mi elements.
         ([128, 0, 896], 5120),
         ([384, 0, 3712], 5120),
+        ([0, 128, 0, 384, 1536, 2048, 4096, 0], 3584),
     ],
 )
 def test_expert_quantize_transpose(heights, cols, monkeypatch):
