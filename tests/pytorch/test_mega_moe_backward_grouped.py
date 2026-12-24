@@ -442,8 +442,70 @@ def test_k3_staged_dgrad2_pull(tokens):
         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("block", [1024, 4096])
-def test_k3_situ_activation_and_gradients(block):
+@pytest.mark.parametrize("world,topk", [(16, 4), (32, 8), (16, 16), (32, 16)])
+def test_k3_multinode_last_peer(world, topk):
+    """Read only the last peer and scatter back to its last slot on a single device."""
+    from transformer_engine.pytorch._mega_moe_train import _combine
+
+    torch.manual_seed(73)
+    tokens, hidden, width = 256, 3584, 3072
+    remote = torch.zeros(((1 + topk) * tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    remote[:tokens].normal_()
+    peers = [torch.zeros_like(remote)] * (world - 1) + [remote]
+    route = torch.arange(tokens, device="cuda") * topk + topk - 1 + ((world - 1) << 32)
+    experts = torch.tensor([13], dtype=torch.int32, device="cuda")
+    weights = [remote.new_empty((hidden, width)).normal_(std=width**-0.5)] * 14
+    args = (route, experts, peers, world - 1, tokens)
+    packed = torch.empty_like(remote[:tokens])
+    dh = tex._mega_moe_train_linear(packed, weights, *args, True, False, topk=topk)
+    torch.testing.assert_close(packed, remote[:tokens], atol=0, rtol=0)
+    out = tex._mega_moe_train_linear(dh, weights, *args, False, True, topk=topk)
+    slots = remote[tokens:].view(tokens, topk, hidden)
+    torch.testing.assert_close(slots[:, -1], out, atol=0, rtol=0)
+    assert not slots[:, :-1].count_nonzero()
+    assert not peers[0].count_nonzero()
+    if topk in (4, 8):
+        slots.normal_()
+        expected = sum(s.float() for s in slots.unbind(1)).bfloat16()
+        torch.testing.assert_close(_combine(slots, True), expected, atol=0, rtol=0)
+        assert _combine(slots[:0], True).shape == (0, hidden)
+
+
+@pytest.mark.parametrize("world", [16, 32])
+def test_k3_multinode_collective_flags(world):
+    """Distinguish activation, clamp and backward schedule mismatches on the last rank."""
+    from transformer_engine.pytorch._mega_moe_train_route import (
+        _bases,
+        _clamp_bits,
+        _expert_capacity,
+    )
+
+    bins = 1 << (world * _expert_capacity(world) - 1).bit_length()
+    reports = torch.zeros((world, bins + 9), dtype=torch.int32, device="cuda")
+    reports[:, : world * 14] = 1
+    reports[:, bins + 2 : -1] = reports.new_tensor(
+        [14, 3584, 3072, 8192 * 64 // world, world // 4, 63]
+    )
+    bases = reports.new_empty(world * 14)
+    offsets = reports.new_empty(15)
+    sizes = reports.new_empty(28)
+    summary = reports.new_empty(world + 4)
+    for flag, status in ((0, 0), (16, 7), (32, 9), (8, 6), (4, 4), (2, 5), (1, 1)):
+        reports[-1, -2] = 63 ^ flag
+        _bases[(world,)](reports, bases, offsets, sizes, summary, world - 1, 14, 16, world, bins)
+        assert summary[world].item() == status
+        assert sizes[:14].tolist() == [world] * 14
+        assert offsets[-1].item() == 14 * 256
+
+    # A plain SwiGLU call uses the last header word for the FP32 clamp.
+    reports[:, -2] = 7
+    reports[-1, -1] = _clamp_bits(1.0)
+    _bases[(world,)](reports, bases, offsets, sizes, summary, world - 1, 14, 16, world, bins)
+    assert summary[world].item() == 8
+
+
+@pytest.mark.parametrize("block,tuned", [(1024, False), (4096, False), (1024, True)])
+def test_k3_situ_activation_and_gradients(block, tuned):
     """Check both the fused and DeepEP reductions, including saturated and zero-weight rows."""
     from transformer_engine.pytorch._mega_moe_train import _activation_grad, _save_activation
 
@@ -460,7 +522,17 @@ def test_k3_situ_activation_and_gradients(block):
     dz, dp = torch.empty_like(z), torch.empty_like(prob)
     _save_activation(z, prob, raw, y, situ=True)
     _activation_grad[(rows,)](
-        dy, z, prob, raw if block == 4096 else None, dz, dp, width, block, SITU=True
+        dy,
+        z,
+        prob,
+        raw if block == 4096 else None,
+        dz,
+        dp,
+        width,
+        block,
+        SITU=True,
+        TUNED_K3=tuned,
+        num_warps=8 if tuned else 4,
     )
 
     g, u = z.requires_grad_().float().chunk(2, dim=-1)

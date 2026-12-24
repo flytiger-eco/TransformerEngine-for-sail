@@ -10,7 +10,7 @@ struct MegaMoEGradArgs;
 
 struct MegaMoETrainArgs {
   static constexpr int kMaxExperts = 112;
-  static constexpr int kMaxPeers = 16;
+  static constexpr int kMaxPeers = 32;
   static constexpr int kDgradSuffix = 110;
   static constexpr int kDgradProducers = 9;
   static constexpr int kDgradWorkers = 39;
@@ -29,6 +29,7 @@ struct MegaMoETrainArgs {
   void *y;            // FC1 activation only: BF16 activation scaled by prob.
   int tiles, k, n, rank, capacity, topk, mask_padding, situ;
   float clamp_value;  // Positive for clamped SwiGLU, zero for the standard epilogue.
+  int tuned_k3;       // Opt-in FC1 and dgrad2 schedule for multi-node SiTU training.
 };
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.

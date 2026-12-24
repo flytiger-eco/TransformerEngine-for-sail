@@ -311,7 +311,7 @@ def _run_mega_moe(
             state = _workspace(ep_group)
             bf16, grad = dtype == torch.bfloat16, torch.is_grad_enabled()
             if (
-                ep_group.size() in (8, 16)
+                ep_group.size() in (8, 16, 32)
                 and _peer_supported(ep_group, x.device)
                 and state.training_supported
             ):
@@ -382,7 +382,7 @@ def _run_mega_moe(
             x, expert_ids, routing_weights, group, clamp_value, *fc1_weights, *fc2_weights
         )
     if situ:
-        raise NotImplementedError("SiTU-GLU requires the Kimi K3 EP8 training path")
+        raise NotImplementedError("SiTU-GLU requires the Kimi K3 fused training path")
     return forward(
         x,
         expert_ids,
@@ -417,8 +417,12 @@ def bf16_mega_moe(
     activation="situglu" to compute (4*tanh(gate/4)*sigmoid(gate)) * (25*tanh(up/25))
     on the BF16 projections. Both activations support the K3 shape (112 experts per
     rank, H=3584, I=3072, K=16) in eager fused EP8 training with aligned weights
-    and at least 2048 tokens on one rank. SiTU-GLU requires this path and raises
-    NotImplementedError if it is unavailable.
+    and at least 2048 tokens on one rank. With the same alignment, widths and
+    minimum token count, SiTU-GLU also supports 14 local experts on EP16
+    (K=4 or 16) and EP32 (K=8 or 16). Set NVTE_MOE_EP16_FUSED=1 or
+    NVTE_MOE_EP32_FUSED=1 on all ranks of the corresponding group. Both
+    require cross-host CUDA symmetric memory. SiTU-GLU raises NotImplementedError
+    when fused training is unavailable.
 
     For SwiGLU, an optional positive FP32 clamp_value L applies min(gate, L)
     and clamp(up, -L, L) before activation. Use the same limit on all ranks.

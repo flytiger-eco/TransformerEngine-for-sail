@@ -2,7 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""Intra-node MegaMoE dispatch and combine through symmetric PPU memory."""
+"""MegaMoE dispatch and combine through symmetric PPU memory."""
 
 import socket
 import os
@@ -128,12 +128,12 @@ def _peer_supported(group, device):
                 )
                 and symm.get_backend(device) == "CUDA"
             )
-            if group.size() == 16:
+            if group.size() in (16, 32):
                 # Device ordinals enumerate local devices only. On a fabric, symmetric-memory
                 # rendezvous imports the peers' allocation handles across hosts.
                 enabled = (
                     supported
-                    and os.getenv("NVTE_MOE_EP16_FUSED", "0") == "1"
+                    and os.getenv(f"NVTE_MOE_EP{group.size()}_FUSED", "0") == "1"
                     and find_spec("triton") is not None
                     and tex.mega_moe_fused_available()
                 )
@@ -203,7 +203,7 @@ def peer_forward(x, ids, probs, fc1, fc2, ep_group_name, mode=0):
     if not ep_group_name:
         return None
     group = dist.distributed_c10d._resolve_process_group(ep_group_name)
-    if group.size() in (1, 16) or not x.is_cuda:
+    if group.size() in (1, 16, 32) or not x.is_cuda:
         return None
     with torch.cuda.device(x.device):
         if not _peer_supported(group, x.device):
