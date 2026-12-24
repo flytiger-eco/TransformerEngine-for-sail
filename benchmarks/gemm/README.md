@@ -105,7 +105,7 @@ python -m pytest -q tests/pytorch/test_v900_dense_gemm.py
 
 ### Fused MXFP8 operand preparation on V900
 
-For eligible BF16 training operands, `v900_quantize_mxfp8` reads a 32 × 32
+For eligible BF16 training operands, MegaMoE processes a 32 × 32
 tile per warp. It computes independent 32-value scales for both axes and
 writes E4M3 data, the quantized transpose and their RTC scale panels in one
 launch. Each expert has its own transpose and scale boundaries. Backward
@@ -136,12 +136,19 @@ This path also handles more than 32 groups. It requires 16-byte aligned
 buffers and 32-bit element indices. Other dtypes, varying widths and casts
 fused with an activation or bias reduction keep the generic dispatch.
 
+Both paths can use `v900_stream_mxfp8` for contiguous, 128-aligned inputs
+with at least 20 × 1024² elements. It requires explicit expert sizes, both
+outputs and GEMM-swizzled scales. A block prefetches two adjacent 64 × 64
+BF16 tiles and looks up the expert once. The MegaMoE path uses `ldmatrix`
+to transpose the columnwise data in shared memory.
+
 Compare paired CUDA graph replays using the same inputs. The default timing
 includes computing the offsets from the expert sizes. Use
 `--precompute-offsets` for the cast alone or `--plain` for unswizzled scales.
 
 ```bash
 python benchmarks/benchmark_v900_group_quantize.py
+python benchmarks/benchmark_v900_group_quantize.py --rows 132608 --cols 3584 3072 --groups 14 --modes both
 python benchmarks/benchmark_v900_group_quantize.py --groups 6 --ragged --cols 2304 4608 5120
 python -m pytest -q tests/pytorch/test_v900_group_quantize.py
 ```
