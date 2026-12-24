@@ -16,7 +16,9 @@ import triton.language as tl
 from ._mega_moe_peer import _workspace
 
 
-_MAX_LOCAL_EXPERTS = 48
+# Every rank uses the same gather length, including fallback participants.
+def _max_experts(world):
+    return 112 if world == 8 else 48
 
 
 @triton.jit
@@ -119,18 +121,20 @@ def _bases(
         status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
+        kimi = flags & 16
+        status = tl.where(tl.min(kimi, 0) != tl.max(kimi, 0), 6, status)
         status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
         status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
         tl.store(report + WORLD, status)
         tl.store(report + WORLD + 1, cap)
         tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 8) + (BINS + 1)))
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
-        # All peers must use the same source representation, even if a
+        # All peers must agree on the fused MXFP8 kernel, even if a
         # single rank has an unsupported layout or disabled the fast path.
-        mode = (flags >> 3) & 3
-        tl.store(
-            report + WORLD + 4, tl.where(tl.min(mode, 0) == tl.max(mode, 0), tl.min(mode, 0), 0)
-        )
+        mode = (flags >> 3) & 1
+        agreed = tl.where(tl.min(mode, 0) == tl.max(mode, 0), tl.min(mode, 0), 0)
+        agreed = tl.where(tl.min(tokens, 0) == cap, agreed, 0)
+        tl.store(report + WORLD + 4, agreed)
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
         # padding has zero input and adds no contributions to either weight gradient.
@@ -307,21 +311,13 @@ class TrainingRoute:
     topk: int
     dropped: bool
     any_dropped: bool
-    two_stage: int = 0  # 0 regular, 1 BF16 X, 2 source MXFP8 X and dY
+    fused_mx: bool = False
 
 
-def stage_source(local, source, cap, topk, dropped, *, two_stage=False):
+def stage_source(local, source, cap, topk, dropped):
+    """Publish BF16 values in token order. Keep the return slots disjoint."""
     tokens, hidden = source.shape
-    if two_stage == 2:
-        from ._mega_moe_mx_rtc import launch
-
-        launch("mx_source_x", input=source, data=local, cap=cap, grid=128)
-    elif two_stage:
-        from ._mega_moe_mx_rtc import stage_source as pack_source
-
-        pack_source(local[:tokens], source)
-    else:
-        local[:tokens].copy_(source)
+    local[:tokens].copy_(source)
     slots = local[cap : cap + tokens * topk].view(tokens, topk, hidden)
     if dropped:
         slots.zero_()
@@ -337,7 +333,7 @@ def _gather_headers(header, group):
 def agree_fallback_mode(x, group, bf16, grad):
     """Match the training histogram gather without accessing routes in non-training modes."""
     flags = (int(bf16) << 2) | (int(grad) << 1)
-    bins = triton.next_power_of_2(group.size() * _MAX_LOCAL_EXPERTS)
+    bins = triton.next_power_of_2(group.size() * _max_experts(group.size()))
     header = torch.full((bins + 8,), flags, dtype=torch.int32, device=x.device)
     modes = _gather_headers(header, group)[:, -1].tolist()
     if any(bool(m & 4) != bf16 for m in modes):
@@ -346,20 +342,20 @@ def agree_fallback_mode(x, group, bf16, grad):
         raise ValueError("Expert-parallel grad mode must match on every rank")
 
 
-def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
+def prepare(x, ids, probs, experts, width, aligned, group, *, fused_mx=False, kimi=False):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
-    bins = triton.next_power_of_2(world * _MAX_LOCAL_EXPERTS)
+    bins = triton.next_power_of_2(world * _max_experts(world))
     tokens, k = ids.shape
     hidden = x.size(1)
     slots = ids.numel()
     eligible = (
-        k in (6, 8)
+        (k in (6, 8) or (fused_mx and k == 16))
         and 0 < width <= 16384
         and width % 256 == 0
         and hidden > 0
         and hidden % 256 == 0
-        and 0 < experts <= _MAX_LOCAL_EXPERTS
+        and 0 < experts <= (_max_experts(world) if fused_mx else 48)
         and aligned
         and slots + experts * 256 < 2**31
     )
@@ -390,8 +386,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         width,
         tokens,
         k,
-        # Two-stage MXFP8, BF16, grad enabled, local route eligibility.
-        (int(two_stage) << 3) | 4 | 2 | int(eligible),
+        # K3 activation, fused MXFP8, BF16 input, grad mode and local route eligibility.
+        (int(kimi) << 4) | (int(fused_mx) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -402,7 +398,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
     reports = _gather_headers(header, group)
     rank = group.rank()
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
-    e = min(experts, _MAX_LOCAL_EXPERTS)
+    e = min(experts, _max_experts(world))
     bases = torch.empty(world * e, **kwargs)
     offsets = torch.empty(e + 1, **kwargs)
     sizes = torch.empty(2 * e, **kwargs)
@@ -412,6 +408,8 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
     )
     host = summary.cpu().tolist()
     status, cap, dropped, any_dropped, agreed = host[world:]
+    if status == 6:
+        raise ValueError("Expert-parallel activation must match on every rank")
     if status == 4:
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if status == 5:
@@ -422,9 +420,10 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         raise ValueError("Expert-parallel input width and expert count must match on every rank")
     if status:
         return None
-    # Empty owners cannot launch a cooperative GEMM. Fall back collectively
-    # before staging X, including on ranks which have nonempty local routes.
-    two_stage = agreed if min(host[:world]) > 0 else 0
+    # Signed row offsets in the activation and transpose tiles.
+    if agreed and max(host[:world]) * max(hidden, width * 2) > 2147483647:
+        return None
+    fused_mx = bool(agreed)
     rows = host[rank]
     # For at most two dgrad2 output-column tiles, routing overhead is small
     # relative to repeated peer reads. The gathered width is identical on all ranks.
@@ -437,7 +436,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         # Both workspace completion events are queued before this cross-rank barrier.
         # It protects the previous generation's local reads of routes and output slots.
         scratch.handle.barrier(channel=0)
-        output_slots = stage_source(peers[rank], x, cap, k, bool(dropped), two_stage=two_stage)
+        output_slots = stage_source(peers[rank], x, cap, k, bool(dropped))
         if slots:
             _push[(blocks,)](
                 ids,
@@ -473,7 +472,15 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
-    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped), two_stage)
+    plan = TrainingRoute(
+        group,
+        cap,
+        tokens,
+        k,
+        bool(dropped),
+        bool(any_dropped),
+        fused_mx=fused_mx,
+    )
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 

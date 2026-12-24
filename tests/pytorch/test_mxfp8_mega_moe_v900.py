@@ -35,7 +35,11 @@ def _decode(x, column=False):
 
 
 @torch.no_grad()
-def _reference(x, ids, probs, w1, w2, dy, limit=None):
+def _reference(x, ids, probs, w1, w2, dy, limit=None, *, kimi=False):
+    def mm(left, right):
+        # Independent FP32 oracle. Avoid TF32 and the device GEMM backend under test.
+        return (left.cpu() @ right.cpu()).to(left.device)
+
     # Keep independent FP32 slot buffers. In wgrad, the reduction axis changes
     # and both operands have to be requantized down the token dimension.
     out = x.new_zeros((*ids.shape, x.size(1)), dtype=torch.float32)
@@ -51,26 +55,37 @@ def _reference(x, ids, probs, w1, w2, dy, limit=None):
         src = F.pad(x[rows], (0, 0, 0, pad))
         score = F.pad(probs[rows, slots], (0, pad))[:, None]
         grad = F.pad(dy[rows], (0, 0, 0, pad))
-        z = (_decode(src) @ _decode(a).T).bfloat16()
+        z = mm(_decode(src), _decode(a).T).bfloat16()
         g, u = z.float().chunk(2, dim=1)
         if limit is not None:
             live = torch.cat((g <= limit, u.abs() <= limit), 1)
             g, u = g.clamp(max=limit), u.clamp(-limit, limit)
         s = g.sigmoid()
-        act = g * s * u
+        if kimi:
+            tg, tu = (g / 4).tanh(), (u / 25).tanh()
+            gate, u = 4 * tg * s, 25 * tu
+            act = gate * u
+        else:
+            act = g * s * u
         y = (act * score).bfloat16()
-        fwd = (_decode(y) @ _decode(b).T).bfloat16()
+        fwd = mm(_decode(y), _decode(b).T).bfloat16()
         out[rows, slots] = fwd[:count].float()
-        dh = (_decode(grad) @ _decode(b, True)).bfloat16().float()
+        dh = mm(_decode(grad), _decode(b, True)).bfloat16().float()
         dp[rows, slots] = (dh * act).sum(1)[:count]
         da = dh * score
-        dz = torch.cat((da * u * s * (1 + g * (1 - s)), da * (g * s)), 1).bfloat16()
+        if kimi:
+            dz = torch.cat(
+                (da * u * (s * (1 - tg.square()) + gate * (1 - s)), da * gate * (1 - tu.square())),
+                1,
+            ).bfloat16()
+        else:
+            dz = torch.cat((da * u * s * (1 + g * (1 - s)), da * (g * s)), 1).bfloat16()
         if limit is not None:
             dz.masked_fill_(~live, 0)
-        ds = (_decode(dz) @ _decode(a, True)).bfloat16()
+        ds = mm(_decode(dz), _decode(a, True)).bfloat16()
         dx[rows, slots] = ds[:count].float()
-        dw2[expert] = (_decode(grad, True).T @ _decode(y, True)).bfloat16()
-        dw1[expert] = (_decode(dz, True).T @ _decode(src, True)).bfloat16()
+        dw2[expert] = mm(_decode(grad, True).T, _decode(y, True)).bfloat16()
+        dw1[expert] = mm(_decode(dz, True).T, _decode(src, True)).bfloat16()
     return (out.sum(1).bfloat16(), dx.sum(1).bfloat16(), dp, *dw1, *dw2)
 
 
@@ -108,19 +123,6 @@ def test_v900_mxfp8_mega_moe(tokens, hidden, width, limit):
         )
 
 
-def test_v900_tirx_peer_pack():
-    """The peer bulk load consumes four 32-word stripes per warp."""
-    pytest.importorskip("cuda.bindings")
-    from transformer_engine.pytorch._mega_moe_mx_rtc import stage_source
-
-    bits = torch.randint(-32768, 32768, (4096, 5120), dtype=torch.int16, device="cuda")
-    src = bits.view(torch.bfloat16)
-    dst = torch.empty_like(src)
-    stage_source(dst, src)
-    expected = bits.view(torch.int32).view(-1, 32, 4).transpose(1, 2)
-    assert torch.equal(dst.view(torch.int32).view_as(expected), expected)
-
-
 @pytest.fixture(scope="module")
 def ep8_group():
     """Share one rendezvous and communicator across the two torchrun cases."""
@@ -132,71 +134,6 @@ def ep8_group():
         yield rank, device
     finally:
         dist.destroy_process_group()
-
-
-@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-def test_v900_two_stage_ep8(monkeypatch, ep8_group):
-    """Check the opt-in path, skipped and repeated slots and collective fallback."""
-    from transformer_engine.pytorch import _mega_moe_mx_two_stage as two_stage
-
-    monkeypatch.delenv("NVTE_MOE_MX_SOURCE", raising=False)
-
-    rank, device = ep8_group
-    torch.manual_seed(41000 + rank)
-
-    def sample(m, n, scale=1.0):
-        return (torch.randn(m, n, device=device) * scale).bfloat16().requires_grad_()
-
-    x = sample(4096, 5120)
-    w1 = sample(4608, 5120, 5120**-0.5)
-    w2 = sample(5120, 2304, 2304**-0.5)
-    ids = torch.rand(4096, 8, device=device).argsort(1)[:, :6].int()
-    ids[::13, 1] = ids[::13, 0]
-    ids[::17, 3] = -1
-    scores = torch.rand(4096, 6, device=device).softmax(1)
-    scores[::11, 0] = 0
-    scores.requires_grad_()
-    dy = torch.randn_like(x)
-    dy[:, ::89] *= 32
-    dy[:, 32:64] = 0
-
-    def forward(enabled, expected):
-        monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
-        y = te.mxfp8_mega_moe(
-            x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
-        )
-        assert (type(y.grad_fn).__name__ == "MXTwoStageBackward") == expected
-        return y
-
-    def step(enabled):
-        y = forward(enabled, enabled)
-        return (y.detach(), *torch.autograd.grad(y, (x, scores, w1, w2), dy))
-
-    ref = step(False)
-    # Keep the four symbols recognized by the MegaMoE training profiler.
-    with patch.object(two_stage, "launch", wraps=two_stage.launch) as launch:
-        got = step(True)
-    names = [call.args[0] for call in launch.call_args_list]
-    assert [name for name in names if name.startswith("nvte_mega_moe_")] == [
-        "nvte_mega_moe_fwd_pull",
-        "nvte_mega_moe_fwd_scatter",
-        "nvte_mega_moe_dgrad_pull",
-        "nvte_mega_moe_dgrad_scatter",
-    ]
-    for actual, expected in zip(got[:-1], ref[:-1]):
-        assert torch.equal(actual, expected)
-    # Source dY has been row-quantized before column packing for dW2.
-    error = (got[-1].float() - ref[-1].float()).norm() / ref[-1].float().norm()
-    assert error < 1e-3, error.item()
-    with torch.no_grad():
-        checkpoint_output = te.mxfp8_mega_moe(
-            x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
-        )
-        assert torch.equal(checkpoint_output, ref[0])
-    assert torch.equal(forward(rank != 0, False), ref[0])
-    # Only six owners receive anything. All eight ranks must fall back.
-    ids.copy_(torch.arange(6, device=device))
-    assert torch.isfinite(forward(True, False)).all()
 
 
 @pytest.mark.parametrize(
@@ -299,57 +236,165 @@ def test_v900_mx_weight_list_guards():
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-def test_v900_mx_source_ep8(monkeypatch, ep8_group):
-    """Verify six local experts, FP32 wgrad and collective source-layout fallback."""
+@pytest.mark.parametrize("tokens", [2048, 4096, 8192, 16384, 24576, 32768])
+def test_v900_mx_bf16_pull_ep8(monkeypatch, ep8_group, tokens):
+    """Check both cooperative kernels against the generic TE path on the original BF16 inputs."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage, _mega_moe_mx as mx
+
     rank, device = ep8_group
-    torch.manual_seed(410 + rank)
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
+    monkeypatch.setenv("NVTE_V900_MX_DW_K48", "1")
     monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
-    local = 6
+    torch.manual_seed(410 + rank)
 
     def sample(m, n):
         return torch.randn(m, n, dtype=torch.bfloat16, device=device)
 
-    x = sample(4096, 5120).requires_grad_()
-    dy = sample(4096, 5120)
-    ids = torch.rand(4096, 48, device=device).topk(6).indices.int()
-    probs = torch.rand(4096, 6, device=device).softmax(-1).requires_grad_()
+    x = sample(tokens, 5120).requires_grad_()
+    dy = sample(tokens, 5120)
+    ids = torch.rand(tokens, 48, device=device).topk(6).indices.int()
+    ids[1, 0] = ids[1, 1]
+    ids[0, :] = -1
+    probs = torch.rand(tokens, 6, device=device).softmax(-1).requires_grad_()
     weights = [
         torch.nn.Parameter(0.012 * sample(n, k))
         for n, k in [(4608, 5120), (5120, 2304)]
-        for _ in range(local)
+        for _ in range(6)
     ]
 
-    def step(enabled, source, expected):
-        monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
-        monkeypatch.setenv("NVTE_MOE_MX_SOURCE", "1" if source else "0")
+    def step(inp, grad, cache=None):
         for w in weights:
             w.main_grad = torch.zeros_like(w, dtype=torch.float32)
             w.grad_added_to_main_grad = False
             w.grad = None
-        x.grad = probs.grad = None
+        inp.grad = probs.grad = None
         y = te.mxfp8_mega_moe(
-            x,
+            inp,
             ids,
             probs,
-            weights[:local],
-            weights[local:],
+            weights[:6],
+            weights[6:],
             ep_group=dist.group.WORLD,
             clamp_value=10.0,
+            weight_cache=cache,
         )
-        assert type(y.grad_fn).__name__ == expected
-        y.backward(dy)
+        y.backward(grad)
         assert all(w.grad_added_to_main_grad for w in weights)
-        return (y.detach(), x.grad, probs.grad, *(w.main_grad for w in weights))
+        return y.detach(), inp.grad, probs.grad, *(w.main_grad for w in weights)
 
-    ref = step(False, False, "_MXTrainBackward")
-    got = step(True, True, "MXSourceTrainBackward")
-    # One disagreeing rank must make every owner use ordinary RTC.
-    fallback = step(True, rank != 7, "_MXTrainBackward")
-    for i, (actual, expected, ordinary) in enumerate(zip(got, ref, fallback, strict=True)):
-        assert torch.equal(ordinary, expected)
-        if i < 3:
-            assert torch.equal(actual, expected)
-        else:
-            error = (actual - expected).norm() / expected.norm().clamp_min(1e-30)
-            assert error < 1e-3, (i, error.item())
+    cache = {}
+    with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
+        got = step(x, dy, cache)
+    names = [c.args[0] for c in dispatch.call_args_list]
+    assert names == ["mx_weight_nt", "mx_weight_nt", "nvte_mega_moe_fwd", "nvte_mega_moe_bwd"]
+    del dispatch
+    assert all(torch.isfinite(v.norm()) for v in got)
+    assert all(torch.count_nonzero(v[0]) == 0 for v in got[:3])
+    if tokens in (4096, 8192, 16384):
+        # The generic path independently quantizes row and column blocks from BF16.
+        prepare = mx.prepare
+
+        def regular(*args, **kwargs):
+            kwargs["fused_mx"] = False
+            return prepare(*args, **kwargs)
+
+        with patch.object(mx, "prepare", regular):
+            # Only the generic RTC path uses the two K48 grouped dW schedules.
+            monkeypatch.setenv("NVTE_V900_MOE_DW_EARLY_B", "1")
+            ref = step(x, dy)
+            if tokens == 16384:
+                monkeypatch.setenv("NVTE_V900_MOE_DW_EARLY_B", "0")
+                other = step(x, dy)
+                assert all(torch.equal(a, b) for a, b in zip(ref, other, strict=True))
+                del other
+        for a, b in zip(got, ref, strict=True):
+            assert (a.float() - b.float()).norm() < 1e-3 * b.float().norm()
+        del ref
+        if tokens == 16384:
+            return
+        with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
+            repeat = step(x, dy, cache)
+        assert [c.args[0] for c in dispatch.call_args_list] == [
+            "nvte_mega_moe_fwd",
+            "nvte_mega_moe_bwd",
+        ]
+        assert all(torch.equal(a, b) for a, b in zip(got, repeat, strict=True))
+        del repeat, dispatch
+        before = cache.copy()
+        with torch.no_grad():
+            weights[0].mul_(0.5)
+        edited = step(x, dy, cache)
+        assert cache["fc1"] is not before["fc1"] and cache["fc2"] is before["fc2"]
+        fresh = step(x, dy)
+        assert all(torch.equal(a, b) for a, b in zip(edited, fresh, strict=True))
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+@pytest.mark.parametrize("e", [1, 14, 112])
+def test_v900_mx_bf16_pull_remote_expert(ep8_group, e):
+    """One remote expert per rank. Identical seeds allow a local FP32 oracle."""
+    from transformer_engine.pytorch import _mega_moe_mx_single as stage
+
+    rank, device = ep8_group
+    torch.manual_seed(65)
+    kimi = e != 1
+    h, i, top = (3584, 3072, 16) if kimi else (5120, 2304, 6)
+    n = 4096
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+    x = rand(n, h).requires_grad_()
+    dy = rand(n, h) * 0.125
+    ids = torch.full((n, top), -1, device=device, dtype=torch.int32)
+    # The last K3 expert tests byte offsets beyond 2 GiB.
+    ids[:256, 0] = ((rank + 1) % 8) * e + e - 1
+    p = torch.rand(n, top, device=device, requires_grad=True)
+    a = rand(2 * i, h) * (h**-0.5)
+    b = rand(h, i) * (i**-0.5)
+
+    def stacked(w):
+        v = w.new_zeros((e, *w.shape))
+        v[-1].copy_(w)
+        return v.requires_grad_()
+
+    w1, w2 = stacked(a), stacked(b)
+    args = (w1, w2) if kimi else ([w1[0]], [w2[0]])
+    opts = dict(activation="k3") if kimi else dict(clamp_value=10.0)
+    with patch.object(stage, "launch", wraps=stage.launch) as dispatch:
+        y = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
+        y.backward(dy)
+    assert [c.args[0] for c in dispatch.call_args_list] == [
+        "mx_weight_nt",
+        "mx_weight_nt",
+        "nvte_mega_moe_fwd",
+        "nvte_mega_moe_bwd",
+    ]
+    for call in dispatch.call_args_list[-2:]:
+        assert call.kwargs["grid"] == (140 if e == 14 else 141)
+    del dispatch
+    if kimi:
+        # Reduce in slices to bound the int64 temporary for 112 stacked experts.
+        for w in (w1, w2):
+            counts = [torch.count_nonzero(t) for t in w.grad[:-1].split(4)]
+            assert not torch.stack(counts).sum()
+    local = ids.clone()
+    local[:256, 0] = 0
+    with torch.no_grad():
+        ref = _reference(
+            x,
+            local,
+            p,
+            [a],
+            [b],
+            dy,
+            None if kimi else 10.0,
+            kimi=kimi,
+        )
+        for got, expected in zip((y, x.grad, p.grad, w1.grad[-1], w2.grad[-1]), ref, strict=True):
+            error = (got.float() - expected.float()).norm() / expected.float().norm()
+            assert error < 0.012, error.item()
+        if not kimi:
+            ids.fill_(-1)
+            empty = te.mxfp8_mega_moe(x, ids, p, *args, ep_group=dist.group.WORLD, **opts)
+            assert not torch.count_nonzero(empty)

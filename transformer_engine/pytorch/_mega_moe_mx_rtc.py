@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # See LICENSE for license information.
 
-"""In-process NVRTC and cooperative launches for V900 two-stage MegaMoE."""
+"""In-process NVRTC and cooperative launches for V900 single-launch MegaMoE."""
 
 import ctypes as ct
 from functools import lru_cache
@@ -20,9 +20,13 @@ _U64 = ct.c_uint64
 class _Args(ct.Structure):
     """Match Args in v900_moe.hpp. Unused arguments are initialized to zero."""
 
-    _fields_ = [("peers", _U64 * 8)] + [
+    _fields_ = [("peers", _U64 * 8), ("weights", _U64 * 224)] + [
         (name, _U64)
-        for name in "route input data sa sb out rows cap ready prefix batch k rank tiles offsets".split()
+        for name in (
+            "lr_bits route tiles offsets prob rows cap k rank experts input data sa sb out "
+            "src src_sf dest sync z dh act act_sf act_col act_csf w1_sf w2_sf sums dp "
+            "cx csx cdy csdy cy csy"
+        ).split()
     ]
 
 
@@ -60,7 +64,7 @@ def _include_paths():
 
 
 @lru_cache(None)
-def _compile(header, source=None):
+def _compile(header, source):
     # Match the grouped backend. The PPU disk cache can miss changes in
     # included headers. Cache the image and per-device modules in process.
     options = [
@@ -72,8 +76,6 @@ def _compile(header, source=None):
         b"-DCUTE_ARCH_TMA_SM90_ENABLED",
         *(f"-I{p}".encode() for p in _include_paths()),
     ]
-    if source is None:
-        source = f"#include <nvte/{header}.hpp>\n".encode()
     program = _checked(nvrtc.nvrtcCreateProgram(source, f"{header}.cu".encode(), 0, [], []))
     try:
         (status,) = nvrtc.nvrtcCompileProgram(program, len(options), options)
@@ -91,15 +93,25 @@ def _compile(header, source=None):
 
 
 @lru_cache(None)
-def _module(device, header):
-    # torch.cuda.device has already selected the owning primary context.
-    return _checked(cu.cuModuleLoadData(_compile(header)))
+def _module(device, header, source=None):
+    """Load the RTC module in the requested device context."""
+    if source is None:
+        source = f"#include <nvte/{header}.hpp>\n".encode()
+    return _checked(cu.cuModuleLoadData(_compile(header, source)))
 
 
 @lru_cache(None)
-def _kernel(device, name, smem):
-    header = "v900_moe_stage" if name == "mx_stage_source_kernel" else "v900_moe"
-    fn = _checked(cu.cuModuleGetFunction(_module(device, header), name.encode()))
+def _kernel(device, name, smem, kimi, accumulate, mixed_k=False):
+    backward = name == "nvte_mega_moe_bwd"
+    source = (
+        f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k)}\n"
+        f"#define NVTE_MOE_KIMI {int(kimi)}\n"
+        f"#define NVTE_MOE_BACKWARD {int(backward)}\n"
+        f"#define NVTE_MOE_ACCUMULATE {int(accumulate)}\n"
+        "#include <nvte/v900_moe.hpp>\n"
+    )
+    module = _module(device, "v900_moe", source.encode())
+    fn = _checked(cu.cuModuleGetFunction(module, name.encode()))
     if smem:
         attr = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
         _checked(cu.cuFuncSetAttribute(fn, attr, smem))
@@ -125,42 +137,49 @@ def _map(tensor, rows, cols, height):
     )
 
 
-def launch(name, *, peers=(), maps=(), grid=141, threads=256, **fields):
-    """Pass both descriptors by value. Cooperative residency is required by the producer warps."""
+def launch(
+    name,
+    *,
+    kimi,
+    accumulate=False,
+    weights=(),
+    peers=(),
+    maps=(),
+    grid=141,
+    threads=256,
+    cooperative=True,
+    **fields,
+):
+    """Pass TMA descriptors by value. Cooperative residency is required by the producer warps."""
+    if len(maps) > 8 or len(peers) > 8 or len(weights) > 224:
+        raise ValueError("V900 MegaMoE launch exceeds the descriptor or pointer table")
     args = _Args(
         **{key: v.data_ptr() if isinstance(v, torch.Tensor) else v for key, v in fields.items()}
     )
     args.peers = (_U64 * 8)(*(p.data_ptr() for p in peers))
-    descriptors = (_U64 * 32)()
+    args.weights = (_U64 * 224)(*(w.data_ptr() for w in weights))
+    descriptors = (_U64 * 128)()
     for i, spec in enumerate(maps):
         descriptor = _map(*spec)
         ct.memmove(ct.addressof(descriptors) + i * 128, descriptor.getPtr(), 128)
     argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(descriptors))
     smem = _SMEM if maps else 0
-    func = _kernel(torch.cuda.current_device(), name, smem)
+    mixed_k = (
+        bool(maps)
+        and os.getenv("NVTE_V900_MOE_FWD_DX_K48", os.getenv("NVTE_V900_MX_FWD_DX_K48")) == "1"
+    )
+    if kimi and name == "nvte_mega_moe_fwd":
+        # K3 can benefit from K48 in FC1/FC2 while dgrad prefers K32.
+        mixed_k = os.getenv("NVTE_V900_MOE_FWD_K48", "1" if mixed_k else "0") == "1"
+    func = _kernel(torch.cuda.current_device(), name, smem, kimi, accumulate, mixed_k)
     stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+    if not cooperative:
+        _checked(
+            cu.cuLaunchKernel(func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv), 0)
+        )
+        return
     _checked(
         cu.cuLaunchCooperativeKernel(
             func, grid, 1, 1, threads, 1, 1, smem, stream, ct.addressof(argv)
         )
     )
-
-
-def stage_source(dst, src):
-    """Pack each warp's 32 x 4 words as four contiguous stripes in symmetric memory."""
-    if not (
-        src.shape == dst.shape == (4096, 5120)
-        and src.dtype == dst.dtype == torch.bfloat16
-        and src.device == dst.device
-        and src.is_cuda
-        and src.is_contiguous()
-        and dst.is_contiguous()
-        and src.data_ptr() % 16 == 0
-    ):
-        raise ValueError("Expected a 4096 x 5120 BF16 source panel")
-    # TIRx emits parameters in destination, source order.
-    func = _kernel(torch.cuda.current_device(), "mx_stage_source_kernel", 0)
-    stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
-    args = (ct.c_void_p * 2)(dst.data_ptr(), src.data_ptr())
-    argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(args) + ct.sizeof(ct.c_void_p))
-    _checked(cu.cuLaunchKernel(func, 10240, 1, 1, 256, 1, 1, 0, stream, ct.addressof(argv), 0))
