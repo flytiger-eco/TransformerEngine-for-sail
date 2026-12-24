@@ -458,7 +458,12 @@ struct CollectiveMma<
 
     // With a common compile-time reduction length, one complete three-stage
     // rotation exposes fixed shared-memory offsets to the compiler.
-#if NVTE_GG_COMMON_K
+#if NVTE_GG_COMMON_K && !NVTE_GG_TRANS_A
+    // In joint backward the fixed K belongs to Dgrad. Wgrad uses a
+    // transposed A and a runtime reduction length for each expert.
+    constexpr int kUnroll = is_static<decltype(get<1>(InternalStrideA{}))>::value ? 3 : 1;
+#pragma unroll(kUnroll)
+#elif NVTE_GG_COMMON_K
     #pragma unroll 3
 #else
     CUTLASS_PRAGMA_NO_UNROLL
