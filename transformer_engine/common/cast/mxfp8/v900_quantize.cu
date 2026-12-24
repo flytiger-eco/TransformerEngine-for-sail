@@ -1,6 +1,7 @@
-// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // See LICENSE for license information.
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -10,6 +11,7 @@
 #include "../../common.h"
 #include "../../rtc/mega_moe.h"
 #include "../../util/cuda_runtime.h"
+#include "../../util/ptx.cuh"
 #include "../../util/system.h"
 #include "v900_quantize.h"
 
@@ -60,11 +62,11 @@ __device__ __forceinline__ unsigned exponents(unsigned a, unsigned& inverse) {
   return e;
 }
 
-template <bool Weight>
+template <bool PreserveZero>
 __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
   unsigned short out;
-  if constexpr (Weight) {
-    // The dense weight quantizer uses FP32 multiply (preserves negative zero).
+  if constexpr (PreserveZero) {
+    // Plain multiplication preserves negative zero, unlike FMA with +0.
     float x = __uint_as_float(v << 16) * s0;
     float y = __uint_as_float(v & 0xffff0000u) * s1;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(x), "f"(y));
@@ -415,7 +417,209 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
     launch(Large{}, Large{});
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
+
+// Plain MXFP8 stores both E4M3 buffers in the original matrix order.
+// One CTA handles four 32x32 squares. Each warp computes both reductions
+// locally, then the CTA coalesces pairs of 8-byte results into 16-byte stores.
+constexpr int kDenseRows = 32;
+constexpr int kDenseCols = 128;
+
+template <Output Mode, bool gemm>
+__global__ void __launch_bounds__(128)
+    v900_dense_mxfp8(const __grid_constant__ CUtensorMap src, Byte* __restrict__ row,
+                     Byte* __restrict__ col, Byte* __restrict__ sr, Byte* __restrict__ sc, int rows,
+                     int cols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  constexpr bool write_row = Mode != Output::kColumn;
+  constexpr bool write_col = Mode != Output::kRow;
+  // Match the existing cast-only specializations, including the sign of zero.
+  constexpr bool kPreserveZero = gemm || !write_row;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int bx = blockIdx.x, by = blockIdx.y;
+
+  // A single 8 KiB AIU read feeds both directions. Only the issuing
+  // lane uses the mbarrier. Publish the completed tile to all four warps.
+  __shared__ __align__(1024) uint4 buf[kDenseRows][kDenseCols / 8];
+  __shared__ uint64_t done;
+  if (threadIdx.x == 0) {
+    ptx::mbarrier_init(&done, 1);
+    ptx::fence_proxy_async_shared_cta();
+    ptx::mbarrier_arrive_expect_tx(&done, sizeof(buf));
+    ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(reinterpret_cast<uint64_t*>(buf),
+                                                      reinterpret_cast<const uint64_t*>(&src),
+                                                      bx * kDenseCols, by * kDenseRows, &done);
+    ptx::mbarrier_wait_parity(&done, 0);
+    ptx::mbarrier_invalid(&done);
+  }
+  __syncthreads();
+  __shared__ __align__(16) uint2 r_tmp[4][8][4][4], c_tmp[4][8][4][4];
+  uint4 in[4], mag[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) in[i] = buf[lane / 4 * 4 + i][warp * 4 + lane % 4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint4 v = in[i];
+    mag[i] = make_uint4(magnitude(v.x), magnitude(v.y), magnitude(v.z), magnitude(v.w));
+  }
+  unsigned er = 0, ec = 0, inv_row = 0, inv_col = 0;
+  bool all_nan = false;
+  __shared__ __align__(16) Byte rs[32][4], cs[32][4];
+  if constexpr (write_row) {
+    unsigned ar[4];
+    // Reduce-scatter four local row maxima over the four adjacent lanes.
+    // Lane t owns row t. Each row needs just one exponent calculation.
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const uint4 m4 = mag[i];
+      ar[i] = amax2(amax2(m4.x, m4.y), amax2(m4.z, m4.w));
+    }
+    er = reduce_pair<2>(reduce_pair<1>(ar[0], ar[1], lane), reduce_pair<1>(ar[2], ar[3], lane),
+                        lane);
+    er = amax2(er, __byte_perm(er, er, 0x1032));
+    er = exponents(er, inv_row);
+  }
+
+  unsigned invs[4];
+  if constexpr (write_col) {
+    unsigned ac[4];
+    // For columns, lane bits 3 and 4 select one pair, bit 2 selects the
+    // scale byte to write. Both lanes need the pair for conversion.
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      unsigned a = reinterpret_cast<unsigned*>(&mag[0])[j];
+#pragma unroll
+      for (int i = 1; i < 4; i++) {
+        a = amax2(a, reinterpret_cast<unsigned*>(&mag[i])[j]);
+      }
+      ac[j] = a;
+    }
+    ec = reduce_pair<16>(reduce_pair<8>(ac[0], ac[1], lane), reduce_pair<8>(ac[2], ac[3], lane),
+                         lane);
+    ec = amax2(ec, __shfl_xor_sync(0xffffffff, ec, 4));
+    // The plain two-direction cast emits 255 for all-NaN columns.
+    // Inspect the selected half before exponents() applies its floor.
+    if constexpr (write_row && !gemm) all_nan = ((ec >> ((lane & 4) * 4)) & 0x7fffu) > 0x7f80u;
+    ec = exponents(ec, inv_col);
+
+#pragma unroll
+    for (int j = 0; j < 4; j++) invs[j] = __shfl_sync(0xffffffff, inv_col, (lane % 8) + j * 8);
+  }
+
+  // Convert each live BF16 pair once per requested direction.
+
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    float f = 0;
+    if constexpr (write_row) f = __uint_as_float(__shfl_sync(0xffffffff, inv_row, i, 4) << 16);
+    uint2 packed = {}, result = {};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const unsigned v = reinterpret_cast<unsigned*>(&in[i])[j];
+      if constexpr (write_row) {
+        reinterpret_cast<unsigned*>(&packed)[j / 2] |= convert<kPreserveZero>(v, f, f)
+                                                       << (16 * (j % 2));
+      }
+      if constexpr (write_col) {
+        const float s0 = __uint_as_float(invs[j] << 16);
+        const float s1 = __uint_as_float(invs[j] & 0xffff0000u);
+        reinterpret_cast<unsigned*>(&result)[j / 2] |= convert<kPreserveZero>(v, s0, s1)
+                                                       << (16 * (j % 2));
+      }
+    }
+
+    // XOR permutes the four 32-byte segments of each row in shared memory.
+    const int slot = warp ^ (lane / 4 % 4);
+    if constexpr (write_row) r_tmp[i][lane / 4][slot][lane % 4] = packed;
+    if constexpr (write_col) c_tmp[i][lane / 4][slot][lane % 4] = result;
+  }
+  if constexpr (write_row) rs[lane][warp] = ((er + 64u) >> 7) - 8;
+  if constexpr (write_col) {
+    const int c = lane % 4 * 8 + lane / 4;
+    const Byte val = all_nan ? 255 : ((ec + 0x00400040u) >> (7 + (lane & 4) * 4)) - 8;
+    if constexpr (gemm)
+      cs[c][warp] = val;
+    else
+      sc[by * cols + bx * kDenseCols + warp * 32 + c] = val;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    // Each CTA contributes one quarter of each 512-byte GEMM scale panel.
+    if constexpr (write_row) {
+      const int panel = (by / 4 * (cols / 128) + bx) * 512;
+      const int dst =
+          gemm ? panel + lane * 16 + by % 4 * 4 : (by * kDenseRows + lane) * (cols / 32) + bx * 4;
+      *reinterpret_cast<unsigned*>(sr + dst) = *reinterpret_cast<unsigned*>(rs[lane]);
+    }
+    if constexpr (write_col && gemm) {
+      const int panel = (bx * (rows / 128) + by / 4) * 512;
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        sc[panel + (lane + 32 * j) * 4 + by % 4] = cs[lane / 4 + j * 8][lane % 4];
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int strip = i * 4 + lane / 8;
+    const int slot = lane / 2 % 4 ^ (lane / 8);
+    const int dst = (by * kDenseRows + strip * 4 + warp) * cols + bx * kDenseCols + lane % 8 * 16;
+    if constexpr (write_row)
+      *reinterpret_cast<uint4*>(row + dst) =
+          *reinterpret_cast<uint4*>(&r_tmp[warp][strip][slot][lane % 2 * 2]);
+    if constexpr (write_col)
+      *reinterpret_cast<uint4*>(col + dst) =
+          *reinterpret_cast<uint4*>(&c_tmp[warp][strip][slot][lane % 2 * 2]);
+  }
+#endif
+}
+
 }  // namespace
+
+bool try_v900_quantize(const Tensor& input, Tensor& output, cudaStream_t stream) {
+  const auto [rows, cols] = input.flat_2d_dims();
+  const bool row = output.has_data(), col = output.has_columnwise_data();
+  // The original kernels handle padded panels, alternate dtypes, amax
+  // collection and shapes that need wide indices or a different grid.
+  const auto aligned = [](const void* p) { return p && reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+  if (input.dtype() != DType::kBFloat16 || output.dtype() != DType::kFloat8E4M3 ||
+      output.amax.dptr || (!row && !col) || !rows || !cols || rows % 128 || cols % 128 ||
+      rows > 65535 * kDenseRows || rows > INT_MAX / cols || !aligned(input.data.dptr) ||
+      (row && (!aligned(output.data.dptr) || !aligned(output.scale_inv.dptr) ||
+               output.scale_inv.shape.size() != 2 || output.scale_inv.shape[1] != cols / 32)) ||
+      (col &&
+       (output.columnwise_data.dtype != DType::kFloat8E4M3 ||
+        !aligned(output.columnwise_data.dptr) || !aligned(output.columnwise_scale_inv.dptr) ||
+        output.columnwise_scale_inv.shape.size() != 2 ||
+        output.columnwise_scale_inv.shape[1] != cols)))
+    return false;
+  if (cuda::sm_arch() != 90 || !getenv<int>("NVTE_V900_MX_QUANTIZE", 1)) return false;
+  const int m = rows, k = cols;
+  alignas(128) CUtensorMap map{};
+  create_2D_tensor_map(map, input.data, rows, cols, kDenseRows, kDenseCols, k, 0, 16);
+  const dim3 grid(k / kDenseCols, m / kDenseRows);
+  const bool gemm = output.with_gemm_swizzled_scales;
+  auto launch = [&](auto mode) {
+    constexpr auto dir = decltype(mode)::value;
+    auto apply = [&](auto layout) {
+      v900_dense_mxfp8<dir, decltype(layout)::value>
+          <<<grid, 128, 0, stream>>>(map, static_cast<Byte*>(output.data.dptr),
+                                     static_cast<Byte*>(output.columnwise_data.dptr),
+                                     static_cast<Byte*>(output.scale_inv.dptr),
+                                     static_cast<Byte*>(output.columnwise_scale_inv.dptr), m, k);
+    };
+    if (gemm)
+      apply(std::true_type{});
+    else
+      apply(std::false_type{});
+  };
+  if (row && col)
+    launch(std::integral_constant<Output, Output::kBoth>{});
+  else if (row)
+    launch(std::integral_constant<Output, Output::kRow>{});
+  else
+    launch(std::integral_constant<Output, Output::kColumn>{});
+  NVTE_CHECK_CUDA(cudaGetLastError());
+  return true;
+}
 
 bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, const Tensor& noop,
                              cudaStream_t stream) {
