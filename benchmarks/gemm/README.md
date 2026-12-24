@@ -122,6 +122,14 @@ when installing the kernels.
 | `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
 | `NVTE_V900_MX_GROUP_QUANTIZE` | V900 dispatch for public grouped BF16 to MXFP8 E4M3 casts. |
 
+Dense casts use a separate opt-in switch, `NVTE_V900_MX_DENSE_QUANTIZE=1`
+(default 0). Rebuild both libraries above. On V900, `tex.quantize` can pack
+contiguous BF16 inputs shaped `[M, K]` or `[M, 1, K]` into fresh internal
+E4M3 MXFP8 tensors with both directions and GEMM-swizzled scales.
+M and K must be positive multiples of 128. Pointers must be 16-byte aligned.
+Unsupported layouts or launch sizes, supplied outputs and no-op flags keep
+the generic path. This switch does not control grouped casts.
+
 The fused MegaMoE path expects at most 32 experts with 128-aligned padded sizes
 and feature dimensions. Weight inputs can have independent allocations.
 The projection path also requires 128-aligned token and per-group matrix

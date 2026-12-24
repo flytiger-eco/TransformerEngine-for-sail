@@ -4,6 +4,8 @@
 
 """Validate V900 dense RTC dispatch and gradients against FP32 references."""
 
+import json
+
 import pytest
 import torch
 
@@ -286,6 +288,48 @@ def test_indexer_tail_and_batch_isolation():
         dots = (q_ref[:520] @ k_ref[:37].T).reshape(65, 8, 37).relu()
         refs.append((dots * coeff[:, batch, :, None].cpu()).sum(dim=1))
     relative("indexer.scores", scores, torch.stack(refs))
+
+
+@pytest.mark.parametrize(
+    "shape,fast",
+    [((256, 256), True), ((256, 1, 256), True), ((2, 128, 256), False), ((2, 2, 64, 256), False)],
+)
+def test_v900_dense_quantize_dispatch(monkeypatch, tmp_path, shape, fast):
+    """Check actual dispatch as well as byte parity for every BF16 encoding."""
+    import transformer_engine_torch as tex
+
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16)
+    x = bits.view(torch.bfloat16).view(shape)
+    if len(shape) == 3 and shape[1] == 1:
+        x = x.as_strided(shape, (256, x.numel(), 1))
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.internal = True
+    q.optimize_for_gemm = True
+    switch = "NVTE_V900_MX_DENSE_QUANTIZE"
+    monkeypatch.setenv(switch, "0")
+    reference = tex.quantize(x, q, None, None).get_metadata()
+
+    def capture(expect_dense):
+        with torch.profiler.profile() as prof:
+            result = tex.quantize(x, q, None, None).get_metadata()
+            torch.cuda.synchronize()
+        path = tmp_path / f"dense-{expect_dense}.json"
+        prof.export_chrome_trace(str(path))
+        events = json.loads(path.read_text())["traceEvents"]
+        kernels = [e["name"] for e in events if e.get("cat") == "kernel"]
+        assert any("DenseInput" in name for name in kernels) == expect_dense, kernels
+        assert any("quantize_mxfp8_kernel" in name for name in kernels) != expect_dense, kernels
+        return result
+
+    if len(shape) == 2:
+        monkeypatch.delenv(switch)
+        capture(False)
+    monkeypatch.setenv(switch, "1")
+    actual = capture(fast)
+    for key in ("rowwise_data", "rowwise_scale_inv", "columnwise_data", "columnwise_scale_inv"):
+        a, b = actual[key], reference[key]
+        assert a.dtype == b.dtype and a.stride() == b.stride(), key
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), key
 
 
 @pytest.mark.parametrize("token_major", [False, True])
