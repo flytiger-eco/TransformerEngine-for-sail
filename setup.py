@@ -91,8 +91,18 @@ def setup_common_extension() -> CMakeExtension:
     # NCCL EP (Hopper+): on by default; auto-skipped when no arch >= 90 is
     # targeted. Set NVTE_WITH_NCCL_EP=0 to force off.
     if nccl_ep_enabled(archs):
-        nccl_home = build_nccl_ep_submodule()
-        cmake_flags.append(f"-DNCCL_INCLUDE_DIR={nccl_home}/include")
+        ext_ep_home = os.getenv("NCCL_EP_HOME")
+        if ext_ep_home and (Path(ext_ep_home) / "include" / "nccl_ep.h").exists():
+            nccl_home = os.getenv("NCCL_HOME", "/usr/local/pccl/nccl_wrapper")
+            cmake_flags.append("-DNVTE_WITH_NCCL_EP=ON")
+            cmake_flags.append(f"-DNCCL_EP_INCLUDE_DIR={ext_ep_home}/include")
+            cmake_flags.append(f"-DNCCL_INCLUDE_DIR={nccl_home}/include")
+            nccl_lib = Path(nccl_home) / "lib" / "libnccl.so.2"
+            if nccl_lib.exists():
+                cmake_flags.append(f"-DNCCL_LIB={nccl_lib}")
+        else:
+            nccl_home = build_nccl_ep_submodule()
+            cmake_flags.append(f"-DNCCL_INCLUDE_DIR={nccl_home}/include")
     else:
         cmake_flags.append("-DNVTE_WITH_NCCL_EP=OFF")
 
