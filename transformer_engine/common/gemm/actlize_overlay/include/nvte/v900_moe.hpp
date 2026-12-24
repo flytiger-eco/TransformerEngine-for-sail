@@ -647,7 +647,10 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_bwd_wgrad(
     for (U i = start; i < a.k * cols; i += gridDim.x * 32) {
       float sum[width] = {};
       const U offset = i / cols * Top * cols + i % cols;
-#pragma unroll 4
+      // Expose all six independent slot loads to the scheduler on DeepSeek.
+      // A four-way loop leaves two loads on the critical path after dW1.
+      // Keep the FP32 additions in slot order and K3's four-way unroll.
+#pragma unroll (Top == 6 ? 6 : 4)
       for (int k = 0; k < Top; ++k) {
         uint4 v = __ldcg(slots + offset + k * cols);
 #pragma unroll

@@ -417,6 +417,37 @@ V900 kernel reads every selected slot. EP8 has no inter-host traffic.
 The audit cannot predict inter-host latency. Use `--route random` in the
 replay for the direct 112-expert control.
 
+#### DeepSeek V4.1 EP8 backward
+
+For six local experts, the single warp that reduces dX can finish later
+than the two dW1 compute groups. Unroll all six slot loads so that the
+compiler can schedule independent loads together. Each lane still sums
+the same eight elements in FP32 in slot order. K3 keeps its four-way
+unroll. No extra work buffer or cross-warp reduction is needed.
+
+Use the external paired reference above with DeepEP 2.2.0+5a4d717
+(54 SMs) and the same DeepGEMM revision. Each V900P rank owns six of 48
+experts. Use H=5120, I=2304, Top-6 and a clamp of 10. For each seed
+(73 and 9129) plus rank, take the six largest of 48 normal scores per
+token and normalize their sigmoid weights. Enable NN, early routing,
+forward K48 and dX-only K48. Leave joint K48 off. For FP32 accumulation,
+set `NVTE_V900_MAIN_GRAD=1` and provide contiguous FP32 main gradients on
+both sides. Also compare two consecutive backward calls before timing.
+
+| Weight gradient | Tokens per rank | Reference BWD ms | TE BWD ms | BWD gain | TE BWD TFU | Full step gain |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 4096 | 4.6208 | 3.1770 | 45.44% | 41.84% | 50.22% |
+| BF16 | 8192 | 8.7500 | 6.1333 | 42.66% | 43.34% | 47.67% |
+| FP32 main_grad | 4096 | 5.0177 | 3.5044 | 43.18% | 37.93% | 48.78% |
+| FP32 main_grad | 8192 | 8.8476 | 6.4570 | 37.02% | 41.17% | 44.14% |
+
+Each P50 pools four independent eight-device runs across two hosts,
+96 events per run per side. Each event uses the slowest rank. Both
+implementations cache both weight orientations before timing. The smallest
+per-run backward gain was 36.94%. Useful backward operations per rank
+are `12 * tokens * 6 * 5120 * 2304`. The maximum relative L2 error over
+Y, dX, dP and both weight gradients was below 0.002042.
+
 ---
 
 ## 1. Prerequisites
