@@ -146,6 +146,11 @@ def ep8_group():
         ([128, 0, 896], 5120),
         ([384, 0, 3712], 5120),
         ([0, 128, 0, 384, 1536, 2048, 4096, 0], 3584),
+        # New tile cutoff and both sides of the expert scan boundary.
+        ([128, 0, 32640], 512),
+        ([128, 0] * 16 + [128], 128),
+        ([0] * 31 + [128, 384] + [0] * 22 + [512], 512),
+        ([0] * 63 + [128], 128),
     ],
 )
 def test_expert_quantize_transpose(heights, cols, monkeypatch):
@@ -174,6 +179,52 @@ def test_expert_quantize_transpose(heights, cols, monkeypatch):
     assert torch.equal(sr, ref.scale_inv)
     assert torch.equal(col, expected)
     assert torch.equal(sc, ref.columnwise_scale_inv)
+
+
+@pytest.mark.parametrize("groups", [1, 4, 32, 33, 56, 64])
+def test_expert_quantize_transpose_replay(groups, monkeypatch):
+    """Re-read the device splits after capture and transpose within each expert."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
+    monkeypatch.setenv("NVTE_MOE_MX_QUANT_TRANSPOSE", "1")
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.randn(32768, 512, dtype=torch.bfloat16, device="cuda")
+        x[:128, :128].zero_()
+        splits = torch.zeros(groups, device=x.device, dtype=torch.int64)
+        splits[0] = x.size(0)
+        assert mx._use_fused_mx(x, 256, splits)
+        tex._v900_mxfp8_quantize_transpose(x, splits)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x, splits)
+        for start, stop in [(0, groups - 1), (min(31, groups - 1), min(32, groups - 1))]:
+            sizes = [0] * groups
+            sizes[start] += 384
+            sizes[stop] += x.size(0) - 384
+            splits.copy_(torch.tensor(sizes, dtype=torch.int64, device=x.device))
+            x.neg_()
+            graph.replay()
+            ref = mx._quantize(x, splits, columnwise=True)
+            assert torch.equal(row, ref.rowwise_data)
+            assert torch.equal(sr, ref.scale_inv)
+            assert torch.equal(sc, ref.columnwise_scale_inv)
+            expected = torch.cat(
+                [p.T.contiguous().flatten() for p in ref.columnwise_data.view_as(x).split(sizes)]
+            )
+            assert torch.equal(col, expected)
+
+
+def test_expert_quantize_transpose_group_limit():
+    """Reject split lists beyond the two per-lane values accepted by the launcher."""
+    import transformer_engine_torch as tex
+
+    x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
+    splits = torch.zeros(65, device=x.device, dtype=torch.int64)
+    splits[0] = 128
+    with pytest.raises(RuntimeError, match="1..64"):
+        tex._v900_mxfp8_quantize_transpose(x, splits)
 
 
 def test_mx_training_quantize_transpose_toggle(monkeypatch):

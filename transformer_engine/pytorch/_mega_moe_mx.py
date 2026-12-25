@@ -141,7 +141,7 @@ def _use_fused_mx(x, width, splits):
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
         and splits.dtype == torch.int64
-        and 0 < splits.numel() <= 32
+        and 0 < splits.numel() <= 64
         and splits.is_contiguous()
         and x.size(1) % 128 == width % 128 == x.size(0) % 128 == 0
         and 0 < x.size(0) <= 65535 * 32

@@ -241,6 +241,236 @@ __device__ __forceinline__ void quantize_warp(const uint4 (&in)[4], const uint4 
   }
 }
 
+// A warp resolves the expert containing this aligned 128-row band. Each lane
+// handles at most two experts. Expert offsets are in rows and may repeat.
+template <bool Wide>
+__device__ __forceinline__ int2 transpose_bounds(const int64_t* splits, unsigned groups,
+                                                unsigned rows, unsigned y) {
+  const unsigned lane = threadIdx.x % 32;
+  // The unsigned comparison also rejects negative int64 splits.
+  const uint64_t a = lane < groups ? splits[lane] : 0;
+  const uint64_t b = Wide && lane + 32 < groups ? splits[lane + 32] : 0;
+  if (__any_sync(0xffffffff, a > rows || b > rows || ((a | b) & 127u))) {
+    asm volatile("trap;");
+  }
+  unsigned lo = static_cast<unsigned>(a), hi = static_cast<unsigned>(b);
+#pragma unroll
+  for (unsigned d = 1; d < 32; d *= 2) {
+    const unsigned left = __shfl_up_sync(0xffffffff, lo, d);
+    const unsigned right = __shfl_up_sync(0xffffffff, hi, d);
+    if (lane >= d) {
+      lo += left;
+      hi += right;
+    }
+  }
+  if constexpr (Wide) hi += __shfl_sync(0xffffffff, lo, 31);
+  const unsigned total = __shfl_sync(0xffffffff, Wide ? hi : lo, 31);
+  if (total != rows) asm volatile("trap;");
+  const unsigned mask = __ballot_sync(0xffffffff, y < lo);
+  unsigned end = lo, count = static_cast<unsigned>(a);
+  unsigned chosen = mask;
+  if constexpr (Wide) {
+    const unsigned upper = __ballot_sync(0xffffffff, y < hi);
+    if (!mask) {
+      end = hi;
+      count = static_cast<unsigned>(b);
+      chosen = upper;
+    }
+  }
+  // The first end strictly beyond y skips zero-height experts.
+  // End offsets are nondecreasing, so chosen consists of zeros then ones (low to high).
+  const int g = __popc(~chosen);
+  // Both values are 128-row multiples and rows / 128 <= 16383. One shuffle
+  // broadcasts both panel indices, including across a run of empty experts.
+  const unsigned packed = (end << 9) | (count >> 7);
+  const unsigned bounds = __shfl_sync(0xffffffff, packed, g);
+  const unsigned height = (bounds & 0xffffu) << 7;
+  const unsigned first = ((bounds & 0xffff0000u) >> 9) - height;
+  return make_int2(first, height);
+}
+
+// Spread the 16-byte operands of a byte transpose over shared-memory banks.
+// Bits 0,1 select the row pair. Bits 4,3 select the lane group within a warp.
+__device__ __forceinline__ unsigned transpose_slot_mask(unsigned r) {
+  return r % 4 + r / 16 % 2 * 4 + r / 8 % 2 * 8;
+}
+
+template <bool Wide, unsigned Adjacent>
+__global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
+    const __grid_constant__ CUtensorMap map, const int64_t* splits,
+    int groups, int rows, int cols, Byte* __restrict__ row,
+    Byte* __restrict__ col, Byte* __restrict__ sr, Byte* __restrict__ sc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  constexpr int kWarps = 4;
+  const unsigned lane = threadIdx.x % 32, panel = threadIdx.x / 32;
+  // On small even grids, schedule adjacent row panels together so that
+  // transposed stores target neighboring 128-byte sections of each row.
+  const unsigned bx = blockIdx.x / Adjacent;
+  const unsigned by = blockIdx.y * Adjacent + blockIdx.x % Adjacent;
+  const unsigned y = by * 128;
+  __shared__ __align__(1024) uint4 buf[kWarps * 32][16];
+  __shared__ uint64_t tokens[kWarps];
+  uint64_t& ready = tokens[panel];
+  __shared__ int2 expert;
+  // Each warp owns a 32x128 tile and its own 8 KiB TMA transaction.
+  if (lane == 0) {
+    ptx::mbarrier_init(&ready, 1);
+    ptx::fence_proxy_async_shared_cta();
+    ptx::mbarrier_arrive_expect_tx(&ready, sizeof(buf) / kWarps);
+    ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(
+        reinterpret_cast<uint64_t*>(buf + panel * 32), reinterpret_cast<const uint64_t*>(&map),
+        bx * 128, y + panel * 32, &ready);
+  }
+  if (panel == 1) {
+    const int2 bounds = transpose_bounds<Wide>(splits, groups, rows, y);
+    if (lane == 0) expert = bounds;
+  }
+  if (lane == 0) {
+    ptx::mbarrier_wait_parity(&ready, 0);
+    ptx::mbarrier_invalid(&ready);
+  }
+  __syncwarp();
+
+  // Four groups of eight lanes cover eight rows apiece. Each lane owns 8x16
+  // values, so eight neighboring lanes write 128 contiguous rowwise bytes.
+  __shared__ __align__(16) Byte rs[32][16];
+  __shared__ __align__(16) Byte cs[32][4][4];
+  const unsigned x0 = lane % 8 * 2, y0 = panel * 32 + lane / 8 * 8;
+  unsigned ac[8], ar[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint4 a = buf[y0 + i][x0];
+    const uint4 b = buf[y0 + i][x0 + 1];
+    unsigned m[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const unsigned val = j < 4 ? reinterpret_cast<const unsigned*>(&a)[j]
+                                 : reinterpret_cast<const unsigned*>(&b)[j - 4];
+      m[j] = magnitude(val);
+      ac[j] = i == 0 ? m[j] : amax2(ac[j], m[j]);
+    }
+    ar[i] = amax2(amax2(amax2(m[0], m[1]), amax2(m[2], m[3])),
+                  amax2(amax2(m[4], m[5]), amax2(m[6], m[7])));
+  }
+  // Reload the tile from shared memory after reduction. Keeping all 128 BF16
+  // values live through the conversion would increase register pressure.
+  asm volatile("" ::: "memory");
+
+  // Neighboring lanes own 16 elements each in the same 32-column block.
+  // They each keep two row maxima per iteration as a packed BF16 pair.
+  unsigned rs_inv[2];
+#pragma unroll
+  for (int t = 0; t < 2; ++t) {
+    const unsigned a0 = reduce_pair<1>(ar[t * 4], ar[t * 4 + 2], lane);
+    const unsigned a1 = reduce_pair<1>(ar[t * 4 + 1], ar[t * 4 + 3], lane);
+    const unsigned er =
+        exponents(amax2(__byte_perm(a0, a1, 0x5410), __byte_perm(a0, a1, 0x7632)), rs_inv[t]);
+    const unsigned re = (er + 0x00400040u) >> 7;
+    const unsigned ri = lane / 8 * 8 + t * 4 + lane % 2 * 2;
+    rs[ri][panel * 4 + lane / 2 % 4] = re - 8;
+    rs[ri + 1][panel * 4 + lane / 2 % 4] = (re >> 16) - 8;
+  }
+
+  // Lanes spaced eight apart cover a column's full 32 rows. Each keeps two
+  // pairs of adjacent column scales, with the second pair eight columns away.
+  const unsigned lo = reduce_pair<16>(reduce_pair<8>(ac[0], ac[1], lane),
+                                      reduce_pair<8>(ac[2], ac[3], lane), lane);
+  const unsigned hi = reduce_pair<16>(reduce_pair<8>(ac[4], ac[5], lane),
+                                      reduce_pair<8>(ac[6], ac[7], lane), lane);
+  unsigned inv0, inv1;
+  const unsigned e0 = (exponents(lo, inv0) + 0x00400040u) >> 7;
+  const unsigned e1 = (exponents(hi, inv1) + 0x00400040u) >> 7;
+  const unsigned ci = lane % 2 * 16 + lane / 8 * 2, seg = lane / 2 % 4;
+  cs[ci][seg][panel] = e0 - 8;
+  cs[ci + 1][seg][panel] = (e0 >> 16) - 8;
+  cs[ci + 8][seg][panel] = e1 - 8;
+  cs[ci + 9][seg][panel] = (e1 >> 16) - 8;
+
+  const unsigned s[4] = {__shfl_sync(0xffffffff, rs_inv[0], 0, 2),
+                         __shfl_sync(0xffffffff, rs_inv[0], 1, 2),
+                         __shfl_sync(0xffffffff, rs_inv[1], 0, 2),
+                         __shfl_sync(0xffffffff, rs_inv[1], 1, 2)};
+  // Retain the low three lane bits when selecting a column scale.
+  unsigned invs[8];
+  asm("shfl.sync.idx.b32 %0, %1, 0, 0x071f, 0xffffffff;" : "=r"(invs[0]) : "r"(inv0));
+  asm("shfl.sync.idx.b32 %0, %1, 8, 0x071f, 0xffffffff;" : "=r"(invs[1]) : "r"(inv0));
+  asm("shfl.sync.idx.b32 %0, %1, 16, 0x071f, 0xffffffff;" : "=r"(invs[2]) : "r"(inv0));
+  asm("shfl.sync.idx.b32 %0, %1, 24, 0x071f, 0xffffffff;" : "=r"(invs[3]) : "r"(inv0));
+  asm("shfl.sync.idx.b32 %0, %1, 0, 0x071f, 0xffffffff;" : "=r"(invs[4]) : "r"(inv1));
+  asm("shfl.sync.idx.b32 %0, %1, 8, 0x071f, 0xffffffff;" : "=r"(invs[5]) : "r"(inv1));
+  asm("shfl.sync.idx.b32 %0, %1, 16, 0x071f, 0xffffffff;" : "=r"(invs[6]) : "r"(inv1));
+  asm("shfl.sync.idx.b32 %0, %1, 24, 0x071f, 0xffffffff;" : "=r"(invs[7]) : "r"(inv1));
+  // Convert r and r+4 consecutively. Retain just one FP8 vector so that
+  // the pair can supply two aligned 16-byte operands to ldmatrix.
+  uint4 upper;
+#pragma unroll
+  for (int it = 0; it < 8; ++it) {
+    const int i = it % 2 * 4 + it / 2;
+    uint4 rr = {}, cc = {};
+    const uint4 a = buf[y0 + i][x0];
+    const uint4 b = buf[y0 + i][x0 + 1];
+    const float scale = __uint_as_float(i % 2 ? (s[i / 2] & 0xffff0000u) : (s[i / 2] << 16));
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const unsigned val = j < 4 ? reinterpret_cast<const unsigned*>(&a)[j]
+                                 : reinterpret_cast<const unsigned*>(&b)[j - 4];
+      reinterpret_cast<unsigned*>(&rr)[j / 2] |= convert<false>(val, scale, scale) << (16 * (j % 2));
+      float s0 = __uint_as_float(invs[j] << 16);
+      float s1 = __uint_as_float(invs[j] & 0xffff0000u);
+      reinterpret_cast<unsigned*>(&cc)[j / 2] |= convert<false>(val, s0, s1) << (16 * (j % 2));
+    }
+    const unsigned dst = (y + y0 + i) * cols + bx * 128 + x0 * 8;
+    asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(row + dst), "r"(rr.x), "r"(rr.y), "r"(rr.z), "r"(rr.w) : "memory");
+    if (i < 4) {
+      upper = cc;
+    } else {
+      // All eight lanes reading this row must be finished before the
+      // XOR permutation can reuse a neighbor's input slot.
+      const unsigned r = y0 + i - 4;
+      __syncwarp();
+      const unsigned mask = transpose_slot_mask(r);
+      buf[r][x0 ^ mask] = make_uint4(upper.x, upper.y, cc.x, cc.y);
+      buf[r][(x0 + 1) ^ mask] = make_uint4(upper.z, upper.w, cc.z, cc.w);
+    }
+  }
+  // The only block barrier publishes the transpose input, both scale panels
+  // and the expert bounds. The rowwise stores have already been issued.
+  __syncthreads();
+  const unsigned first = expert.x, height = expert.y;
+  const unsigned local = y - first;
+
+  // One matrix load transposes eight columns of a 64-row stripe.
+  // The row stride of the transposed output is this expert's height.
+#pragma unroll
+  for (unsigned t = 0; t < 8; ++t) {
+    const unsigned x8 = panel + t / 2 * 4;
+    const unsigned stripe = (t % 2) * 64;
+    const unsigned r = stripe + lane / 4 % 4 * 16 + lane / 16 * 8 + lane % 4;
+    const unsigned a = __cvta_generic_to_shared(&buf[r][x8 ^ transpose_slot_mask(r)]);
+    uint4 z;
+    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
+                 : "r"(a)
+                 : "memory");
+    const unsigned dst =
+        first * cols + (bx * 128 + x8 * 8 + lane / 4) * height + local + stripe + lane % 4 * 16;
+    asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(col + dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+  }
+  // Keep the four warps together through the transposed stores. Only two
+  // warps need to write the complete 512-byte scale panels.
+  if (panel == 0) {
+    const unsigned pr = (by * (static_cast<unsigned>(cols) / 128) + bx) * 512;
+    *reinterpret_cast<uint4*>(sr + pr + lane * 16) = *reinterpret_cast<uint4*>(rs[lane]);
+  }
+  if (panel == 1) {
+    const unsigned col_panel = first * (cols / 32) + (bx * (height / 128) + local / 128) * 512;
+    *reinterpret_cast<uint4*>(sc + col_panel + lane * 16) = *reinterpret_cast<uint4*>(cs[lane]);
+  }
+#endif
+}
+
 // Each CTA spans one 128-column scale panel. It issues the second 8 KiB load
 // before consuming the first, sharing the expert lookup and both output buffers.
 template <Output Mode>
@@ -559,6 +789,40 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
   using Large = std::integral_constant<int, 128>;
   constexpr int kLarge = 20 * 1024 * 1024;
   const auto total = int64_t{rows} * cols * batches;
+  // The private expert path requires a physically transposed second
+  // output. Keep dense batches, weights and public grouped casts unchanged.
+  if constexpr (Mode == Output::kTranspose && !std::is_same_v<Input, WeightList>) {
+    if (splits && row_stride == cols && rows % 128 == 0 && cols % 128 == 0 &&
+        rows / 32 <= 65535 && reinterpret_cast<uintptr_t>(src) % 16 == 0) {
+      // The original split lookup handles one warp of experts. Use the
+      // two-range lookup at every matrix size when there are more than 32.
+      if (groups > 32 ||
+          (total >= 16 * 1024 * 1024 && getenv<int>("NVTE_V900_MX_TRANSPOSE_TILE", 1))) {
+        alignas(128) CUtensorMap map{};
+        SimpleTensor tensor(const_cast<uint16_t*>(src), {}, DType::kBFloat16);
+        create_2D_tensor_map(map, tensor, rows, cols, 32, 128, cols, 0, 16);
+        auto run = [&](auto wide, auto adjacent) {
+          constexpr unsigned step = decltype(adjacent)::value;
+          const dim3 grid(cols / 128 * step, rows / (128 * step));
+          v900_warp_transpose_mxfp8<decltype(wide)::value, step><<<grid, 128, 0, stream>>>(
+              map, splits, groups, rows, cols, static_cast<Byte*>(row), static_cast<Byte*>(col),
+              static_cast<Byte*>(sr), static_cast<Byte*>(sc));
+        };
+        auto dispatch = [&](auto wide) {
+          if (rows % 256 == 0 && total <= 64 * 1024 * 1024)
+            run(wide, std::integral_constant<unsigned, 2>{});
+          else
+            run(wide, std::integral_constant<unsigned, 1>{});
+        };
+        if (groups <= 32)
+          dispatch(std::false_type{});
+        else
+          dispatch(std::true_type{});
+        NVTE_CHECK_CUDA(cudaGetLastError());
+        return;
+      }
+    }
+  }
   // Use TMA for contiguous activations with explicit splits and both outputs.
   // This grid uses a 64-row tile, so check its y extent independently.
   if constexpr (Mode == Output::kBoth ||
@@ -650,6 +914,12 @@ void v900_mxfp8_quantize_transpose(const void* input, const int64_t* splits, int
                                    void* sr, void* sc, cudaStream_t stream) {
 #if defined(__HGGCCC__)
   NVTE_CHECK(cuda::sm_arch() == 90, "MXFP8 expert transpose requires V900");
+  // Wider expert lists require the aligned, explicit-split path.
+  NVTE_CHECK(!splits || (groups > 0 && groups <= 32) ||
+                 (groups > 32 && groups <= 64 && rows > 0 && cols > 0 && rows % 128 == 0 &&
+                  cols % 128 == 0 && rows / 32 <= 65535 && row_stride == cols &&
+                  reinterpret_cast<uintptr_t>(input) % 16 == 0),
+             "Invalid V900 expert transpose shape or split count");
   launch_mxfp8(static_cast<const unsigned short*>(input), splits, groups, rows, cols, group_stride,
                row_stride, row, col, sr, sc, stream);
 #else

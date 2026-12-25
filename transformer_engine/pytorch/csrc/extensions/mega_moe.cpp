@@ -35,8 +35,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
   if (splits) {
     TORCH_CHECK(x.is_contiguous() && splits->device() == x.device() &&
                     splits->scalar_type() == at::kLong && splits->dim() == 1 &&
-                    splits->is_contiguous() && splits->numel() > 0 && splits->numel() <= 32,
-                "Expected contiguous input and 1..32 int64 expert sizes on the input device");
+                    splits->is_contiguous() && splits->numel() > 0 && splits->numel() <= 64,
+                "Expected contiguous input and 1..64 int64 expert sizes on the input device");
   } else {
     TORCH_CHECK((x.is_contiguous() || x.transpose(0, 1).is_contiguous()) && x.size(0) <= 65535,
                 "Expected contiguous group-major or token-major data");
