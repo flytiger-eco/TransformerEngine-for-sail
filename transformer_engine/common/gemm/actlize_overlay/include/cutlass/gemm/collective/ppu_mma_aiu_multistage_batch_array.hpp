@@ -213,13 +213,16 @@ struct CollectiveMma<
   // A split CTA may reserve some warps for the previous tile's epilogue.
   // A zero count retains the CTA-wide barriers of a regular collective.
   template <int MmaThreads = 0, bool IssueEarly = false, bool SingleIssuer = false,
+            bool StageOutput = false,
             class FrgTensorD, class TensorA, class TensorB, class FrgTensorC, class KTileIterator,
-            class ResidueMNK, class Next = NoPrefetch>
+            class ResidueMNK, class Next = NoPrefetch,
+            class LoadC = decltype(nullptr), int CStages = 0>
   CUTLASS_DEVICE void operator()(FrgTensorD& accum, TensorA gA, TensorB gB,
                                  FrgTensorC const& src_accum, KTileIterator k_tile_iter,
                                  int k_tile_count, ResidueMNK residue_mnk, int thread_idx,
                                  char* smem_buf, Next successor = {}, int* ring = nullptr,
-                                 bool preloaded = false, bool has_next = false) {
+                                 bool preloaded = false, bool has_next = false,
+                                 LoadC load_c = nullptr, cute::Int<CStages> = {}) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -228,12 +231,14 @@ struct CollectiveMma<
       "MainloopPPUCpAsync must have a pipeline mode in the smem layout.");
     static_assert(rank(SmemLayoutB{}) == 3,
       "MainloopPPUCpAsync must have a pipeline mode in the smem layout.");
-    // tile256x256 && !NT trans OR tile16x16, use sigle warp to issue AIU LOAD
+    // A linked stream can request separate issuers even on square tiles.
+    constexpr bool linked = !cute::is_same_v<Next, NoPrefetch>;
     static constexpr int WARP_NUM = cute::size(TiledMma{}) / 32;
-    static constexpr bool SplitAIU = !(size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256 &&
-                                     !(is_same_v<StrideA, cutlass::detail::TagToStrideA_t<layout::ColumnMajor>>
-                                       && is_same_v<StrideB, cutlass::detail::TagToStrideB_t<layout::RowMajor>>)) &&
-                                   WARP_NUM >= 2 && !SingleIssuer;
+    static constexpr bool square = size<0>(TileShape{}) == 256 && size<1>(TileShape{}) == 256;
+    static constexpr bool nt =
+        is_same_v<StrideA, cutlass::detail::TagToStrideA_t<layout::ColumnMajor>> &&
+        is_same_v<StrideB, cutlass::detail::TagToStrideB_t<layout::RowMajor>>;
+    static constexpr bool SplitAIU = WARP_NUM >= 2 && !SingleIssuer && (linked || !square || nt);
 
     auto sync_mma = []() {
       if constexpr (MmaThreads > 0) {
@@ -282,27 +287,28 @@ struct CollectiveMma<
     // A ragged reduction may explicitly opt in when a spare stage is available.
     constexpr bool early_issue = IssueEarly;
 #endif
-    constexpr bool linked = !cute::is_same_v<Next, NoPrefetch>;
     constexpr int prefill = early_issue ? DispatchPolicy::Stages - 1 : DispatchPolicy::Stages;
-    // A linked CTA inherits a rotated ring. Its previous tile already
-    // issued the prologue and waited for the first stage at the last MMA.
-    static_assert(!linked || (early_issue && DispatchPolicy::Stages == 3));
+    static_assert(!linked || (early_issue && (Stages == 3 || Stages == 4)));
+    static_assert(!CStages || (linked && Stages == 4 && !StageOutput &&
+                                (CStages == 2 || CStages == 4)));
+    // A staged epilogue uses the middle of the ring. Keep just A0 and B0
+    // at its two ends. An accumulating DW spends some drain slots loading C.
+    constexpr int retained = StageOutput ? 1 : CStages < prefill ? prefill - CStages : 0;
+    auto b_slot = [](int i) { return StageOutput ? (i + Stages - 1) % Stages : i; };
     const int base = linked ? *ring : 0;
-    if (linked && preloaded) {
-      k_tile = prefill;
-      k_tile_count -= prefill;
-    } else {
-      CUTLASS_PRAGMA_UNROLL
-      for (int k_pipe = 0; k_pipe < prefill; ++k_pipe) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < prefill; ++i) {
+      if (!linked || !preloaded || i >= retained) {
+        const int slot = CStages ? (base + i) % Stages : i;
         if (k_tile_count > 0) {
-          copy_aiu<SplitAIU>(gmem_tiled_copy_A, tAgA(_, _, _, k_tile), tAsA(_, _, _, k_pipe),
-                             gmem_tiled_copy_B, tBgB(_, _, _, k_tile), tBsB(_, _, _, k_pipe),
+          copy_aiu<SplitAIU>(gmem_tiled_copy_A, tAgA(_, _, _, k_tile), tAsA(_, _, _, slot),
+                             gmem_tiled_copy_B, tBgB(_, _, _, k_tile), tBsB(_, _, _, b_slot(slot)),
                              warp_idx);
         }
         cp_async_fence();
-        --k_tile_count;
-        ++k_tile;
       }
+      --k_tile_count;
+      ++k_tile;
     }
 
     //
@@ -349,14 +355,14 @@ struct CollectiveMma<
     int smem_pipe_write = early_issue ? (base == 0 ? prefill : base - 1) : base;
 
     Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
-    Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
+    Tensor tCsB_p = tCsB(_,_,_,b_slot(smem_pipe_read));
 
     // Size of the register pipeline
     auto K_BLOCK_MAX = size<2>(tCrA_copy_view);
     auto K_ATOM_PER_COPY = size<2>(tCrA) / size<2>(tCrA_copy_view);
 
     // Only the first tile must be ready for the initial register load.
-    if (!linked || !preloaded) {
+    if (!linked || !preloaded || retained < prefill) {
       cp_async_wait<prefill - 1>();
       sync_mma();
     }
@@ -371,41 +377,50 @@ struct CollectiveMma<
     // (K_BLOCK_MAX - 2 would never match and the loop would never advance).
     constexpr int K_ISSUE_BLOCK = (K_BLOCK_MAX == 1) ? 0 : K_BLOCK_MAX - 2;
 
-    auto issue_next = [&]() {
-      if (k_tile_count > 0) {
+    auto issue_next = [&](auto steady) {
+      if (steady || k_tile_count > 0) {
         copy_aiu<SplitAIU>(
           gmem_tiled_copy_A, tAgA(_,_,_,k_tile), tAsA(_,_,_,smem_pipe_write),
-          gmem_tiled_copy_B, tBgB(_,_,_,k_tile), tBsB(_,_,_,smem_pipe_write),
+          gmem_tiled_copy_B, tBgB(_,_,_,k_tile), tBsB(_,_,_,b_slot(smem_pipe_write)),
           warp_idx
         );
       } else if constexpr (linked) {
-        // The final two issues belong to the next independent output tile.
-        if (has_next) {
+        const int phase = -k_tile_count;
+        if constexpr (CStages) {
+          if (phase < CStages) load_c(phase);
+        }
+        if (has_next && phase >= CStages && phase < CStages + retained) {
           auto sa = gmem_thr_copy_A.partition_S(successor.a);
           auto sb = gmem_thr_copy_B.partition_S(successor.b);
-          copy_aiu<SplitAIU>(successor.loop.gmem_tiled_copy_A, sa(_, _, _, -k_tile_count),
+          copy_aiu<SplitAIU>(successor.loop.gmem_tiled_copy_A, sa(_, _, _, phase - CStages),
                              tAsA(_, _, _, smem_pipe_write), successor.loop.gmem_tiled_copy_B,
-                             sb(_, _, _, -k_tile_count), tBsB(_, _, _, smem_pipe_write), warp_idx);
+                             sb(_, _, _, phase - CStages), tBsB(_, _, _, b_slot(smem_pipe_write)),
+                             warp_idx);
         }
       }
       cp_async_fence();
     };
 
-    auto process_kblock_iterations = [&](auto k_block) {
-      if constexpr (early_issue) {
-        if (k_block == 0) issue_next();
+#if NVTE_MOE_STREAM_WGRAD || NVTE_MOE_DW_PREFETCH
+    constexpr bool streaming = linked;
+#else
+    constexpr bool streaming = false;
+#endif
+    auto process_kblock_iterations = [&](auto k_block, auto steady) {
+      if constexpr (early_issue && !streaming) {
+        if (k_block == 0) issue_next(steady);
       }
       // At the last k_block of this tile the next register block (0) belongs to
       // the next smem tile: re-slice the read view before the next prefetch.
       if (k_block == K_BLOCK_MAX - 1) {
         // Slice the smem_pipe_read smem
         tCsA_p = tCsA(_,_,_,smem_pipe_read);
-        tCsB_p = tCsB(_,_,_,smem_pipe_read);
+        tCsB_p = tCsB(_,_,_,b_slot(smem_pipe_read));
       }
 
       // Skip the smem->regs prefetch of the last k_block of the last k-tile:
       // no consumer is left for it.
-      bool is_last_k_block = (k_block == K_BLOCK_MAX - 1) && (k_tile_count == -prefill);
+      bool is_last_k_block = !steady && (k_block == K_BLOCK_MAX - 1) && (k_tile_count == -prefill);
       if (!is_last_k_block) {
         if constexpr (K_BLOCK_MAX == 1) {
           // Single k_block per tile: the tile about to be prefetched was
@@ -431,12 +446,15 @@ struct CollectiveMma<
 
       // Make the next read stage visible before any warp fetches from it.
       // All warps have finished reading the old stage when this barrier retires.
+      if constexpr (streaming) {
+        if (k_block == 0) issue_next(steady);
+      }
       if (k_block == K_ISSUE_BLOCK) {
         // Commit the smem for smem_pipe_read
         cp_async_wait<DispatchPolicy::Stages-2>();
         sync_mma();
 
-        if constexpr (!early_issue) issue_next();
+        if constexpr (!early_issue) issue_next(steady);
         // Advance the tile
         --k_tile_count;
         ++k_tile;
@@ -449,36 +467,35 @@ struct CollectiveMma<
       }
     };
 
-    // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
-    //
-    // Split out the first loop iteration to facilitate the use of mm instructions
-    for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
-    }); // for_each
-
-    // With a common compile-time reduction length, one complete three-stage
-    // rotation exposes fixed shared-memory offsets to the compiler.
+    auto run_tile = [&](auto steady) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{},
+               [&](auto k_block) { process_kblock_iterations(k_block, steady); });
+    };
+    if constexpr (streaming) {
+      // Four-stage reductions may have only the prefetched tiles.
+      if constexpr (Stages == 3) run_tile(cute::true_type{});
+      CUTLASS_PRAGMA_NO_UNROLL
+      while (k_tile_count > 0) run_tile(cute::true_type{});
+      // Drain while issuing transfers for the successor or the accumulator.
+      CUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < prefill; ++i) run_tile(cute::false_type{});
+    } else {
+      run_tile(cute::false_type{});
 #if NVTE_GG_COMMON_K
-    #pragma unroll 3
+#pragma unroll 3
 #else
-    CUTLASS_PRAGMA_NO_UNROLL
+      CUTLASS_PRAGMA_NO_UNROLL
 #endif
-    while (k_tile_count > -prefill) {
-      // Pipeline the outer products with a static for loop.
-      //
-      // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
-      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
-        process_kblock_iterations(k_block);
-      }); // for_each
+      while (k_tile_count > -prefill) run_tile(cute::false_type{});
     }
 
-    if constexpr (linked) *ring = smem_pipe_read;
+    if constexpr (linked) *ring = (smem_pipe_read + CStages) % Stages;
     // no need sync after remove useless AIU load
     // cp_async_wait<0>();
     // __syncthreads();
   }
   // Keep the K pipeline active across adjacent N tiles.
-  template <bool ShortReduction = false, class Acc, class TensorA, class TensorB, class AfterNTile>
+  template <bool ShortReduction = false, bool StageOutput = false, class Acc, class TensorA, class TensorB, class AfterNTile>
   CUTLASS_DEVICE void compute_nexpand(Acc& accum, TensorA gA, TensorB gB,
                                       int k_tiles_per_n, int thread_idx, char* smem_buf,
                                       AfterNTile&& after_n_tile, int n_tile_start, int columns = 4) {
@@ -553,30 +570,39 @@ struct CollectiveMma<
     copy(smem_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_view(_,_,Int<0>{}));
     copy(smem_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_view(_,_,Int<0>{}));
 
-    int consumed_k = 0;
+    int consumed_k = 0, consumed_n = 0;
+    int epilogue_stages[2] = {};
+    // Keep the next B fragment ready across the MMA. Short FC2 gradients
+    // with nine output tiles defer A until the current operand is consumed.
+#if NVTE_MOE_WGRAD_M128 && NVTE_MOE_COMMON_N == 2304 && NVTE_MOE_WEIGHT_ROWS == 5120
+    constexpr bool late_a = ShortReduction;
+#else
+    constexpr bool late_a = false;
+#endif
     auto process_kblock = [&](auto k_block) {
       if (k_block == K_BLOCK_MAX - 1) {
         tCsA_p = tCsA(_,_,_,read_pipe);
         tCsB_p = tCsB(_,_,_,read_pipe);
       }
       bool last = k_block == K_BLOCK_MAX - 1 && remaining == -DispatchPolicy::Stages;
-      if (!last) {
-        if constexpr (ShortReduction) {
-          static_assert(K_BLOCK_MAX > 1);
-          // The freed stage was refilled one block ago. Wait for the next
-          // read stage only, leaving the new transfer in flight.
-          if (k_block == K_BLOCK_MAX - 1) {
-            cp_async_wait<1>();
+      auto load_next = [&]() {
+        if (!last) {
+          if constexpr (ShortReduction) {
+            static_assert(K_BLOCK_MAX > 1 && !StageOutput);
+            if (k_block == K_BLOCK_MAX - 1) {
+              cp_async_wait<1>();
+              __syncthreads();
+            }
+          } else if constexpr (K_BLOCK_MAX == 1) {
+            cp_async_wait<DispatchPolicy::Stages - 2>();
             __syncthreads();
           }
-        } else if constexpr (K_BLOCK_MAX == 1) {
-          cp_async_wait<DispatchPolicy::Stages-2>();
-          __syncthreads();
+          auto next = (k_block + Int<1>{}) % K_BLOCK_MAX;
+          if constexpr (!late_a) copy(smem_copy_A, tCsA_p(_, _, next), tCrA_view(_, _, next));
+          copy(smem_copy_B, tCsB_p(_, _, next), tCrB_view(_, _, next));
         }
-        auto next = (k_block + Int<1>{}) % K_BLOCK_MAX;
-        copy(smem_copy_A, tCsA_p(_,_,next), tCrA_view(_,_,next));
-        copy(smem_copy_B, tCsB_p(_,_,next), tCrB_view(_,_,next));
-      }
+      };
+      if constexpr (!StageOutput || K_BLOCK_MAX == 1) load_next();
       CUTLASS_PRAGMA_UNROLL
       for (int atom = 0; atom < K_ATOM_PER_COPY; ++atom) {
         auto idx = k_block * K_ATOM_PER_COPY + atom;
@@ -584,25 +610,62 @@ struct CollectiveMma<
         cute::transform(tCrB(_,_,idx), TransformB{});
         cute::gemm(tiled_mma, accum, tCrA(_,_,idx), tCrB(_,_,idx), accum);
       }
+      if constexpr (late_a) {
+        if (!last) {
+          auto next = (k_block + Int<1>{}) % K_BLOCK_MAX;
+          copy(smem_copy_A, tCsA_p(_, _, next), tCrA_view(_, _, next));
+        }
+      }
+      if constexpr (StageOutput && K_BLOCK_MAX > 1) load_next();
       if (k_block == K_ISSUE_BLOCK) {
         if constexpr (!ShortReduction) cp_async_wait<DispatchPolicy::Stages-2>();
         __syncthreads();
-        issue_stage(read_pipe, cute::false_type{});
+        if constexpr (StageOutput) {
+          if (consumed_k + 2 >= k_tiles_per_n) {
+            const int half = consumed_k + 2 - k_tiles_per_n;
+            epilogue_stages[half] = read_pipe;
+            auto a = sA(_, _, read_pipe);
+            auto b = sB(_, _, read_pipe);
+            after_n_tile(consumed_n, half, raw_pointer_cast(a.data()), raw_pointer_cast(b.data()),
+                         raw_pointer_cast(a.data()), raw_pointer_cast(b.data()));
+            cp_async_fence();
+          } else {
+            issue_stage(read_pipe, cute::false_type{});
+          }
+        } else {
+          issue_stage(read_pipe, cute::false_type{});
+        }
         if (++read_pipe == DispatchPolicy::Stages) read_pipe = 0;
       }
     };
-    int consumed_n = 0;
     auto finish_n_tile = [&]() {
       if (++consumed_k == k_tiles_per_n) {
-        // The next column is in flight. The store/reset callback leaves the A/B stage pointers unchanged.
-        after_n_tile(consumed_n++);
+        // 下一列已经在飞；回调写回/初始化策略不改变 A/B stage 指针。
+        if constexpr (StageOutput) {
+          // The two retired A/B stages hold four quarters of the old BF16 gradient.
+          cp_async_wait<0>();
+          __syncthreads();
+          auto a0 = sA(_, _, epilogue_stages[0]);
+          auto b0 = sB(_, _, epilogue_stages[0]);
+          auto a1 = sA(_, _, epilogue_stages[1]);
+          auto b1 = sB(_, _, epilogue_stages[1]);
+          after_n_tile(consumed_n++, 2, raw_pointer_cast(a0.data()), raw_pointer_cast(b0.data()),
+                       raw_pointer_cast(a1.data()), raw_pointer_cast(b1.data()));
+          __syncthreads();
+          issue_stage(epilogue_stages[0], cute::false_type{});
+          issue_stage(epilogue_stages[1], cute::false_type{});
+        } else {
+          after_n_tile(consumed_n++);
+        }
         consumed_k = 0;
       }
     };
-    for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-      process_kblock(k_block);
-    });
-    finish_n_tile();
+    // Short reductions already have both operands in flight. Keep the first
+    // iteration in the loop to reduce the instruction footprint of the epilogue.
+    if constexpr (!ShortReduction) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) { process_kblock(k_block); });
+      finish_n_tile();
+    }
 #if NVTE_GG_COMMON_K
     #pragma unroll 3
 #else

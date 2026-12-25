@@ -15,20 +15,28 @@ import torch.distributed._symmetric_memory as symm
 import triton
 import triton.language as tl
 
-from ._mega_moe_peer import _workspace
+from ._mega_moe_peer import _collective_allocation, _workspace
 
 
-_MAX_LOCAL_EXPERTS = 48
+_MAX_LOCAL_EXPERTS = 64
 
 
 def _expert_capacity(world):
-    # All ranks must allocate the same histogram, including ineligible ranks.
     return 112 if world == 8 else _MAX_LOCAL_EXPERTS
 
 
 @triton.jit
 def _count_blocks(
-    ids, hist, slots, k, s0, s1, experts, WORLD: tl.constexpr, BINS: tl.constexpr, B: tl.constexpr
+    ids,
+    hist,
+    slots,
+    k,
+    s0,
+    s1,
+    experts,
+    WORLD: tl.constexpr,
+    BINS: tl.constexpr,
+    B: tl.constexpr,
 ):
     block = tl.program_id(0)
     slot = block * B + tl.arange(0, B)
@@ -55,24 +63,36 @@ def _scan_blocks(
     tokens,
     k,
     eligible,
-    clamp_bits,
     BINS: tl.constexpr,
+    REPORT_BINS: tl.constexpr,
     B: tl.constexpr,
+    beta_or_clamp_bits,
+    linear_beta_bits,
 ):
     expert = tl.program_id(0)
     index = tl.arange(0, B)
     count = tl.load(hist + index * (BINS + 2) + expert, index < blocks, 0)
     if expert < BINS:
         tl.store(prefix + index * BINS + expert, tl.cumsum(count) - count, index < blocks)
-    tl.store(header + expert, tl.sum(count, 0))
+    # Ranks may have different histogram sizes. Keep status at a fixed offset.
+    slot = tl.where(expert < BINS, expert, REPORT_BINS + expert - BINS)
+    tl.store(header + slot, tl.sum(count, 0))
     if expert == 0:
-        tl.store(header + (BINS + 2), experts)
-        tl.store(header + (BINS + 3), hidden)
-        tl.store(header + (BINS + 4), width)
-        tl.store(header + (BINS + 5), tokens)
-        tl.store(header + (BINS + 6), k)
-        tl.store(header + (BINS + 7), eligible)
-        tl.store(header + (BINS + 8), clamp_bits)
+        tl.store(header + (REPORT_BINS + 2), experts)
+        tl.store(header + (REPORT_BINS + 3), hidden)
+        tl.store(header + (REPORT_BINS + 4), width)
+        tl.store(header + (REPORT_BINS + 5), tokens)
+        tl.store(header + (REPORT_BINS + 6), k)
+        tl.store(header + (REPORT_BINS + 7), eligible)
+        # SiTU and clamped SwiGLU are mutually exclusive. Reuse the recipe
+        # words and compare FP32 bit patterns, including subnormal limits.
+        tl.store(header + (REPORT_BINS + 8), beta_or_clamp_bits)
+        tl.store(header + (REPORT_BINS + 9), linear_beta_bits)
+
+
+@triton.jit
+def _varies(values):
+    return tl.min(values, 0) != tl.max(values, 0)
 
 
 @triton.jit
@@ -91,9 +111,13 @@ def _bases(
     owner = tl.program_id(0)
     expert = tl.arange(0, NE)
     source = tl.arange(0, WORLD)
+    if WORLD <= 32:
+        headers = _peer(reports, source)
+    else:
+        headers = reports + source * (BINS + 10)
     count = tl.load(
-        reports + source[:, None] * (BINS + 9) + owner * E + expert[None, :],
-        expert[None, :] < E,
+        headers[:, None] + owner * E + expert[None, :],
+        (expert[None, :] < E) & (owner * E + expert[None, :] < BINS),
         0,
     )
     total = tl.sum(count, 0)
@@ -103,46 +127,74 @@ def _bases(
     tl.store(bases + owner * E + expert, begin + previous, expert < E)
     tl.store(report + owner, tl.sum(padded, 0))
     if owner == rank:
-        counts = reports + source * (BINS + 9)
-        bad = tl.max(tl.load(counts + BINS), 0) != 0
-        dropped = tl.load(counts + (BINS + 1))
-        experts = tl.load(counts + (BINS + 2))
-        hidden = tl.load(counts + (BINS + 3))
-        width = tl.load(counts + (BINS + 4))
-        tokens = tl.load(counts + (BINS + 5))
-        topk = tl.load(counts + (BINS + 6))
-        flags = tl.load(counts + (BINS + 7))
-        limits = tl.load(counts + (BINS + 8))
+        bad = tl.max(tl.load(headers + BINS), 0) != 0
+        dropped = tl.load(headers + (BINS + 1))
+        experts = tl.load(headers + (BINS + 2))
+        hidden = tl.load(headers + (BINS + 3))
+        width = tl.load(headers + (BINS + 4))
+        tokens = tl.load(headers + (BINS + 5))
+        topk = tl.load(headers + (BINS + 6))
+        flags = tl.load(headers + (BINS + 7))
         eligible = flags & 1
         bf16, grad = flags & 4, flags & 2
-        situ = flags & 8
         cap = tl.max(tokens, 0)
-        mismatch = (tl.min(experts, 0) != tl.max(experts, 0)) | (
-            tl.min(hidden, 0) != tl.max(hidden, 0)
-        )
+        minimum_cap = tl.where(tl.max(topk, 0) == 6, 1024, 2048)
+        if WORLD == 8 and E == 32:
+            # This narrow MLP supports half-filled owner tiles without falling
+            # back to recomputation. All ranks select from the same reports.
+            narrow_mlp = (
+                (tl.max(hidden, 0) == 3072) & (tl.max(width, 0) == 1024) & (tl.max(topk, 0) == 8)
+            )
+            minimum_cap = tl.where(narrow_mlp, 512, minimum_cap)
+        if WORLD == 8 and E == 64:
+            h, i = tl.max(hidden, 0), tl.max(width, 0)
+            short_bf16 = tl.min(bf16, 0) != 0
+            supported = (
+                ((h == 4096) & (i == 1024))
+                | ((h == 8192) & (i == 2048))
+                | ((h == 2560) & (i == 640))
+            )
+            minimum_cap = tl.where(
+                short_bf16 & supported & (tl.max(topk, 0) == 10), 512, minimum_cap
+            )
+        mismatch = _varies(experts) | _varies(hidden)
         fallback = (
             (tl.min(eligible, 0) == 0)
-            | (tl.min(width, 0) != tl.max(width, 0))
-            | (tl.min(topk, 0) != tl.max(topk, 0))
-            | (cap < tl.where(tl.max(topk, 0) == 6, 1024, 2048))
+            | _varies(width)
+            | _varies(topk)
+            | (cap < minimum_cap)
             | (tl.sum(tokens.to(tl.int64) * topk, 0) + E * 256 >= 2147483648)
         )
-        status = tl.where(bad, 2, tl.where(mismatch, 3, tl.where(fallback, 1, 0)))
-        # Producers and owners must agree on the high word of each packed probability.
-        if WORLD == 8 and E == 112:
-            fanout = flags & 16
-            mismatch = tl.min(fanout, 0) != tl.max(fanout, 0)
-            status = tl.where((status == 0) & mismatch, 7, status)
+        status = tl.where(bad, 2, tl.where(fallback, 1, 0))
+        status = tl.where(_varies(flags & 128), 9, status)
+        beta_or_clamp = tl.load(headers + (BINS + 8))
+        linear_beta = tl.load(headers + (BINS + 9))
+        recipe_mismatch = _varies(beta_or_clamp) | _varies(linear_beta)
+        recipe_error = tl.where(tl.max(flags & 16, 0) != 0, 10, 16)
+        status = tl.where(recipe_mismatch, recipe_error, status)
+        status = tl.where(_varies(flags & 32), 8, status)
+        # Training can stay fused under no_grad (e.g. checkpointing). Check the
+        # residual policy before either a fused launch or fallback collectives.
+        residual_mismatch = _varies(flags & 2048)
+        status = tl.where((status <= 1) & residual_mismatch, 14, status)
+        status = tl.where(_varies(flags & 16), 7, status)
+        status = tl.where(_varies(flags & 4096), 15, status)
+        status = tl.where(mismatch, 3, status)
         # A non-training rank participates in this same gather before falling back.
         # Check the mode first so every participant raises the same error.
-        status = tl.where(tl.min(limits, 0) != tl.max(limits, 0), 8, status)
-        status = tl.where(tl.min(situ, 0) != tl.max(situ, 0), 6, status)
-        status = tl.where(tl.min(grad, 0) != tl.max(grad, 0), 5, status)
-        status = tl.where(tl.min(bf16, 0) != tl.max(bf16, 0), 4, status)
+        status = tl.where(_varies(grad), 5, status)
+        status = tl.where(_varies(bf16), 4, status)
+        grad_mode = flags & (256 | 512)
+        status = tl.where(_varies(grad_mode), 13, status)
+        status = tl.where(
+            (tl.min(flags & 1024, 0) == 0)
+            | ((tl.max(flags & 256, 0) != 0) & (tl.min(grad, 0) == 0)),
+            12,
+            status,
+        )
         tl.store(report + WORLD, status)
         tl.store(report + WORLD + 1, cap)
-        tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 9) + (BINS + 1)))
-        tl.store(report + WORLD + 3, tl.max(dropped, 0))
+        tl.store(report + WORLD + 2, tl.sum(tl.where(source == rank, dropped, 0), 0))
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
         # padding has zero input and adds no contributions to either weight gradient.
@@ -168,6 +220,7 @@ def _max_index(a, b):
 def _push(
     ids,
     probs,
+    restore,
     prefix,
     bases,
     peers,
@@ -207,8 +260,12 @@ def _push(
         owner = expert // E
         head = tl.full((B,), 1, tl.int1)
         successor = tl.full((B,), 2147483647, tl.int32)
-        for k in tl.static_range(TOPK):
-            other_slot = source_slot // TOPK * TOPK + k
+    # Return y and dX in stable expert order. For complete rows reuse the
+    # fanout sort. Top-6 and top-10 can span two blocks, so compare all source IDs.
+    ordinal = tl.full((B,), 0, tl.int32)
+    for k in tl.static_range(TOPK):
+        other_slot = source_slot // TOPK * TOPK + k
+        if FANOUT:
             other_lane = tl.gather(inverse, other_slot % B, 0)
             same = (other_slot // B == block) & (tl.gather(owner, other_lane, 0) == owner)
             other_row = tl.gather(row, other_lane, 0)
@@ -216,13 +273,24 @@ def _push(
             successor = tl.minimum(
                 successor, tl.where(same & (other_row > row), other_row, 2147483647)
             )
+        if FANOUT and B % TOPK == 0:
+            before = other_lane < lane
+        else:
+            other = tl.load(ids + source_slot // TOPK * is0 + k * is1, source_slot < n, -1)
+            other = tl.where(other >= 0, other, BINS)
+            before = (other < expert) | ((other == expert) & (other_slot < source_slot))
+        ordinal += before.to(tl.int32)
+    if FANOUT:
         # A chain only moves forward in packed-row order. The pull for a projected
         # prefix therefore also populates every duplicate row needed by the prefix.
         link = tl.where(successor == 2147483647, 0, successor + 1)
         link = tl.where(head, link, ~link)
     prob = tl.load(probs + source_slot // TOPK * ps0 + source_slot % TOPK * ps1, valid, 0)
     target = _peer(peers, expert // E) + 2 * row.to(tl.int64)
-    route = ((tl.full((1,), 0, tl.int64) + rank) << 32) | source_slot.to(tl.int64)
+    # The caller zeros skipped slots. Keep their distinct indices to recover dP.
+    tl.store(restore + source_slot, ordinal, source_slot < n)
+    ordered_slot = source_slot // TOPK * TOPK + ordinal
+    route = ((tl.full((1,), 0, tl.int64) + rank) << 32) | ordered_slot.to(tl.int64)
     tl.store(target, route, valid)
     if FANOUT:
         bits = prob.to(tl.uint32, bitcast=True).to(tl.uint64)
@@ -257,33 +325,33 @@ def _push_grad(
     peers,
     n,
     B: tl.constexpr,
+    PARTS: tl.constexpr = 1,
+    BLOCK_PARTS: tl.constexpr = 1,
 ):
     row = tl.program_id(0) * B + tl.arange(0, B)
     entry = tl.load(route + row, row < n, -1)
     valid = entry >= 0
     peer = _peer(peers, (entry >> 32).to(tl.int32))
     slot = (entry & 0xFFFFFFFF).to(tl.int32)
-    tl.store(peer + slot, tl.load(dp + row, valid, 0), valid)
+    if PARTS > 1:
+        col = tl.arange(0, BLOCK_PARTS)
+        partial = tl.load(
+            dp + row[:, None].to(tl.int64) * PARTS + col[None, :],
+            valid[:, None] & (col[None, :] < PARTS),
+            0.0,
+        )
+        value = tl.sum(partial, 1)
+    else:
+        value = tl.load(dp + row, valid, 0)
+    tl.store(peer + slot, value, valid)
 
 
 class _Scratch:
     def __init__(self, group, device, count):
         # A rank that fails to allocate must still reach its peers before rendezvous.
-        failed = torch.zeros(1, dtype=torch.int32, device=device)
-        error = None
-        try:
+        status = torch.empty(1, dtype=torch.int32, device=device)
+        with _collective_allocation(group, status):
             self.storage = symm.empty(count, device=device, dtype=torch.int64)
-        except RuntimeError as exc:
-            error = exc
-            failed.fill_(2 if isinstance(exc, torch.OutOfMemoryError) else 1)
-        dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
-        status = failed.item()
-        if status:
-            if error is not None:
-                raise error
-            if status == 2:
-                raise torch.OutOfMemoryError("A peer could not allocate the MegaMoE route buffer")
-            raise RuntimeError("A peer could not allocate the MegaMoE route buffer")
         self.handle = symm.rendezvous(self.storage, group)
         self.peers = [
             self.handle.get_buffer(rank, self.storage.shape, self.storage.dtype)
@@ -313,18 +381,19 @@ def _finish(state):
 
 @dataclass
 class TrainingRoute:
+    """Rank-local metadata saved by the training graph."""
+
     group: dist.ProcessGroup
     cap: int
     tokens: int
     topk: int
     dropped: bool
-    any_dropped: bool
-    fuse_fc2_grads: bool
-    situ: bool = False
+    fuse_fc2_grads: bool = False
     clamp_value: float = 0.0
 
 
 def stage_source(local, source, cap, topk, dropped):
+    """Stage source rows and clear any result slots skipped by routing."""
     tokens, hidden = source.shape
     local[:tokens].copy_(source)
     slots = local[cap : cap + tokens * topk].view(tokens, topk, hidden)
@@ -333,59 +402,103 @@ def stage_source(local, source, cap, topk, dropped):
     return slots
 
 
-def _gather_headers(header, group):
-    reports = header.new_empty((group.size(), header.numel()))
-    dist.all_gather_into_tensor(reports.view(-1), header, group=group)
-    return reports
+def _header_pages(state, group, device, count):
+    # Each rank writes its own header. The next barrier retires all remote
+    # reads of the previous page before it can be reused. Capacity is fixed
+    # per group, including on fallback or mismatched expert counts.
+    if not hasattr(state, "training_headers"):
+        stride = triton.cdiv(count, 32) * 32
+        scratch = _Scratch(group, device, stride)
+        # Rejected calls can inspect a wider prefix than a peer wrote.
+        # Initialize the unused tail once. Only admitted counts are consumed.
+        scratch.storage.zero_()
+        pages = tuple(p.view(torch.int32).view(2, stride) for p in scratch.peers)
+        state.training_headers = scratch, tuple(zip(*pages))
+        state.header_page = 0
+    scratch, pages = state.training_headers
+    return scratch, pages[state.header_page]
 
 
-def _clamp_bits(limit):
-    # Zero means disabled. Compare the exact FP32 operand used by the kernels.
-    return struct.unpack("i", struct.pack("f", limit))[0]
+def _fp32_bits(value):
+    return struct.unpack("i", struct.pack("f", value))[0]
 
 
-def agree_fallback_mode(x, group, bf16, grad, situ=False, clamp_value=0.0):
-    """Match the training histogram gather without accessing routes in non-training modes."""
-    flags = (int(situ) << 3) | (int(bf16) << 2) | (int(grad) << 1)
-    bins = triton.next_power_of_2(group.size() * _expert_capacity(group.size()))
-    header = torch.full((bins + 9,), flags, dtype=torch.int32, device=x.device)
-    bits = _clamp_bits(clamp_value)
-    header[-1].fill_(bits)
-    modes, limits = zip(*_gather_headers(header, group)[:, -2:].tolist())
-    if any(bool(m & 4) != bf16 for m in modes):
-        raise ValueError("Expert-parallel input dtype must match on every rank")
-    if any(bool(m & 2) != grad for m in modes):
-        raise ValueError("Expert-parallel grad mode must match on every rank")
-    if any(bool(m & 8) != situ for m in modes):
-        raise ValueError("Expert activation must match on every rank")
-    if any(limit != bits for limit in limits):
-        raise ValueError("SwiGLU clamp must match on every rank")
+_ROUTE_ERRORS = {
+    2: "Expected expert IDs in range or -1",
+    3: "Expert-parallel input width and expert count must match on every rank",
+    4: "Expert-parallel input dtype must match on every rank",
+    5: "Expert-parallel grad mode must match on every rank",
+    9: "Expert-parallel training mode must match on every rank",
+    16: "SwiGLU clamp must match on every rank",
+    15: "NVTE_MOE_K3_FANOUT must match on every rank",
+    7: "Expert-parallel activation must match on every rank",
+    8: "Expert-parallel shared GEMM policy must match on every rank",
+    10: "Expert-parallel SiTU parameters must match on every rank",
+    12: "Invalid weight_grad_buffers: expected independent aligned contiguous BF16/FP32 "
+    "destinations matching the expert weights with grad enabled. "
+    "accumulate requires external buffers",
+    13: "Expert-parallel external weight gradient and accumulation policy must match on every rank",
+    14: "Expert-parallel shared residual policy must match on every rank",
+}
 
 
-def prepare(x, ids, probs, experts, width, aligned, group, situ=False, clamp_value=0.0, grad=True):
+def prepare(
+    x,
+    ids,
+    probs,
+    experts,
+    width,
+    aligned,
+    group,
+    *,
+    fanout=True,
+    mode=(True, True),
+    active=True,
+    training=False,
+    activation=(False, 4.0, 25.0),
+    shared=False,
+    shared_residual=False,
+    grad_mode=(False, False, True),
+    situ=None,
+    clamp_value=0.0
+):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
-    bins = triton.next_power_of_2(world * _expert_capacity(world))
+    state = _workspace(group)
+    report_bins = triton.next_power_of_2(world * _expert_capacity(world))
     tokens, k = ids.shape
     hidden = x.size(1)
-    slots = ids.numel()
+    if situ is not None:
+        activation = (situ, *activation[1:])
     k3 = (world, experts, hidden, width, k) == (8, 112, 3584, 3072, 16)
-    k3_fanout = k3 and situ and os.getenv("NVTE_MOE_K3_FANOUT", "1") == "1"
+    k3_fanout = k3 and os.getenv("NVTE_MOE_K3_FANOUT", "1") == "1"
+    limit = 112 if k3 else _MAX_LOCAL_EXPERTS
+    slots = ids.numel()
     eligible = (
-        (k3 or (not situ and k in (6, 8) and experts <= _MAX_LOCAL_EXPERTS))
-        and 0 < width <= 16384
-        and width % 256 == 0
+        active
+        and k in (6, 8, 10, 16)
+        and 256 <= width <= 16384
+        and width % 128 == 0
         and hidden > 0
         and hidden % 256 == 0
-        and 0 < experts <= _expert_capacity(world)
+        and 0 < experts <= limit
         and aligned
         and slots + experts * 256 < 2**31
     )
-    kwargs = dict(device=x.device, dtype=torch.int32)
+    # Compact the per-CTA histogram independently of the rank-uniform report.
+    bins = triton.next_power_of_2(max(256, world * experts)) if eligible else 256
+    if eligible:
+        ids, probs = ids.resolve_neg(), probs.resolve_neg()
+    kwargs = {"device": x.device, "dtype": torch.int32}
     blocks = max(1, triton.cdiv(slots, 256)) if eligible else 1
     hist = torch.empty((blocks, bins + 2), **kwargs)
     prefix = torch.empty((blocks, bins), **kwargs)
-    header = torch.empty(bins + 9, **kwargs)
+    rank = group.rank()
+    if world <= 32:
+        header_scratch, reports = _header_pages(state, group, x.device, report_bins + 10)
+        header = reports[rank]
+    else:
+        header = torch.zeros(report_bins + 10, **kwargs)
     _count_blocks[(blocks,)](
         ids,
         hist,
@@ -408,50 +521,78 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False, clamp_val
         width,
         tokens,
         k,
-        (int(k3_fanout) << 4) | (int(situ) << 3) | 4 | (int(grad) << 1) | int(eligible),
-        _clamp_bits(clamp_value),
+        (
+            int(mode[0]) * 4
+            | int(mode[1]) * 2
+            | int(activation[0]) * 16
+            | int(shared) * 32
+            | int(training) * 128
+            | int(grad_mode[0]) * 256
+            | int(grad_mode[1]) * 512
+            | int(grad_mode[2]) * 1024
+            | int(shared_residual) * 2048
+            | int(k3_fanout) * 4096
+            | int(eligible)
+        ),
         bins,
+        report_bins,
         triton.next_power_of_2(scan_blocks),
+        _fp32_bits(activation[1] if activation[0] else clamp_value),
+        _fp32_bits(activation[2]) if activation[0] else 0,
     )
     if blocks > scan_blocks:
         cumulative = torch.cumsum(hist, dim=0, dtype=torch.int32)
         torch.sub(cumulative[:, :bins], hist[:, :bins], out=prefix)
-        header[: bins + 2].copy_(cumulative[-1])
-    reports = _gather_headers(header, group)
-    rank = group.rank()
+        header[:bins].copy_(cumulative[-1, :bins])
+        header[report_bins : report_bins + 2].copy_(cumulative[-1, bins:])
+    if world <= 32:
+        header_scratch.handle.barrier(channel=0)
+        state.header_page ^= 1
+    else:
+        reports = header.new_empty((world, header.numel()))
+        dist.all_gather_into_tensor(reports.view(-1), header, group=group)
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
-    e = min(experts, _expert_capacity(world))
+    e = min(experts, limit)
     bases = torch.empty(world * e, **kwargs)
     offsets = torch.empty(e + 1, **kwargs)
     sizes = torch.empty(2 * e, **kwargs)
-    summary = torch.empty(world + 4, **kwargs)
+    summary = torch.empty(world + 3, **kwargs)
     _bases[(world,)](
-        reports, bases, offsets, sizes, summary, rank, e, triton.next_power_of_2(e), world, bins
+        reports,
+        bases,
+        offsets,
+        sizes,
+        summary,
+        rank,
+        e,
+        triton.next_power_of_2(e),
+        world,
+        report_bins,
     )
     host = summary.cpu().tolist()
-    status, cap, dropped, any_dropped = host[world:]
-    if status == 8:
-        raise ValueError("SwiGLU clamp must match on every rank")
-    if status == 7:
-        raise ValueError("NVTE_MOE_K3_FANOUT must match on every rank")
-    if status == 6:
-        raise ValueError("Expert activation must match on every rank")
-    if status == 4:
-        raise ValueError("Expert-parallel input dtype must match on every rank")
-    if status == 5:
-        raise ValueError("Expert-parallel grad mode must match on every rank")
-    if status == 2:
-        raise ValueError("Expected expert IDs in range or -1")
-    if status == 3:
-        raise ValueError("Expert-parallel input width and expert count must match on every rank")
+    status, cap, dropped = host[world:]
+    if world <= 32 and status:
+        # A rejected call has no payload rendezvous to protect peer reads
+        # if the caller immediately destroys the group.
+        header_scratch.handle.barrier(channel=1)
+        torch.cuda.current_stream(x.device).synchronize()
+    if status in _ROUTE_ERRORS:
+        raise ValueError(_ROUTE_ERRORS[status])
     if status:
         return None
     rows = host[rank]
-    # Narrow Dgrad2 projections favor fanout. K3 can also reuse a source row
-    # across several experts on the same owner, despite its wider projection.
-    use_fanout = width <= 2 * 256 or k3_fanout
+    # Reuse each remote source row across experts on the same owner. Wider
+    # SwiGLU layers amortize the link table even when top-k is below EP.
+    use_fanout = fanout and (
+        width <= 512
+        or (world == 8 and (hidden, width, k) == (2048, 768, 8) and cap >= 2048)
+        or (width <= 1024 and hidden >= 3 * width and k >= world)
+        or (world <= 32 and k in (8, 10) and width <= 2048 and hidden >= 3 * width)
+        or (world, experts, hidden, width, k, cap) == (8, 48, 5120, 2304, 6, 1024)
+        or k3_fanout
+        or (not k3 and activation[0] and (hidden, width, k) == (3584, 3072, 16))
+    )
     # Storage is shared across steps. The results saved for backward have independent lifetimes.
-    state = _workspace(group)
     with state.lock:
         scratch = _scratch(group, x.device, max(2 * max(host[:world]), (cap * k + 1) // 2))
         peers = state.buffers(group, ((1 + k) * cap, hidden), x)
@@ -459,10 +600,12 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False, clamp_val
         # It protects the previous generation's local reads of routes and output slots.
         scratch.handle.barrier(channel=0)
         output_slots = stage_source(peers[rank], x, cap, k, bool(dropped))
+        inverse = ids.new_empty(ids.shape, dtype=torch.long)
         if slots:
             _push[(blocks,)](
                 ids,
                 probs,
+                inverse,
                 prefix,
                 bases,
                 tuple(scratch.peers),
@@ -494,34 +637,114 @@ def prepare(x, ids, probs, experts, width, aligned, group, situ=False, clamp_val
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
-    # All owners must use the same backward launch sequence before the next
-    # routing collective. The header already gives every rank the padded row counts.
     fuse_fc2_grads = (
-        world == 8 and width == 512 and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
+        not shared
+        and world == 8
+        and width == 512
+        and k == 8
+        and all(130 * 256 <= n <= 149 * 256 for n in host[:world])
     )
-    plan = TrainingRoute(
-        group, cap, tokens, k, bool(dropped), bool(any_dropped), fuse_fc2_grads, situ, clamp_value
+    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), fuse_fc2_grads, clamp_value)
+    return (
+        plan,
+        route,
+        tiles,
+        offsets,
+        packed_prob,
+        (peers, output_slots),
+        sizes[e:],
+        links,
+        inverse,
     )
-    return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 
-def return_grad(dp, route, plan):
-    """Write the owner gradient to its unique source slot, leaving skipped slots at zero."""
-    state = _workspace(plan.group)
-    with state.lock:
-        scratch = _scratch(plan.group, dp.device, (plan.cap * plan.topk + 1) // 2)
-        rank = plan.group.rank()
-        values = scratch.grad_peers[rank][: plan.tokens * plan.topk].view(plan.tokens, plan.topk)
-        scratch.handle.barrier(channel=0)
-        if plan.any_dropped:
-            if plan.dropped:
-                values.zero_()
-            scratch.handle.barrier(channel=1)
-        if route.numel():
-            _push_grad[(triton.cdiv(route.numel(), 256),)](
-                route, dp, tuple(scratch.grad_peers), route.numel(), 256
-            )
-        scratch.handle.barrier(channel=2)
-        result = values.clone()
-        scratch.done.record(torch.cuda.current_stream(dp.device))
-    return result
+@triton.jit
+def _selected_routes(
+    prob,
+    mask,
+    ids,
+    weights,
+    tokens,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    expert = tl.arange(0, E)
+    index = row[:, None] * E + expert[None, :]
+    selected = tl.load(mask + index, row[:, None] < tokens, 0).to(tl.int32)
+    # Keep the first K selected experts in ID order, including zero scores.
+    slot = tl.cumsum(selected, axis=1) - 1
+    valid = (selected != 0) & (slot < K) & (row[:, None] < tokens)
+    value = tl.load(prob + index, valid, 0.0)
+    tl.store(ids + row[:, None] * K + slot, expert[None, :], valid)
+    tl.store(weights + row[:, None] * K + slot, value, valid)
+    col = tl.arange(0, 16)
+    missing = (
+        (row[:, None] < tokens)
+        & (col[None, :] < K)
+        & (col[None, :] >= tl.sum(selected, axis=1)[:, None])
+    )
+    tl.store(ids + row[:, None] * K + col[None, :], -1, missing)
+    tl.store(weights + row[:, None] * K + col[None, :], 0.0, missing)
+
+
+@triton.jit
+def _selected_grad(
+    ids,
+    dw,
+    output,
+    rows,
+    row_stride,
+    slot_stride,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    B: tl.constexpr,
+):
+    index = tl.program_id(0) * B + tl.arange(0, B)
+    expert = tl.load(ids + index, index < rows * K, -1)
+    row = index // K
+    value = tl.load(dw + row * row_stride + index % K * slot_stride, expert >= 0, 0.0)
+    tl.store(output + row * E + expert, value, expert >= 0)
+
+
+class _SelectedRoutes(torch.autograd.Function):
+    """Compact a dense routing mask without selecting the experts again."""
+
+    @staticmethod
+    def forward(ctx, probs, mask, topk):
+        """Emit compact IDs and differentiable route probabilities."""
+        tokens, experts = probs.shape
+        ctx.experts = experts
+        ids = torch.empty((tokens, topk), dtype=torch.int32, device=probs.device)
+        weights = probs.new_empty((tokens, topk))
+        if tokens:
+            with torch.cuda.device(probs.device):
+                _selected_routes[(triton.cdiv(tokens, 4),)](
+                    probs, mask, ids, weights, tokens, experts, topk, 4
+                )
+        ctx.save_for_backward(ids)
+        ctx.mark_non_differentiable(ids)
+        return ids, weights
+
+    @staticmethod
+    def backward(ctx, _dids, dweights):
+        """Scatter each selected score gradient back to its unique column."""
+        (ids,) = ctx.saved_tensors
+        ids = ids.resolve_neg().contiguous()
+        dweights = dweights.resolve_neg()
+        tokens, topk = ids.shape
+        grad = dweights.new_zeros((tokens, ctx.experts))
+        if tokens:
+            with torch.cuda.device(ids.device):
+                _selected_grad[(triton.cdiv(ids.numel(), 256),)](
+                    ids,
+                    dweights,
+                    grad,
+                    tokens,
+                    *dweights.stride(),
+                    ctx.experts,
+                    topk,
+                    256,
+                )
+        return grad, None, None

@@ -10,7 +10,7 @@ struct MegaMoEGradArgs;
 
 struct MegaMoETrainArgs {
   static constexpr int kMaxExperts = 112;
-  static constexpr int kMaxPeers = 16;
+  static constexpr int kMaxPeers = 64;
   static constexpr int kDgradSuffix = 110;
   static constexpr int kDgradProducers = 9;
   static constexpr int kDgradWorkers = 39;
@@ -24,12 +24,24 @@ struct MegaMoETrainArgs {
   const int *expert;
   const int *links;
   int *ready;
-  const float *prob;  // FC1 activation only: one probability per owner row.
+  const float *prob;  // One probability per owner row for gated activation or its derivative.
   float *raw;         // FC1 activation only: unweighted FP32 activation.
   void *y;            // FC1 activation only: BF16 activation scaled by prob.
   int tiles, k, n, rank, capacity, topk, mask_padding, situ;
   float clamp_value;  // Positive for clamped SwiGLU, zero for the standard epilogue.
+  const void *grad_z;
+  float *partial_dp;
 };
+
+// Separate payload keeps the routed-only projection ABI unchanged.
+struct MegaMoETrainSharedArgs {
+  MegaMoETrainArgs routed;
+  const void *a, *weight;
+  void *d;
+  int *next;
+  int rows, n, k, transpose;
+};
+static_assert(sizeof(MegaMoETrainSharedArgs) <= 4096);
 
 // Passed by value to all three RTC kernels. Peer-visible arrays use group-rank order.
 struct MegaMoEFusedArgs {
