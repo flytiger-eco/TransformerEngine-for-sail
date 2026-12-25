@@ -287,7 +287,39 @@ def test_grouped_gemm_two_streams(path):
                 torch.testing.assert_close(actual.float(), expected, rtol=0.005, atol=0.01)
 
 
-def test_rtc_workspace_reuse_after_static_gemm(monkeypatch):
+@pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+@pytest.mark.parametrize("gap", [False, True])
+def test_compact_list_descriptors(monkeypatch, layout, gap):
+    """Exercise reversed, padded expert slots and reject holes in the token stream."""
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Compact descriptors target PPU SM89")
+    monkeypatch.setenv("NVTE_GG_COMPACT_PARAMS", "1")
+    rows = [128 + 8 * (i % 5) for i in range(32)]
+    x, n = 256, 128
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    fixed = torch.randn(32, x * n + 16, **opts)[:, :x * n]
+    fixed = list(reversed(fixed.view(32, n, x) if layout == "TN" else fixed.view(32, x, n)))
+    tokens = torch.randn(sum(rows) + int(gap), x, **opts)
+    b = list(tokens.split(rows + [1] if gap else rows))[:32]
+    if gap:
+        b[-1] = tokens[-rows[-1]:]
+    other = list(torch.randn(sum(rows), n, **opts).split(rows))
+    a, out = (other, fixed) if layout == "NT" else (fixed, other)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        general_grouped_gemm(a, b, out, [None] * 32, torch.bfloat16, layout=layout,
+                             m_splits=rows)
+        torch.cuda.synchronize()
+    kernels = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    assert any("expand_rtc_list_descriptors" in name for name in kernels) == (not gap)
+    assert any(name.startswith("nvte_grouped_gemm3_") for name in kernels)
+    for left, right, actual in zip(b, a, out):
+        lhs = left.T if layout == "NT" else left
+        rhs = right.T if layout == "TN" else right
+        torch.testing.assert_close(actual.float(), lhs.float() @ rhs.float(), rtol=0.005, atol=0.01)
+
+
+@pytest.mark.parametrize("intervening", ["static", "compact"])
+def test_rtc_workspace_reuse_after_static_gemm(monkeypatch, intervening):
     """The static launch overwrites the descriptor block that RTC would otherwise reuse."""
     a = [torch.eye(256, device="cuda", dtype=torch.bfloat16)]
     b = [torch.ones_like(a[0])]
@@ -297,12 +329,17 @@ def test_rtc_workspace_reuse_after_static_gemm(monkeypatch):
     def gemm(output):
         general_grouped_gemm(a, b, output, [None], torch.bfloat16, layout="NN", m_splits=[256])
 
+    monkeypatch.setenv("NVTE_GG_COMPACT_PARAMS", "0")
     gemm(first)
-    monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", "0")
+    if intervening == "static":
+        monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", "0")
+    else:
+        monkeypatch.setenv("NVTE_GG_COMPACT_PARAMS", "1")
     gemm(second)
     first[0].zero_()
     second[0].zero_()
     monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", "1")
+    monkeypatch.setenv("NVTE_GG_COMPACT_PARAMS", "0")
     gemm(first)
     torch.testing.assert_close(first[0], b[0], rtol=0, atol=0)
     assert torch.count_nonzero(second[0]) == 0
