@@ -33,7 +33,7 @@ def _pack(data):
     return base64.urlsafe_b64encode(zlib.compress(data, level=1)).decode("ascii")
 
 
-def capture(mode, x, ids, probs, fc1, fc2, group):
+def capture(mode, x, ids, probs, fc1, fc2, group, *, training=False):
     if mode not in ("routes", "exact"):
         raise ValueError("NVTE_MOE_CAPTURE_TAG must be routes or exact")
     ranks = (
@@ -46,7 +46,10 @@ def capture(mode, x, ids, probs, fc1, fc2, group):
     run = os.getenv("NVTE_MOE_CAPTURE_RUN") or os.getenv("TORCHELASTIC_RUN_ID", "local")
     group_id = ".".join(map(str, ranks))
     seq = next(_sequences[(run, name, group_id)])
-    call = f"{quote(run, safe='')}/{os.getenv('TORCHELASTIC_RESTART_COUNT', '0')}/{quote(name, safe='')}/{group_id}/{seq}"
+    call = (
+        f"{quote(run, safe='')}/{os.getenv('TORCHELASTIC_RESTART_COUNT', '0')}/"
+        f"{quote(name, safe='')}/{group_id}/{seq}"
+    )
     experts = len(fc1) * len(ranks)
     width = 1 if experts <= 255 else 2 if experts <= 65535 else 4
     raw_ids = ids.detach().cpu().numpy()
@@ -71,6 +74,9 @@ def capture(mode, x, ids, probs, fc1, fc2, group):
             if k.startswith("NVTE_MOE_") and not k.startswith("NVTE_MOE_CAPTURE_")
         },
     }
+    # The first reentrant checkpoint pass uses training arithmetic without a graph.
+    if training and not meta["grad_enabled"]:
+        meta["training_forward"] = True
     h, i = x.size(1), fc2[0].size(1)
     tag = (
         f"[TE] --format=MegaMoE,v:2,call:{call},rank:{rank},ep:{len(ranks)},"

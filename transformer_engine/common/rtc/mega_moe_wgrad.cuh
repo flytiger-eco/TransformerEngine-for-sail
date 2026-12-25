@@ -41,10 +41,16 @@ struct WgradRegisterEpilogue : DefaultEpilogue {
                   decltype(size<1>(shape))::value == 256);
     auto *tile = dst + static_cast<int64_t>(get<0>(coord)) * kTileM * n +
                  static_cast<int64_t>(get<1>(coord)) * 256;
+    // Visit the adjacent rows of each column stripe together on short
+    // M128 gradients. The pairs and the per-lane conversion stay unchanged.
+    constexpr bool striped = kTileM == 128;
     CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < size(regs); i += 8) {
+    for (int group = 0; group < size(regs) / 8; ++group) {
       CUTLASS_PRAGMA_UNROLL
-      for (int mrow = 0; mrow != 2; ++mrow) {
+      for (int part = 0; part < 2; ++part) {
+        const int mrow = striped ? group % 2 : part;
+        const int pos = group / 2 + part * 8;
+        const int i = 8 * (striped ? pos % 4 * 4 + pos / 4 : group);
         uint32_t words[2];
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j != 2; ++j) {

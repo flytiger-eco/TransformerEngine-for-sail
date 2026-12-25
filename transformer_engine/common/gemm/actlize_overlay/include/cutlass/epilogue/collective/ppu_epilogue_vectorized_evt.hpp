@@ -565,9 +565,9 @@ public:
   // The caller drains the aliased mainloop storage before entering and fences
   // its reuse after the last consumer. One warp issues each 128-byte-wide AIU cube.
   template <int Chunks, int Rows, int Cols, int Stages, class Element, class Consumer>
-  CUTLASS_DEVICE static void with_staged_c(
-      Element const* src, int m, int n, int stride, int row, int col, int thread_idx,
-      char* smem_buf, Consumer consume) {
+  CUTLASS_DEVICE static void with_staged_c(Element const* src, int m, int n, int stride, int row,
+                                           int col, int thread_idx, char* smem_buf,
+                                           Consumer consume, Element* alternate = nullptr) {
     using namespace cute;
     constexpr int width = 128 / sizeof(Element);
     static_assert(Cols % width == 0 && Stages > 0 && Stages <= Chunks);
@@ -580,11 +580,14 @@ public:
     Element* smem = reinterpret_cast<Element*>(smem_buf);
     AiuDesc desc;
     desc.init(reinterpret_cast<const uint8_t*>(src), m, n, stride);
+    auto buffer = [&](int stage) {
+      return alternate && stage == 1 ? alternate : smem + stage * chunk_elems;
+    };
     auto issue = [&](int chunk, int stage) {
       int warp = thread_idx / 32;
       if (warp < cubes)
-        Load::copy(smem + stage * chunk_elems + warp * cube_elems, src, desc,
-                   col + warp * width, row + chunk * Rows);
+        Load::copy(buffer(stage) + warp * cube_elems, src, desc, col + warp * width,
+                   row + chunk * Rows);
       cp_async_fence();
     };
 
@@ -596,7 +599,7 @@ public:
       else cp_async_wait<0>();
       __syncthreads();
       const int stage = chunk % Stages;
-      consume(chunk, make_tensor(make_smem_ptr(smem + stage * chunk_elems), ChunkLayout{}));
+      consume(chunk, make_tensor(make_smem_ptr(buffer(stage)), ChunkLayout{}));
       if (chunk + Stages < Chunks) {
         __syncthreads();
         issue(chunk + Stages, stage);
@@ -987,11 +990,66 @@ public:
   // legal wherever the whole fragment is inside the valid extent. Re-deriving
   // that alignment on device from the global addresses cost one 64-bit layout
   // evaluation per element and dominated this path on partial tiles.
+  // The reader issues one pair of 64-row quarters per retired mainloop stage.
+  template <class Acc, class Mma>
+  CUTLASS_DEVICE static void accumulate_bf16_quarters(ElementD* dst, int m, int n, int mi, int ni,
+                                                      Acc const& acc, Mma mma, int tid, int command,
+                                                      ElementD* ca, ElementD* cb, ElementD* cc,
+                                                      ElementD* cd) {
+    using namespace cute;
+    using LayoutC =
+        Layout<cute::Shape<_64, cute::Shape<_64, _4>>, Stride<_64, Stride<_1, Int<4096>>>>;
+    using Load = PPU0015_AIU_LOAD<Int<64 * 64 * 16>, ElementD, false, 64, 64, false>;
+    auto cg = make_tensor(make_gmem_ptr(dst + static_cast<int64_t>(mi) * 256 * n + ni * 256),
+                          make_shape(Int<256>{}, Int<256>{}), make_stride(n, _1{}));
+    auto copy = make_tiled_copy_C(CopyAtomR2S{}, mma);
+    auto thr = copy.get_thread_slice(tid);
+    auto a = thr.retile_S(acc);
+    auto dg = thr.partition_D(cg);
+    static_assert(decltype(size<1>(a))::value == 4);
+    AiuDesc desc;
+    desc.init(reinterpret_cast<const uint8_t*>(dst), m, n, n);
+    if (command < 2) {
+      const int warp = tid / 32;
+      if (warp < 8) {
+        const int chunk = command * 2 + warp / 4;
+        ElementD* q = warp < 4 ? ca : cb;
+        Load::copy(q + (warp % 4) * 4096, dst, desc, ni * 256 + (warp % 4) * 64,
+                   mi * 256 + chunk * 64);
+      }
+      return;
+    }
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < 4; ++i) {
+      ElementD* q = i == 0 ? ca : i == 1 ? cb : i == 2 ? cc : cd;
+      auto tile = make_tensor(make_smem_ptr(q), LayoutC{});
+      auto c = thr.partition_D(tile);
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<2>(a); ++j) {
+        auto av = a(_, i, j);
+        auto cv = c(_, 0, j);
+        constexpr int frag = decltype(size(av))::value;
+        auto prev = make_tensor<ElementD>(cute::shape(av));
+        cute::copy(CopyAtomG2R{}, cv, prev);
+        cutlass::Array<float, frag> added;
+        CUTLASS_PRAGMA_UNROLL
+        for (int k = 0; k < frag; ++k) {
+          added[k] = static_cast<float>(av(k)) + static_cast<float>(prev(k));
+        }
+        auto bf = cutlass::NumericArrayConverter<ElementD, float, frag>{}(added);
+        auto vals = make_tensor(bf.data(), av.layout());
+        auto out = dg(_, i, j);
+        cute::copy(CopyAtomR2G{}, vals, out);
+      }
+    }
+  }
+
   template <class TileShapeType, class Coord, class Acc, class Mma, class SharedBytes>
-  CUTLASS_DEVICE static void compute_native(
-      ElementD const* src, ElementD* dst, int M, int N,
-      TileShapeType tile_shape, Coord coord, Acc const& acc, Mma mma,
-      int thread_idx, float alpha, float beta, bool aligned, char* smem_buf, SharedBytes) {
+  CUTLASS_DEVICE static void compute_native(ElementD const* src, ElementD* dst, int M, int N,
+                                            TileShapeType tile_shape, Coord coord, Acc const& acc,
+                                            Mma mma, int thread_idx, float alpha, float beta,
+                                            bool aligned, char* smem_buf, SharedBytes,
+                                            ElementD* alternate = nullptr) {
     using namespace cute;
     if (M <= 0 || N <= 0) return;
 
@@ -1049,7 +1107,8 @@ public:
       if (aligned && with_c && reinterpret_cast<uintptr_t>(src) % 16 == 0 &&
           M - m_base >= block_m && N - n_base >= block_n) {
         with_staged_c<chunks, chunk_m, block_n, stages>(
-            src, M, N, N, m_base, n_base, thread_idx, smem_buf, [&](int m, auto const& chunk) {
+            src, M, N, N, m_base, n_base, thread_idx, smem_buf,
+            [&](int m, auto const& chunk) {
               auto tC = thread.partition_D(chunk);
               CUTLASS_PRAGMA_UNROLL
               for (int n = 0; n < size<2>(tAcc); ++n) {
@@ -1064,7 +1123,8 @@ public:
                 auto result = make_tensor(out.data(), a.layout());
                 copy(CopyAtomR2G{}, result, tDst(_, m, n));
               }
-            });
+            },
+            alternate);
         return;
       }
     }

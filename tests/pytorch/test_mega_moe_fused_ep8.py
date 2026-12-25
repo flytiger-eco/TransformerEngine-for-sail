@@ -129,14 +129,57 @@ def check_admission(rank, device):
     from transformer_engine.pytorch._mega_moe_train_route import prepare
 
     group = dist.group.WORLD
+
+    def fail_allocation():
+        injected = torch.OutOfMemoryError("injected") if rank == 1 else None
+        return patch.object(peer.symm, "empty", wraps=peer.symm.empty, side_effect=injected)
+
     # The link encoding is part of the cross-rank route payload.
     with patch.dict(os.environ, NVTE_MOE_K3_FANOUT=str(rank % 2)):
         inputs = torch.empty((2048, 3584), dtype=torch.bfloat16, device=device)
         routes = torch.zeros((2048, 16), dtype=torch.int32, device=device)
-        with pytest.raises(ValueError, match="NVTE_MOE_K3_FANOUT"):
-            prepare(inputs, routes, routes.float(), 112, 3072, True, group, situ=True)
+        # Fail one rank's first header allocation. All ranks must retry on the same page.
+        args = (inputs, routes, routes.float(), 112, 3072, True, group)
+        with fail_allocation(), pytest.raises(torch.OutOfMemoryError):
+            prepare(*args)
+        for situ in (False, True):
+            with pytest.raises(ValueError, match="NVTE_MOE_K3_FANOUT"):
+                prepare(*args, activation=(situ, 4.0, 25.0))
     x, ids, probs = make_case(8, rank, 71, device)
     w1, w2 = make_weights(512, 256, 2, device, 73)
+    # Compact histograms and full fallback reports must agree on the status offsets.
+    with pytest.raises(ValueError, match="expert count must match"):
+        prepare(x, ids, probs, 32 if rank else 48, 256, True, group)
+    assert prepare(x, ids, probs, 32, 256, rank != 0, group) is None
+    # Only rank zero supplies tokens. All owners must agree even for a single token.
+    state = peer._workspace(group)
+    with state.lock, torch.no_grad():
+        for hidden, width, experts, topk in (
+            (3072, 1536, 24, 8),
+            (5120, 2304, 48, 6),
+            (3584, 3072, 112, 16),
+            (3072, 1024, 32, 8),
+            (4096, 1024, 64, 10),
+            (8192, 2048, 64, 10),
+            (2560, 640, 64, 10),
+        ):
+            source = torch.zeros(512, hidden, dtype=x.dtype, device=device)
+            routes = torch.arange(512 * topk, device=device, dtype=torch.int32).view(512, topk)
+            routes %= group.size() * experts
+            scores = torch.ones_like(routes, dtype=torch.float32)
+            for cap in (0, 1, 127, 511):
+                n = cap if rank == 0 else 0
+                result = prepare(source[:n], routes[:n], scores[:n], experts, width, True, group)
+                if not cap:
+                    assert result is None
+                else:
+                    assert result[0].cap == cap
+                    state.done.record()
+    # Invalid later experts must still raise even if the first one would fall back.
+    with pytest.raises(ValueError, match="weights must have shapes"):
+        te.bf16_mega_moe(x, ids, probs, [w1[0].T, w1[1][:-1]], w2, ep_group=group)
+    with pytest.raises(ValueError, match="same dtype and device"):
+        te.bf16_mega_moe(x, ids, probs, w1, [w2[0], w2[1].float()], ep_group=group)
     fp16 = rank == 0
     dtype = torch.float16 if fp16 else torch.bfloat16
     fn = te.fp16_mega_moe if fp16 else te.bf16_mega_moe
@@ -152,12 +195,14 @@ def check_admission(rank, device):
     with torch.set_grad_enabled(rank != 0), pytest.raises(ValueError, match="grad mode"):
         te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
     for grad in (False, True):
+        with torch.set_grad_enabled(grad), pytest.raises(ValueError, match="training mode"):
+            te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group, training=rank != 0)
         with torch.set_grad_enabled(grad), pytest.raises(ValueError, match="activation must match"):
             te.bf16_mega_moe(
                 x, ids, probs, w1, w2, ep_group=group, activation="situglu" if rank else "swiglu"
             )
     with pytest.raises(NotImplementedError, match="EP8 training"):
-        te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group, activation="situglu")
+        te.bf16_mega_moe(x, ids[:, :4], probs[:, :4], w1, w2, ep_group=group, activation="situglu")
     with FakeTensorMode() as mode:
         out = te.bf16_mega_moe(
             mode.from_tensor(x),
@@ -179,17 +224,42 @@ def check_admission(rank, device):
                 x, ids, probs, w1, w2, ep_group=subgroup, clamp_value=10.0 if rank else None
             )
         for size in (8, 16):
-            with patch.object(
-                peer.symm,
-                "empty",
-                wraps=peer.symm.empty,
-                side_effect=torch.OutOfMemoryError("injected") if rank == 1 else None,
-            ):
-                with pytest.raises(torch.OutOfMemoryError):
-                    state.buffers(subgroup, (size, 512), x)
+            with fail_allocation(), pytest.raises(torch.OutOfMemoryError):
+                state.buffers(subgroup, (size, 512), x)
             state.buffers(subgroup, (size, 512), x)
             state.done.record()
     dist.destroy_process_group(subgroup)
+
+
+@torch.enable_grad()
+def check_training_order(rank, device):
+    import transformer_engine.pytorch as te
+    from torch.utils.checkpoint import checkpoint
+    from transformer_engine.pytorch._mega_moe_train import _combine_output
+
+    # At 1.0 a half-ULP addition rounds to even. An FP32 combine would leave 2**-8.
+    values = torch.tensor([1, 2**-8, -1, 0, 0, 0], device=device, dtype=torch.bfloat16)
+    slots = values.view(1, 6, 1).expand(3, 6, 256).contiguous()
+    assert not _combine_output(slots).count_nonzero().item()
+
+    x, ids, p = make_case(2048, rank, 87055, device)
+    w1, w2 = make_weights(512, 256, 2, device, 87056 + rank)
+    x.requires_grad_()
+    p.requires_grad_()
+    dy = torch.randn_like(x)
+    y = te.bf16_mega_moe(x, ids, p, w1, w2, ep_group=dist.group.WORLD)
+    dx, dp = torch.autograd.grad(y, (x, p), dy)
+
+    def run(inputs, scores):
+        return te.bf16_mega_moe(
+            inputs, ids.flip(1), scores.flip(1), w1, w2, ep_group=dist.group.WORLD, training=True
+        )
+
+    # Unique expert IDs make reversing all slots an exact permutation of the same routes.
+    actual = checkpoint(run, x, p, use_reentrant=True)
+    actual.backward(dy)
+    for got, expected in ((actual, y), (x.grad, dx), (p.grad, dp)):
+        torch.testing.assert_close(got, expected, atol=0, rtol=0)
 
 
 @torch.enable_grad()
@@ -287,6 +357,9 @@ def check_saved_route_hooks(rank, device, width):
                 return links
             restored.append(True)
             return tensor
+        if width == 768 and value.is_floating_point():
+            # Restore both a non-contiguous stride and the lazy negative bit.
+            return torch._neg_view(torch.stack((-value, -value), dim=-1)[..., 0])
         return value
 
     x, ids, probs = make_case(2048, rank, 87074, device, special=True)
@@ -307,6 +380,9 @@ def check_saved_route_hooks(rank, device, width):
     side = torch.cuda.Stream(device=device)
     side.wait_stream(current)
     with torch.cuda.stream(side), torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        if width == 768:
+            w1 = [torch._neg_view(-w) for w in w1]
+            w2 = [torch._neg_view(-w) for w in w2]
         out = te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=dist.group.WORLD)
     current.wait_stream(side)
     assert "TrainBackward" in type(out.grad_fn).__name__
@@ -375,7 +451,7 @@ def check_training_tile_tails(rank, device):
 
 @torch.enable_grad()
 def check_clamped_swiglu(rank, device):
-    """Check admission, the non-BF16 limit and both sides of the top-6 cutoff."""
+    """Check clamp semantics on unsupported and fused training routes."""
     import transformer_engine.pytorch as te
     from transformer_engine.pytorch import _mega_moe_train as train
     from torch.utils.checkpoint import checkpoint
@@ -386,10 +462,11 @@ def check_clamped_swiglu(rank, device):
     w1[0, 0], w1[256, 0], w2[0, 0] = 2, 1, 1
     w1.requires_grad_()
     w2.requires_grad_()
-    for tokens in (512, 1024):
+    # Top-4 forces fallback at the same length as the short fused top-6 case.
+    for tokens, topk in ((127, 4), (127, 6), (1024, 6)):
         x = torch.ones((tokens, 512), dtype=w1.dtype, device=device, requires_grad=True)
-        ids = ((torch.arange(6, device=device) + rank + 1) % 8).int().expand(tokens, -1)
-        probs = torch.zeros((tokens, 6), device=device)
+        ids = ((torch.arange(topk, device=device) + rank + 1) % 8).int().expand(tokens, -1)
+        probs = torch.zeros((tokens, topk), device=device)
         probs[:, 0] = 1
         probs.requires_grad_()
 
@@ -407,9 +484,9 @@ def check_clamped_swiglu(rank, device):
             with torch.no_grad():
                 inference = run(*args)
             assert not inference.requires_grad
-            assert dispatch.call_count == int(tokens == 1024)
+            assert dispatch.call_count == int(topk == 6)
             y = run(*args)
-            assert dispatch.call_count == 2 * int(tokens == 1024)
+            assert dispatch.call_count == 2 * int(topk == 6)
         assert (y[:, 0] == 0.73828125).all() and not y[:, 1:].any()
         assert torch.equal(inference, y)
         y[:, 0].sum().backward()
@@ -476,8 +553,8 @@ def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
     streams = [torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)]
     cases = []
     for step in range(2):
-        minimum = 1024 if topk == 6 else 2048
-        tokens = 0 if step and rank == 2 else minimum + 3 + rank
+        base_tokens = 1024 if topk == 6 else 2048
+        tokens = 0 if step and rank == 2 else base_tokens + 3 + rank
         x = torch.randn((tokens, hidden), device=device, generator=gen).bfloat16().requires_grad_()
         ids = torch.randint(
             topk if step else 16, (tokens, topk), device=device, generator=gen, dtype=torch.int32
@@ -519,7 +596,8 @@ def check_fc1_epilogue(rank, device, hidden, intermediate, topk):
                         output = te.bf16_mega_moe(x, ids, probs, w1, w2, ep_group=group)
                 assert output.requires_grad and output.grad_fn is not None
                 assert dispatch.call_count == 1
-                assert len(tensors) == 9 + len(w1) + len(w2)
+                assert len(tensors) == 10 + len(w1) + len(w2)
+                assert tensors[9].shape == ids.shape and tensors[9].dtype == torch.long
                 outputs.append(output)
                 saved.append(tensors[:3])  # packed, z, BF16 y
         cases.append((params, ids, dy, outputs, saved))
@@ -589,11 +667,13 @@ def main():
         return
     if args.training:
         check_admission(rank, device)
+        check_training_order(rank, device)
         check_clamped_swiglu(rank, device)
         for width in (256, 768):
             check_saved_route_hooks(rank, device, width)
         check_training(rank, device)
         check_training(rank, device, local_experts=32)
+        check_training(rank, device, local_experts=24, tokens_per_rank=129)
         check_training(rank, device, local_experts=48, topk=6, tokens_per_rank=1024)
         check_training_tile_tails(rank, device)
         dist.destroy_process_group()
@@ -746,13 +826,19 @@ def run_eight_ranks(training, fc1_epilogue=False):
     assert message in result.stdout, result.stdout
 
 
-@pytest.mark.parametrize("tokens,experts,topk", [(3, 8, 8), (5, 10, 6), (128, 64, 8)])
+@pytest.mark.parametrize(
+    "tokens,experts,topk", [(3, 8, 8), (5, 10, 6), (128, 64, 8), (17, 512, 10), (131, 512, 16)]
+)
 def test_balanced_routes(tokens, experts, topk):
     from benchmark_mega_moe_ep8 import routes
 
     ids, _ = routes(tokens, experts, topk, 73, 0, "cpu")
     assert (ids.sort(dim=1).values.diff(dim=1) > 0).all()
-    assert torch.bincount(ids.flatten().long()).eq(tokens * topk // experts).all()
+    counts = torch.bincount(ids.flatten().long(), minlength=experts)
+    per_expert, extra = divmod(tokens * topk, experts)
+    assert counts.min() == per_expert
+    assert counts.max() == per_expert + int(extra != 0)
+    assert (counts > per_expert).sum() == extra
 
 
 def test_fused_ep8_top8_forward():

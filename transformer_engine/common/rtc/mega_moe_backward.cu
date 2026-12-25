@@ -4,6 +4,199 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#if TRAIN_LUT_GRAD
+#include "cutlass/bfloat16.h"
+
+// One 128-thread group per owner row. The hot table covers both signs of the
+// BF16 magnitudes [2^-24, 256). Keep the full table for tails and special values.
+namespace {
+constexpr int kActivationThreads = TRAIN_SITU ? 1024 : 512;
+constexpr int kHotElements = (TRAIN_SITU ? 3 : 1) * 8192;
+struct alignas(16) ActivationPack {
+  uint16_t bits[8];
+};
+
+__device__ __forceinline__ int activation_index(unsigned bits) {
+  return static_cast<int>(bits & 32767) - 0x3380 + static_cast<int>((bits & 32768) >> 3);
+}
+}  // namespace
+
+extern "C" __global__ __launch_bounds__(kActivationThreads) void TRAIN_KERNEL(
+    const ActivationPack *__restrict__ z, const float *__restrict__ prob,
+    const ActivationPack *__restrict__ dh, ActivationPack *__restrict__ dz, float *__restrict__ dp,
+    int rows, const float *__restrict__ table) {
+  extern __shared__ float hot[];
+  __shared__ float sums[2][32];
+  constexpr int width = 3072 / 8;
+  for (int i = threadIdx.x; i < kHotElements; i += kActivationThreads) hot[i] = table[i];
+  const int group = threadIdx.x / 128, lane = threadIdx.x % 128;
+  const float *full = table + kHotElements;
+  __syncthreads();
+  // The reduction barrier also retires reads from the preceding bank.
+  // Alternate banks so the next rows can start without a second barrier.
+  constexpr int batch = kActivationThreads / 128;
+  int bank = 0;
+  for (int first = blockIdx.x * batch; first < rows; first += gridDim.x * batch, bank ^= 1) {
+    const int row = first + group;
+    float sum = 0.f;
+    if (row < rows) {
+      const float p = prob[row];
+#if TRAIN_SITU
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+      for (int base = lane; base < width; base += 128) {
+        const int index = row * 2 * width + base;
+        auto g = z[index], u = z[index + width], grad = dh[row * width + base];
+        ActivationPack dg, du;
+#if TRAIN_SITU
+        // One range check covers the entire vector. Unsigned underflow also
+        // selects the full table, including for zero and subnormal magnitudes.
+        unsigned range = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          range |= (g.bits[j] & 32767u) - 0x3380u;
+          range |= (u.bits[j] & 32767u) - 0x3380u;
+        }
+        const bool cached = range < 4096u;
+#endif
+        float h0, d0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const unsigned x = g.bits[j], y = u.bits[j];
+          const int ix = activation_index(x);
+#if TRAIN_SITU
+          const int iy = activation_index(y);
+          const float s = cached ? hot[ix] : full[x];
+          const float t = cached ? hot[8192 + ix] : full[65536 + x];
+          const float v = cached ? hot[16384 + iy] : full[131072 + y];
+          // Issue the three table reads before expanding the incoming BF16 gradient.
+          const float d = __uint_as_float(unsigned(grad.bits[j]) << 16);
+          const float a = 4.f * t, b = 25.f * v, scaled = d * p;
+          dg.bits[j] = cutlass::bfloat16_t(scaled * b * s * (1.f - t * t + a * (1.f - s))).raw();
+          du.bits[j] = cutlass::bfloat16_t(scaled * (a * s) * (1.f - v * v)).raw();
+          const float h = a * s * b;
+#else
+          const float d = __uint_as_float(unsigned(grad.bits[j]) << 16);
+          const float s = (x & 32767u) - 0x3380u < 4096u ? hot[ix] : full[x];
+          const float gate = __uint_as_float(x << 16), up = __uint_as_float(y << 16);
+          const float scaled = d * p;
+          dg.bits[j] = cutlass::bfloat16_t(scaled * up * s * (1.f + gate * (1.f - s))).raw();
+          du.bits[j] = cutlass::bfloat16_t(scaled * (gate * s)).raw();
+          const float h = gate * s * up;
+#endif
+          // Preserve the first pair's contraction and the subsequent left fold
+          // in _accumulate_grad_1024. Reversing the first FMA changes dP.
+          if (base < 128 && j == 0) {
+            d0 = d;
+            h0 = h;
+          } else if (base < 128 && j == 1) {
+            sum = __fmaf_rn(d0, h0, __fmul_rn(d, h));
+          } else {
+            sum = __fmaf_rn(d, h, sum);
+          }
+        }
+        dz[index] = dg;
+        dz[index + width] = du;
+      }
+    }
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, delta);
+    if (!(lane & 31)) sums[bank][threadIdx.x / 32] = sum;
+    __syncthreads();
+    if (threadIdx.x < batch && first + threadIdx.x < rows) {
+      const auto *w = sums[bank] + 4 * threadIdx.x;
+      dp[first + threadIdx.x] = (w[0] + w[2]) + (w[1] + w[3]);
+    }
+  }
+}
+#elif TRAIN_SITU_POINTWISE
+#include "cutlass/array.h"
+#include "cutlass/bfloat16.h"
+#include "cutlass/numeric_conversion.h"
+
+namespace {
+using B = cutlass::bfloat16_t;
+using Vec = cutlass::Array<B, 8>;
+
+__device__ __forceinline__ float situ_tanh(float x) {
+  float t;
+  asm("ppu.tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x));
+  return t;
+}
+
+__device__ __forceinline__ float situ_sigmoid(float g) {
+  float exp;
+  asm("ppu.ex2.approx.f32 %0, %1;" : "=f"(exp) : "f"(-g * 1.4426950408889634f));
+  const float den = 1.f + exp;
+  // Match TE's full division for very large denominators, including g = -88.5.
+  if constexpr (TRAIN_SITU_BACKWARD) {
+    if (__builtin_expect(den > 1.7e38f, 0)) {
+      float result;
+      asm("ppu.div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(1.f), "f"(den));
+      return result;
+    }
+    return __ppu_rcpf(den);
+  }
+  const float scale = den > 1.7e38f ? 0.25f : 1.f;
+  return __ppu_rcpf(den * scale) * scale;
+}
+}  // namespace
+
+// A separate activation pass over the saved BF16 projection. Each warp reads
+// 256 contiguous elements per operand at a time. Backward reduces four
+// stripes before the warp shuffle, producing three partials per row.
+extern "C" __global__ __launch_bounds__(256, 4) void TRAIN_KERNEL(
+    const B *__restrict__ z, const float *__restrict__ prob, const B *__restrict__ dh,
+    B *__restrict__ out, float *__restrict__ dp, int rows) {
+  constexpr int width = 3072, stripes = TRAIN_SITU_BACKWARD ? 4 : 1;
+  constexpr int groups = width / (256 * stripes);
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  for (int i = warp; i < rows * groups; i += gridDim.x * blockDim.x / 32) {
+    const int row = i / groups;
+    const float p = prob[row];
+    float sum = 0.f;
+#pragma unroll
+    for (int stripe = 0; stripe < stripes; ++stripe) {
+      const uint32_t col = (i * stripes + stripe) * 256u;
+      const uint32_t pos = col + row * unsigned(width);
+      const auto gate = __builtin_bit_cast(Vec, __ppu_global_ldba_bulk_b32x4(z + pos));
+      const auto up = __builtin_bit_cast(Vec, __ppu_global_ldba_bulk_b32x4(z + pos + width));
+      Vec grad;
+      if constexpr (TRAIN_SITU_BACKWARD)
+        grad = __builtin_bit_cast(Vec, __ppu_global_ldba_bulk_b32x4(dh + col));
+      cutlass::Array<float, 8> first, second;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float g = float(gate[j]), u = float(up[j]);
+        const float t = situ_tanh(g * 0.25f), v = situ_tanh(u * 0.04f);
+        const float s = situ_sigmoid(g), a = 4.f * t * s, b = 25.f * v;
+        if constexpr (TRAIN_SITU_BACKWARD) {
+          const float h = float(grad[j]), scaled = h * p;
+          first[j] = scaled * (((1.f - t * t) * s + a * (1.f - s)) * b);
+          second[j] = scaled * (a * (1.f - v * v));
+          sum += h * (a * b);
+        } else {
+          first[j] = (a * b) * p;
+        }
+      }
+      cutlass::NumericArrayConverter<B, float, 8> convert;
+      __ppu_global_store_bulk_b32x4(out + (TRAIN_SITU_BACKWARD ? pos : col),
+                                    __builtin_bit_cast(uint4, convert(first)));
+      if constexpr (TRAIN_SITU_BACKWARD) {
+        __ppu_global_store_bulk_b32x4(out + pos + width,
+                                      __builtin_bit_cast(uint4, convert(second)));
+      }
+    }
+    if constexpr (TRAIN_SITU_BACKWARD) {
+#pragma unroll
+      for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffffu, sum, d);
+      if (!(threadIdx.x & 31)) dp[i] = sum;
+    }
+  }
+}
+#else
 #include "mega_moe_device.cuh"
 
 namespace {
@@ -149,3 +342,4 @@ extern "C" __global__ __launch_bounds__(kThreads) void nvte_mega_moe_swiglu_back
     __syncthreads();
   }
 }
+#endif  // TRAIN_LUT_GRAD

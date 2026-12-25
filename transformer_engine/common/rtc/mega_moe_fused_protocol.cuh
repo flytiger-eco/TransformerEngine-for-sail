@@ -6,6 +6,26 @@
 
 namespace transformer_engine::rtc::fused_moe {
 
+#if TRAIN_PANEL_COPY
+// Owner rows within a tile are grouped by source. Interleave equal-sized
+// stripes across tiles to distribute narrow EP16 transfers over the peers.
+// Reverse alternate ranks on FC2. The permutation stays inside the panel,
+// including when the final panel has fewer tiles than the steady-state one.
+template <int Width, int Stripe, bool Alternate = false>
+__device__ __forceinline__ int panel_row(const MegaMoETrainArgs &p, int first, int end, int task) {
+  static_assert(Stripe > 0 && 256 % Stripe == 0);
+  if constexpr (Width == 2048) {
+    if (p.peer[15] && !p.peer[16]) {
+      const int count = end - first;
+      const int group = task / Stripe;
+      const int offset = (group % count) * 256 + group / count * Stripe + task % Stripe;
+      return (Alternate && (p.rank & 1)) ? end * 256 - 1 - offset : first * 256 + offset;
+    }
+  }
+  return first * 256 + task;
+}
+#endif
+
 // A warp-bulk read consumes one aligned 512-byte segment across all lanes.
 __device__ __forceinline__ bool can_read_local_input(const MegaMoEFusedArgs &p) {
   return p.x_stride0 == p.hidden && p.x_stride1 == 1 &&
