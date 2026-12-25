@@ -1317,6 +1317,73 @@ def test_mega_moe_baseline_report(tmp_path, status):
         assert not (tmp_path / "comparison.md").exists()
 
 
+def test_qwen_training_replay_presets():
+    cases = ROOT / "qa/L0_pytorch_mega_moe_rtc/cases.txt"
+    presets = [
+        line.split()
+        for line in cases.read_text().splitlines()
+        if line.startswith(("8 synthetic-qwen", "32 "))
+    ]
+    assert {row[1] for row in presets if row[0] == "8"} == {
+        "synthetic-qwen122-1024",
+        "synthetic-qwen122-4096",
+    }
+    assert {(row[4], row[5]) for row in presets if row[0] == "32"} == {
+        ("qwen35-397b-a17b", "4096"),
+        ("qwen38-2.4t-a95b", "16384"),
+    }
+    for world, _, key, _, *preset in presets:
+        model = preset[0] if preset else "qwen35-122b-a10b"
+        ranks = ".".join(map(str, range(int(world))))
+        assert key == f"{model}/0/0/{ranks}/0"
+
+
+@pytest.mark.parametrize("panels", [False, True])
+def test_qwen_ep16_training_path(panels):
+    verify = load_module("ep16", ROOT / "qa/L0_pytorch_mega_moe_rtc/verify_ep16.py").verify
+    # Rank 0 owns 256 tiles. The other ranks own 240 after per-expert padding,
+    # which needs one fewer dH panel even though FC1 uses five panels on both.
+    rows = [4096] * 16
+    n, extra = divmod(952664 - sum(rows), 240)
+    rows.extend(n + (i < extra) for i in range(240))
+    paths = []
+    for rank in range(16):
+        fwd = {"nvte_mega_moe_fwd_pull": 10, "nvte_mega_moe_fwd_scatter": 14}
+        bwd = {"nvte_mega_moe_dgrad_pull": 8 if rank else 10, "nvte_mega_moe_dgrad_scatter": 14}
+        if not panels:
+            fwd, bwd = dict.fromkeys(fwd, 1), dict.fromkeys(bwd, 1)
+        bwd["nvte_mega_moe_tensor_wgrad"] = 2
+        paths.append(
+            dict(
+                rank=rank,
+                node=rank // 8,
+                local_rank=rank % 8,
+                forward=dict(kernels=fwd, collectives={}),
+                backward=dict(kernels=bwd, collectives={}),
+            )
+        )
+    report = dict(
+        world=16,
+        backend="megamoe",
+        backward=True,
+        autograd_node="_TrainBackward",
+        rank_paths=paths,
+        rows_per_global_expert=rows,
+    )
+    verify(report)
+    for phase in ("forward", "backward"):
+        kernels = paths[-1][phase]["kernels"]
+        for key, count in kernels.copy().items():
+            for invalid in (0, count * 2):
+                kernels[key] = invalid
+                with pytest.raises(ValueError, match="rank 15"):
+                    verify(report)
+            kernels[key] = count
+    paths[-1]["backward"]["collectives"]["c10d::alltoall_"] = 1
+    with pytest.raises(ValueError, match="rank 15"):
+        verify(report)
+
+
 @pytest.mark.parametrize("native_situ", [False, True])
 def test_k3_replay_report(tmp_path, native_situ):
     """Require a real SwiGLU baseline, a SiTU control, and DeepEP for both activations."""
@@ -1324,7 +1391,7 @@ def test_k3_replay_report(tmp_path, native_situ):
     cases = [
         line.split()
         for line in (qa / "cases.txt").read_text().splitlines()
-        if line.startswith("8 synthetic-")
+        if line.startswith("8 synthetic-") and " kimi-k3-" in line
     ]
     assert [case[1] for case in cases] == ["synthetic-swiglu", "synthetic-situglu"]
     stages = ("fwd_l1", "fwd_l2", "dgrad_l2", "dgrad_l1", "wgrad_l2", "wgrad_l1")

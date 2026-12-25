@@ -362,6 +362,15 @@ The fused public path admits EP2/EP8, BF16, top-k one through eight, H and I div
 
 ## 11. EP8 training with saved SwiGLU activations
 
+Saved-activation BF16 training supports top-k 6, 8, 10 and 16. Pass
+`--reference saved` to reject a fallback. EP16/32/64 need cross-host CUDA
+symmetric memory within one ICN domain and `NVTE_MOE_FUSED_TRAINING=1`
+on every rank (`NVTE_MOE_EP16_FUSED=1` also enables EP16). Inference is unchanged.
+
+For repeated runs, set `NVTE_MOE_HGRTC_CACHE=1` and reuse a node-local
+`HGRTC_CACHE_PATH`. The cache key includes Actlize and SDK header fingerprints.
+Use an empty directory for cold compilation.
+
 The balanced BF16 case in section 10 has 2,048 source tokens per rank and 2,048 rows per expert. The training replay uses 64 experts, top-k eight, FC1 [6144,3584] and FC2 [3584,3072]. It checks the output, input gradient, routing-weight gradient and both lists of expert weight gradients before timing. The DeepEP training baseline uses non-expanded dispatch, local grouping and the cached handle for backward dispatch and gradient return. Both saved-activation implementations use the same activation derivative. For each expert projection the DeepEP baseline uses TE RTC GroupGEMM with the GroupedLinear layouts TN for forward, NN for dgrad and NT for wgrad.
 
 The following historical comparison used MegaMoE gradient GEMMs in the DeepEP backward pass. On eight ICN64-connected SM89 PPUs, three warmups and eight timed iterations gave these median latencies in ms. Each sample takes the maximum across ranks for its interval. The total measures forward plus backward in one iteration.
@@ -394,7 +403,7 @@ the hash of the expert IDs and routing weights across both cases and sweeps.
 
 - `Kimi-K3-SwiGLU-random-8K` compares the merge-base wheel, PR wheel and
   DeepEP + TE RTC GroupGEMM using the default activation on all three paths.
-  This measures the change from the original peer path to fused EP8 training.
+  Both MegaMoE wheels can use fused EP8 training when the merge base supports K3.
 - `Kimi-K3-SiTU-random-8K` runs the same three paths with SiTU and its derivatives
   when the merge-base wheel supports the activation argument. For an older
   SwiGLU-only wheel, a separate table compares the PR's arithmetic SiTU, FC1
@@ -413,7 +422,7 @@ out=$(mktemp -d)
   qa="$src/qa/L0_pytorch_mega_moe_rtc"
   launch=(-m torch.distributed.run --standalone --nproc-per-node=8 "$qa/replay_k3.py" "$out")
   while read -r world source tag name; do
-    [[ $source == synthetic-* ]] || continue
+    [[ $source == synthetic-swiglu || $source == synthetic-situglu ]] || continue
     act=${source#synthetic-}
     control=base
     if [[ $act == situglu ]]; then
@@ -460,7 +469,8 @@ mode, a bit mask preserves zero routing weights; replay sets each other weight
 to 1/top-k. Choose `NVTE_MOE_CAPTURE_TAG=exact` to include lossless FP32
 routing weights. Both modes preserve tensor shapes, strides, alignment and
 gradient requirements, and regenerate hidden states, parameters and upstream
-gradients from the replay seed.
+gradients from the replay seed. A no-grad BF16 call with `training=True`
+replays the checkpoint forward with training arithmetic and no backward pass.
 
 Use one run label across workers, unique for each capture session. The call key
 combines this label (default: torchrun rendezvous ID), restart count, process
@@ -499,6 +509,30 @@ gradients after its own input-gradient tiles finish. `--profile-stages`
 counts `nvte_mega_moe_dgrad_wgrad_pull` once in `dgrad_l2` and attributes
 the remaining weight-gradient kernel to `wgrad_l1`.
 
+Qwen3.5-122B-A10B EP8 training requires at least 512 tokens on the largest
+source rank. Local experts share each token and output-gradient pull. FC1
+and FC2 dgrad can consume a prefix while other rows arrive. At 4096 tokens
+on 39 CUs a copy stream fetches the next panel during projection. FC1 keeps
+its fused activation, and FC2 dgrad can compute SwiGLU derivatives. At 1024
+padded rows per expert, both wgrads stream tiles using each expert's live K.
+
+Qwen35B, Megatron EP8, short DeepSeek and K3 8K also overlap peer copies
+with projection. With 256 KiB of shared memory per block, selected FC2 and
+dX shapes double-buffer returns (78 MiB/rank for 122B 4K, 136.5 MiB for K3
+8K). The joint FC2 gradient schedule is unchanged. K3 uses a BF16 lookup
+table for activation backward. Compare total forward and backward time,
+since copy and projection events overlap.
+
+Sparse DeepSeek EP8 FC1, FC2 and dX use 128 × 512 tiles when the upper
+128 rows contain only padding and 240 KiB of shared memory is available.
+Other tiles stay 256 × 256. The route stride remains 256 rows.
+
+Fused training sums y and dX in stable expert order, rounding to BF16 after
+each addition, and restores routing gradients to the original top-k slots.
+For reentrant checkpointing, use `te.mega_moe_training` or pass `training=True`
+to `te.bf16_mega_moe` on all ranks to match the no-grad pass and recomputation.
+Inference and fallback retain FP32 accumulation.
+
 For the Qwen EP16 training capture, start one torchrun agent on each of two
 eight-PPU hosts in the same ICN fabric. Use the same PyTorch build on both
 hosts. Set `NODE_RANK` to 0 and 1 respectively and `MASTER_ADDR` to the
@@ -536,7 +570,11 @@ The `qwen-ep16-rank-paths` artifact contains the timing samples, rank-path
 verification and plotted data.
 
 The single-node 890P gate replays Megatron EP8, DeepSeek-V4.1 calls 0 and 1,
-and Qwen35B-A3B call 3. It runs each BF16 distributed tag through merge-base MegaMoE, PR MegaMoE, and DeepEP intranode dispatch/combine with
+and Qwen35B-A3B call 3. It also generates balanced Qwen3.5-122B-A10B
+captures at 1,024 and 4,096 tokens per rank. Both Qwen3.5-122B cases require
+`_TrainBackward` on the PR wheel. The merge base can fall back at 1,024.
+The gate runs each BF16 distributed tag through merge-base MegaMoE, PR
+MegaMoE, and DeepEP intranode dispatch/combine with
 the PR wheel's RTC grouped GEMMs. The second sweep reverses the three-way order.
 The four middle arms of each single-node case share one PR-wheel process group.
 Each arm restores the capture and seed, checks the reference, and performs its own warmup and timing.
@@ -556,3 +594,60 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+The optional final fields in `cases.txt` select the model and tokens per rank.
+Qwen3.5-122B encodes the count in its synthetic tag. `capture_case.py` uses
+the benchmark's balanced, duplicate-free routes with `te.bf16_mega_moe` and
+writes per-rank tags to `captures/`. Separate tests cover shared and latent experts.
+
+| Model | EP | H | I | Experts | Top-k | Source tokens/rank |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-122B-A10B | 8 | 3072 | 1024 | 256 | 8 | 1024, 4096 |
+| Qwen3.5-397B-A17B | 32 | 4096 | 1024 | 512 | 10 | 4096 |
+| Qwen3.8-2.4T-A95B | 32 | 8192 | 2048 | 512 | 10 | 16384 |
+
+The default gate runs EP8. Multi-host runs require eight PPUs per host in one
+peer domain, a unique zero-based `NODE_RANK` per host and shared `MASTER_ADDR`
+and `MASTER_PORT`. For EP32, share the source, output and scratch directories
+(including `base`, `base-venv` and `head-venv`). Install DeepEP and matplotlib
+once in `head-venv`, then run the gate on each of four hosts.
+
+```bash
+MEGA_MOE_CI_WORLD_SIZE=32 NNODES=4 NPROC_PER_NODE=8 \
+  bash qa/L0_pytorch_mega_moe_rtc/test.sh "$SOURCE_DIR" "$SCRATCH" "$OUT"
+```
+
+EP32 applies the same BF16 checks, allowing fallback on the base wheel.
+For the standalone EP16/32/64 correctness check, set `NNODES` to 2, 4 or 8.
+
+```bash
+PCCL_MNNVL_ENABLE=1 NVTE_MOE_FUSED_TRAINING=1 \
+  torchrun --nnodes="$NNODES" --nproc-per-node=8 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  tests/pytorch/test_bf16_mega_moe.py --fused-training --ep-size "$((8 * NNODES))"
+```
+
+It compares forward and backward with the all-to-all reference, including
+masked slots and a single active owner (rank 0 at EP16/32 or 63 at EP64).
+
+### Dense routing masks
+
+For FP32 scores and a boolean `[tokens, experts]` mask, call
+`ids, scores = te.pack_mega_moe_routes(probs, routing_map, topk)`. It keeps the
+first top-k masked experts in ID order, including zero scores, pads with
+`(-1, 0)` and returns gradients only for retained scores. Supported expert
+counts are 128, 256 and 512, with top-k 6, 8, 10 or 16.
+
+### Shared experts and latent MoE training
+
+`te.mega_moe_training(..., compute="bf16")` supports SiLU, SiTU, caller-owned
+BF16 or FP32 routed weight gradients and local BF16 shared experts. Reduce
+shared and latent gradients across replicas in the caller. For non-latent
+experts, `--fuse-shared-gemm` adds paired shared/routed projections
+(`fuse_shared_gemm=True`) to the serial and overlapped EP8 comparisons.
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmarks/gemm/benchmark_mega_moe_ep8_training.py \
+  --compute bf16 --hidden 3072 --intermediate 1024 --local-experts 32 \
+  --topk 8 --tokens 4096 --shared-intermediate 1024 --shared-gate --fuse-shared-gemm
+```

@@ -498,6 +498,34 @@ GEMM Configuration
    :Default: ``0``
    :Description: Enable multi-atomic mode for AllGather with atomic GEMM using P2P communication. When set to ``1``, uses ``userbuffers_sendrecv_multiatomic`` for communication during atomic GEMM overlap with AllGather operations. This disables copy engine (CE) usage and enables push mode for userbuffers. This is an advanced optimization for tensor-parallel communication-computation overlap.
 
+.. envvar:: NVTE_MOE_FUSED_TRAINING
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Enable BF16 training on EP16, EP32 or EP64 in one peer domain.
+      Set this on every rank. The group needs cross-host CUDA symmetric memory.
+      EP8 uses local peer detection. EP16 also accepts ``NVTE_MOE_EP16_FUSED=1``.
+
+.. envvar:: NVTE_MOE_TRAIN_RETURN
+
+   :Type: ``int`` (0, 1 or 2)
+   :Default: Unset
+   :Description: Override the FC2 and input-gradient return schedule. With this
+      variable unset, selected shapes use two alternating return panels to
+      overlap peer transfers with GEMM. The temporary BF16 buffers take up
+      to 78 MiB for a 2048-wide return on EP16.
+      Set it to select an in-kernel return with the default scatter (0),
+      direct register stores (1) or static strides (2).
+
+.. envvar:: NVTE_MOE_HGRTC_CACHE
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Allow the MegaMoE training kernels to reuse compiled images when
+      ``HGRTC_CACHE_PATH`` is configured. The cache key includes the effective
+      ACTLIZE and SDK headers. Compilation bypasses the cache if these headers
+      cannot be fingerprinted.
+
 .. envvar:: NVTE_MOE_SITU_FC1_LUT
 
    :Type: ``int`` (0 or 1)
@@ -532,12 +560,10 @@ GEMM Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``1``
    :Description: Reuse each source token and its output gradient across experts on
-      the same destination rank during K3 EP8 top-16 SiTU-GLU training. On a 39-CU
-      device with a maximum of 4096 or 8192 tokens per rank, this also shortens the
-      initial fetch phase for FC1 and FC2 input gradients. When there are at
-      least 64 or 98 row tiles, respectively, the FC2 input gradient kernel
-      starts computing the first batch while a subset of CTAs fetches the
-      next two batches. Set to ``0`` to fetch each routed row separately.
+      the same destination rank during K3 EP8 top-16 SwiGLU and SiTU-GLU
+      training. On a 39-CU device, a capacity of 4096 or 8192 tokens per
+      rank enables overlap of peer reads with FC1 and FC2 input gradients.
+      Set to ``0`` to fetch each routed row separately.
       Use the same setting on all ranks.
 
 CPU Offloading
