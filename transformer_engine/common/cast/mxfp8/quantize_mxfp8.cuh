@@ -23,6 +23,9 @@
 #include "../core/common.cuh"
 #include "specialized/quantize_mxfp8.cuh"
 #include "swizzle.cuh"
+#if defined(__HGGCCC__)
+#include "v900_quantize.h"
+#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -587,6 +590,12 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                "Columnwise scaling tensor must be allocated");
   }
   CheckNoopTensor(*noop, "cast_noop");
+
+#if defined(__HGGCCC__)
+  if constexpr (!IS_DBIAS && !IS_DACT && !IS_ACT) {
+    if (!noop->data.dptr && rtc::try_v900_quantize(input, *output, stream)) return;
+  }
+#endif
 
   constexpr bool CAST_DBIAS_ONLY = IS_DBIAS && (!IS_DACT) && (!IS_ACT);
 
