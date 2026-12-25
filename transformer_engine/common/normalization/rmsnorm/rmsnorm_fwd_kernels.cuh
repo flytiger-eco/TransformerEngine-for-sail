@@ -36,7 +36,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <typename Ktraits, bool MaskPartialStrip = false>
+template <typename Ktraits, bool MaskPartialStrip = false, bool MayComputeAmax = true>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_kernel(
     ForwardKernelParams params) {
   enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
@@ -56,8 +56,13 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
   using Ovec = typename Ktraits::Ovec;
   using Wvec = typename Ktraits::Wvec;
 
-  using Stats = typename Ktraits::Stats;
-  using stats_t = typename Stats::stats_t;
+  // One FP32 sum-of-squares reduction also suffices for a 512-wide
+  // row owned by a single warp. Keep the other tuned paths unchanged.
+  constexpr bool direct_rms =
+      Ktraits::V900_RMSNORM && (Ktraits::COLS == 512 || Ktraits::COLS == 1536 ||
+                                Ktraits::COLS == 3584 || Ktraits::COLS == 7168);
+  using Stats = detail::conditional_t<direct_rms, Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>,
+                                      typename Ktraits::Stats>;
 
   extern __shared__ char smem_[];
 
@@ -93,14 +98,34 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
     scale = *reinterpret_cast<compute_t *>(params.scale);
   }
   compute_t amax = 0;
-  const bool requires_amax = params.amax != nullptr;
+  const bool requires_amax = MayComputeAmax && params.amax != nullptr;
+
+  // Each CTA owns a full row. Keep the next row in registers during the
+  // current reduction without dedicating a warp or a shared tile to copies.
+  constexpr bool preload = direct_rms && !MayComputeAmax && !MaskPartialStrip &&
+                           ROWS_PER_CTA == 1 && CTAS_PER_ROW == 1;
+  Ivec prefetched[LDGS];
+  auto load_next = [&](index_t row) {
+    if (row >= static_cast<index_t>(params.rows)) return;
+    if constexpr (preload) {
+#pragma unroll
+      for (int it = 0; it < LDGS; ++it) {
+        const index_t offset = row * Ktraits::VEC_COLS + c + it * VEC_COLS_PER_LDG;
+        prefetched[it].data.vec =
+            __ldcg(static_cast<const typename Ivec::Vec_type *>(params.x) + offset);
+      }
+    }
+  };
+  if constexpr (preload) load_next(r);
 
   auto visit_row = [&](auto row, bool row_valid) {
     Ivec x[LDGS];
     index_t idx = row * Ktraits::VEC_COLS + c;
 #pragma unroll
     for (int it = 0; it < LDGS; it++) {
-      if (row_valid) {
+      if constexpr (preload) {
+        x[it] = prefetched[it];
+      } else if (row_valid) {
         x[it].load_from(params.x, idx);
       } else {
         x[it].clear();
@@ -108,21 +133,34 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
       idx += VEC_COLS_PER_LDG;
     }
 
-    // 保持基线的两趟统计和归约顺序，不能用代数等价替代逐字节一致。
-    // 每趟从 packed x[] 精确转换，避免额外保留整行 FP32 中间数组。
-    stats_t s = stats.template compute_from<LDGS, NUM_ELTS>(
-        [&](int it, compute_t (&v)[NUM_ELTS]) {
+    compute_t rs;
+    if constexpr (direct_rms) {
+      compute_t sum_sq = 0;
 #pragma unroll
-          for (int jt = 0; jt < NUM_ELTS; jt++) {
-            v[jt] = compute_t(x[it].data.elt[jt]);
-          }
-        },
-        rn);
+      for (int it = 0; it < LDGS; ++it) {
+#pragma unroll
+        for (int jt = 0; jt < NUM_ELTS; ++jt) {
+          const compute_t v = x[it].data.elt[jt];
+          sum_sq += v * v;
+        }
+      }
+      if constexpr (preload) load_next(static_cast<index_t>(row) + params.ctas_per_col);
+      rs = rsqrtf(stats.allreduce(sum_sq, Sum<compute_t>{}) * rn + params.epsilon);
+    } else {
+      using stats_t = typename Stats::stats_t;
+      stats_t s = stats.template compute_from<LDGS, NUM_ELTS>(
+          [&](int it, compute_t (&v)[NUM_ELTS]) {
+#pragma unroll
+            for (int jt = 0; jt < NUM_ELTS; jt++) {
+              v[jt] = compute_t(x[it].data.elt[jt]);
+            }
+          },
+          rn);
+      compute_t mu = Get<0>::of<stats_t, compute_t>(s);
+      compute_t m2 = Get<1>::of<stats_t, compute_t>(s);
+      rs = rsqrtf(rn * m2 + mu * mu + params.epsilon);
+    }
     if (!row_valid) return;
-
-    compute_t mu = Get<0>::of<stats_t, compute_t>(s);
-    compute_t m2 = Get<1>::of<stats_t, compute_t>(s);
-    compute_t rs = rsqrtf(rn * m2 + mu * mu + params.epsilon);
 
     if (bidn == 0 && warp_n == 0 && lane == 0) {
       rs_ptr[row] = rs;
