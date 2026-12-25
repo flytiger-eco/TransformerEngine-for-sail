@@ -369,6 +369,17 @@ Kernel Configuration
    :Default: unset
    :Description: On PPU SM89, grouped GEMM automatically selects CUTLASS RTC for compatible groups of small matrices and cuBLAS for larger workloads. Other architectures default to cuBLAS. Set to ``0`` to select cuBLAS or ``1`` to request CUTLASS for all compatible workloads on SM80, SM89, and SM90.
 
+.. envvar:: NVTE_GG_COMPACT_PARAMS
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Set to ``1`` to expand a 240-byte launch argument into list descriptors
+                 on the compute stream for eligible PPU SM89 BF16 RTC grouped GEMMs.
+                 This avoids an explicit host-to-device descriptor copy. Requires at
+                 most 32 active groups, packed token-major operands, uniform feature
+                 dimensions and at most 65535 tokens per group. Other layouts use
+                 the existing descriptor upload. Backend selection is unchanged.
+
 .. envvar:: NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK
 
    :Type: ``int`` (0 or 1)

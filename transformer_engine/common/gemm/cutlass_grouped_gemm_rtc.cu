@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -150,13 +152,13 @@ using ExpertShape = cute::Shape<int, int, int>;
 
 // Both the host staging buffer and the device workspace use this layout.
 struct DescriptorLayout {
-  explicit DescriptorLayout(size_t groups)
+  __host__ __device__ explicit DescriptorLayout(size_t groups)
       : shapes(DIVUP_TO_MULTIPLE(groups * sizeof(ExpertShape), size_t(128))),
         pointers(DIVUP_TO_MULTIPLE(groups * sizeof(void*), size_t(128))),
         strides(DIVUP_TO_MULTIPLE(groups * sizeof(int64_t), size_t(128))) {}
 
   size_t shapes, pointers, strides;
-  size_t bytes() const { return shapes + 3 * (pointers + strides); }
+  __host__ __device__ size_t bytes() const { return shapes + 3 * (pointers + strides); }
 
   struct View {
     ExpertShape* shapes;
@@ -164,7 +166,7 @@ struct DescriptorLayout {
     int64_t *lda, *ldb, *ldd;
   };
 
-  View view(char* base) const {
+  __host__ __device__ View view(char* base) const {
     char* ptr = base + shapes;
     char* ld = ptr + 3 * pointers;
     return {reinterpret_cast<ExpertShape*>(base),
@@ -177,6 +179,75 @@ struct DescriptorLayout {
   }
 };
 
+// The two token-major operands must be packed. The third operand (B for
+// fprop/dgrad, D for wgrad) may have gaps or be in reverse expert order.
+constexpr int kCompactGroups = 32;
+struct CompactParams {
+  uintptr_t a, b, d;
+  char* workspace;
+  int x, n, groups;  // x is K for fprop/dgrad and M for wgrad.
+  unsigned scratch_words;
+  uint32_t offset16[kCompactGroups];
+  uint16_t tokens[kCompactGroups];
+};
+static_assert(sizeof(CompactParams) == 240);
+
+bool pack_descriptors(CompactParams& p, const DescriptorLayout::View& h, int groups,
+                      bool ta, bool tb) {
+  auto address = [](void* list, int i) {
+    return reinterpret_cast<uintptr_t>(static_cast<void**>(list)[i]);
+  };
+  p.groups = groups;
+  p.a = address(h.a, 0);
+  p.b = address(h.b, 0);
+  p.d = address(h.d, 0);
+  auto& base = ta ? p.d : p.b;
+  void* fixed = ta ? h.d : h.b;
+  for (int i = 1; i < groups; ++i) base = std::min(base, address(fixed, i));
+  uint64_t rows = 0;
+  for (int i = 0; i < groups; ++i) {
+    const int m = cute::get<0>(h.shapes[i]), n = cute::get<1>(h.shapes[i]);
+    const int k = cute::get<2>(h.shapes[i]);
+    const int x = ta ? m : k, tokens = ta ? k : m;
+    if (tokens <= 0 || tokens > UINT16_MAX || x <= 0 || n <= 0) return false;
+    if (i == 0) {
+      p.x = x;
+      p.n = n;
+    }
+    if (x != p.x || n != p.n || h.lda[i] != x || h.ldb[i] != (tb ? k : n) ||
+        h.ldd[i] != n) return false;
+    const auto offset = address(fixed, i) - base;
+    if (offset % 16 || offset / 16 > UINT32_MAX) return false;
+    if (address(h.a, i) != p.a + rows * x * 2 ||
+        address(ta ? h.b : h.d, i) != (ta ? p.b : p.d) + rows * n * 2) return false;
+    p.offset16[i] = static_cast<uint32_t>(offset / 16);
+    p.tokens[i] = static_cast<uint16_t>(tokens);
+    rows += tokens;
+  }
+  return true;
+}
+
+template <bool TA, bool TB>
+__global__ void expand_rtc_list_descriptors(CompactParams p) {
+  const DescriptorLayout layout(p.groups);
+  auto* scratch = reinterpret_cast<uint32_t*>(p.workspace + layout.bytes());
+  for (unsigned j = threadIdx.x; j < p.scratch_words; j += blockDim.x) scratch[j] = 0;
+  const int i = threadIdx.x;
+  if (i >= p.groups) return;
+  const auto h = layout.view(p.workspace);
+  uint64_t rows = 0;
+  for (int j = 0; j < i; ++j) rows += p.tokens[j];
+  const uint64_t offset = uint64_t(p.offset16[i]) * 16;
+  const int m = TA ? p.x : p.tokens[i], k = TA ? p.tokens[i] : p.x;
+  h.shapes[i] = ExpertShape(m, p.n, k);
+  static_cast<void**>(h.a)[i] = reinterpret_cast<void*>(p.a + rows * p.x * 2);
+  static_cast<void**>(h.b)[i] = reinterpret_cast<void*>(p.b + (TA ? rows * p.n * 2 : offset));
+  static_cast<void**>(h.d)[i] = reinterpret_cast<void*>(p.d + (TA ? offset : rows * p.n * 2));
+  h.lda[i] = p.x;
+  h.ldb[i] = TB ? k : p.n;
+  h.ldd[i] = p.n;
+}
+
 // All tile, architecture and element-type specializations consume the same list
 // descriptors. Only CUTLASS argument conversion and kernel geometry are typed.
 struct ListGemm {
@@ -186,14 +257,29 @@ struct ListGemm {
   cudaStream_t stream;
   Tensor& workspace;
   DescriptorLayout layout{size_t(groups)};
-  HostStaging staging{device, layout.bytes()};
+  std::optional<HostStaging> staging{};
+  std::optional<CompactParams> compact{};
+  char* local = nullptr;
   TileConfig tile{};
 
   char* device_data() const { return static_cast<char*>(workspace.data.dptr); }
-  ExpertShape* host_shapes() const { return reinterpret_cast<ExpertShape*>(staging.data()); }
+  ExpertShape* host_shapes() const {
+    return reinterpret_cast<ExpertShape*>(staging ? staging->data() : local);
+  }
 
-  void prepare(const NVTETensor* A, const NVTETensor* B, const NVTETensor* D) {
-    const auto h = layout.view(staging.data());
+  template <size_t Size>
+  void prepare(const NVTETensor* A, const NVTETensor* B, const NVTETensor* D, char (&buffer)[Size]) {
+    const bool candidate = kernel.sm_arch == 89 && kernel.input_dtype == DType::kBFloat16 &&
+                           kernel.output_dtype == DType::kBFloat16 && groups > 0 &&
+                           groups <= kCompactGroups && layout.bytes() <= Size &&
+                           getenv<bool>("NVTE_GG_COMPACT_PARAMS", false);
+    if (candidate) {
+      local = buffer;
+      std::memset(local, 0, layout.bytes());
+    } else {
+      staging.emplace(device, layout.bytes());
+    }
+    const auto h = layout.view(candidate ? local : staging->data());
     int64_t sum_m = 0, sum_n = 0, sum_k = 0;
     const bool overwrite_bf16 =
         kernel.sm_arch == 89 && kernel.input_dtype == DType::kBFloat16 && !accumulate;
@@ -230,6 +316,12 @@ struct ListGemm {
         expanded += uint64_t(m / 256) * (n / 1024);
       }
     }
+    if (candidate &&
+        !pack_descriptors(compact.emplace(), h, groups, kernel.trans_a, kernel.trans_b)) {
+      compact.reset();
+      staging.emplace(device, layout.bytes());
+      std::memcpy(staging->data(), local, layout.bytes());
+    }
     // The tuning table uses TE layout order, which swaps the CUTLASS operands.
     tile = select_grouped_tile(sum_m / groups, sum_n / groups, sum_k / groups, groups,
                                kernel.trans_b, kernel.trans_a, kernel.sm_arch, sms);
@@ -250,7 +342,20 @@ struct ListGemm {
                "Insufficient workspace for RTC grouped GEMM (required=", total,
                ", host capacity=", kCPUWorkSpaceSize, ", device capacity=", workspace.numel(),
                ").");
-    staging.upload(device_data(), total, scratch == 0, stream);
+    if (compact) {
+      compact->workspace = device_data();
+      compact->scratch_words = static_cast<unsigned>((total - layout.bytes()) / sizeof(uint32_t));
+      if (kernel.trans_a) {
+        expand_rtc_list_descriptors<true, false><<<1, 32, 0, stream>>>(*compact);
+      } else if (kernel.trans_b) {
+        expand_rtc_list_descriptors<false, true><<<1, 32, 0, stream>>>(*compact);
+      } else {
+        expand_rtc_list_descriptors<false, false><<<1, 32, 0, stream>>>(*compact);
+      }
+      NVTE_CHECK_CUDA(cudaGetLastError());
+    } else {
+      staging->upload(device_data(), total, scratch == 0, stream);
+    }
     return device_data() + layout.bytes();
   }
 
@@ -338,7 +443,8 @@ struct ListGemm {
     NVTE_CHECK(Kernel::can_implement(args), "CUTLASS cannot implement RTC grouped GEMM for ",
                groups, " groups.");
     const auto& compiled = get_or_compile(device, kernel, tile, Kernel::SharedStorageSize);
-    WorkspaceGuard guard(device, &workspace.nvte_tensor, 1, /*reuse_list_descriptors=*/true);
+    // A device expansion overwrites any cached list descriptors in this workspace.
+    WorkspaceGuard guard(device, &workspace.nvte_tensor, 1, /*reuse_list_descriptors=*/!compact);
     void* scratch = upload(Kernel::get_workspace_size(args));
     // A pageable staging buffer can move when scratch is appended.
     args.problem_shape.host_problem_shapes = host_shapes();
@@ -394,7 +500,8 @@ bool dispatch(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int group
   ListGemm gemm{
       {arch, transb, transa, input, output, false}, groups, device, sms, accumulate, stream,
       *convertNVTETensorCheck(workspace[0])};
-  gemm.prepare(B, A, D);
+  alignas(16) char descriptors[2048];
+  gemm.prepare(B, A, D, descriptors);
   const bool fp32 = output == DType::kFloat32;
   if (arch == 80)
     fp32 ? launch_layout<80, true>(gemm) : launch_layout<80, false>(gemm);
