@@ -18,6 +18,7 @@
 
 #include "../extensions.h"
 #include "common.h"
+#include "common/cast/mxfp8/v900_quantize.h"
 #include "common/common.h"
 #include "common/util/system.h"
 #include "pybind.h"
@@ -75,8 +76,26 @@ py::object quantize(const at::Tensor &tensor, py::handle quantizer, const py::ob
     noop_flag_cpp = makeTransformerEngineTensor(*noop_flag);
   }
 
-  // Perform quantization
-  quantizer_cpp->quantize(input_cpp, output_cpp, noop_flag_cpp);
+  // Opt in only for fresh, internal, contiguous dense MXFP8 tensors. Keep
+  // supplied outputs, graph no-op flags, external tensors and other quantizers
+  // on their existing paths.
+  bool dense_quantized = false;
+  if (output.is_none() && !noop_flag.has_value() && quantizer_cpp->internal &&
+      quantizer_cpp->optimize_for_gemm && quantizer_cpp->rowwise_usage &&
+      quantizer_cpp->columnwise_usage &&
+      quantizer_cpp->get_scaling_mode() == NVTE_MXFP8_1D_SCALING &&
+      tensor.is_cuda() && tensor.is_contiguous() &&
+      (tensor.dim() == 2 || (tensor.dim() == 3 && tensor.size(1) == 1)) &&
+      tensor.scalar_type() == at::kBFloat16 &&
+      transformer_engine::getenv<int>("NVTE_V900_MX_DENSE_QUANTIZE", 0)) {
+    NVTE_SCOPED_GIL_RELEASE({
+      dense_quantized = rtc::try_v900_dense_quantize(input_cpp.data(), output_cpp.data(),
+                                                    at::cuda::getCurrentCUDAStream());
+    });
+  }
+  if (!dense_quantized) {
+    quantizer_cpp->quantize(input_cpp, output_cpp, noop_flag_cpp);
+  }
 
   // Post-quantize swizzle for quantizers whose kernel does not bake
   // the GEMM-swizzled scale layout in directly

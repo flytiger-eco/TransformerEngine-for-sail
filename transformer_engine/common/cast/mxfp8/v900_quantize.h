@@ -12,6 +12,9 @@ namespace transformer_engine::rtc {
 bool try_v900_group_quantize(const GroupedTensor &input, GroupedTensor &output, const Tensor &noop,
                              cudaStream_t stream);
 
+// Fresh dense BF16 -> dual-direction swizzled MXFP8. Returns false for unsupported shapes.
+bool try_v900_dense_quantize(NVTETensor input, NVTETensor output, cudaStream_t stream);
+
 }  // namespace transformer_engine::rtc
 
 #endif  // TRANSFORMER_ENGINE_COMMON_CAST_MXFP8_V900_QUANTIZE_H_
