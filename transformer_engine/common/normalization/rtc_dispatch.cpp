@@ -171,6 +171,14 @@ struct KernelEntry {
   std::string expression;
 };
 
+// Use streaming I/O for large, contiguous BF16 tensors (at least 16 MiB
+// per activation). Each direction is scheduled independently.
+bool stream_activations(int rows, int cols) {
+  return static_cast<int64_t>(rows) * cols >= 8 * 1024 * 1024;
+}
+
+bool has_streaming_tile(int cols) { return cols == 256 || cols >= 1280; }
+
 struct RowStripKernels {
   KernelEntry full;
   KernelEntry tail;
@@ -198,18 +206,21 @@ void register_launcher(const RowStripKernels& kernels,
                        int workspace_bytes_per_col, int dgamma_part_bytes_per_col,
                        StaticFallback<ParamsT> static_fallback, size_t required_row_multiple,
                        KernelEntry no_amax = {}, int rows_per_cta = 1,
-                       NormKernelTarget target = NormKernelTarget::Default) {
+                       NormKernelTarget target = NormKernelTarget::Default,
+                       KernelEntry streaming = {}) {
   auto closure = [kernels, rtc_source, filename, threads_per_cta, dynamic_smem_bytes,
                   ctas_per_row, needs_cooperative, barrier_bytes_per_col, workspace_bytes_per_col,
-                  dgamma_part_bytes_per_col, static_fallback, no_amax, rows_per_cta](
+                  dgamma_part_bytes_per_col, static_fallback, no_amax, rows_per_cta, streaming](
                      LaunchParams<ParamsT>& launch_params, const bool configure_params) {
     if (try_static_fallback(static_fallback, launch_params, configure_params)) {
       return;
     }
     // amax is not part of the cached plan key. Recheck the output at execution.
     const auto& params = launch_params.params;
+    const bool use_streaming =
+        !streaming.label.empty() && stream_activations(params.rows, params.cols);
     const auto& [label, kernel_expr] = !no_amax.label.empty() && params.amax == nullptr
-                                           ? no_amax
+                                           ? (use_streaming ? streaming : no_amax)
                                            : kernels.select(params.rows);
     auto& mgr = rtc::KernelManager::instance();
     if (!mgr.is_compiled(label)) {
@@ -367,9 +378,12 @@ void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   const std::string prefix =
       "&::transformer_engine::normalization::rmsnorm_fwd_tuned_kernel<" + traits_expr;
   const auto kernels = rmsnorm_row_strips(label, prefix, wm, wn);
-  KernelEntry no_amax;
+  KernelEntry no_amax, streaming;
   if (target == NormKernelTarget::V900 && cr == 1 && (wm == 1 || wn == 1)) {
     no_amax = {label + ",no_amax", prefix + ", false, false>"};
+    if (has_streaming_tile(hidden)) {
+      streaming = {label + ",stream", prefix + ", false, false, true>"};
+    }
   }
   const int threads_per_cta = wm * wn * 32;
   const int smem_bytes = stats_smem_bytes(ct, wm, wn);
@@ -379,7 +393,7 @@ void register_rmsnorm_fwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   register_launcher<ForwardKernelParams>(
       kernels, string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu,
       "rmsnorm_fwd_kernel.cu", key, threads_per_cta, smem_bytes, cr, /*needs_cooperative=*/cr > 1,
-      barrier_per_col, workspace_per_col, 0, static_fallback, 1, no_amax, wm, target);
+      barrier_per_col, workspace_per_col, 0, static_fallback, 1, no_amax, wm, target, streaming);
 }
 
 void register_rmsnorm_fwd_pipe(DType wt, DType it, DType ot, DType ct, int hidden, int cr, int wm,
@@ -696,14 +710,20 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
   const std::string traits =
       rmsnorm_traits(kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl_main), target);
   const char* add_flag = with_add ? "true" : "false";
-  const auto main_kernels = rmsnorm_row_strips(
-      label + ",main",
-      "&::transformer_engine::normalization::rmsnorm_bwd_tuned_kernel<" + traits + ", " + add_flag,
-      wm, wn);
+  const std::string prefix =
+      "&::transformer_engine::normalization::rmsnorm_bwd_tuned_kernel<" + traits + ", " + add_flag;
+  const auto main_kernels = rmsnorm_row_strips(label + ",main", prefix, wm, wn);
+  KernelEntry streaming;
+  if (target == NormKernelTarget::V900 && !with_add && cr == 1 && (wm == 1 || wn == 1) &&
+      has_streaming_tile(hidden)) {
+    streaming = {label + ",main,stream", prefix + ", false, true>"};
+  }
   const bool warp_finalize = target == NormKernelTarget::V900 && !with_add && bl_final == 4 &&
-                             (hidden == 7168 || hidden == 512);
-  const int finalize_threads_per_cta = warp_finalize ? (hidden == 512 ? 256 : 512) : 1024;
-  const int finalize_columns = warp_finalize && hidden == 512 ? 8 : 32;
+                             hidden >= 256 && hidden != 1024;
+  // Smaller column tiles expose more independent reductions on narrow matrices.
+  const bool narrow = warp_finalize && hidden <= 512;
+  const int finalize_threads_per_cta = warp_finalize ? (narrow ? 256 : 512) : 1024;
+  const int finalize_columns = narrow ? 8 : (warp_finalize && hidden <= 2048 ? 16 : 32);
   const std::string finalize_traits =
       concat_strings("::transformer_engine::normalization::Kernel_traits_finalize<", hidden, ", ",
                      cpp_name_for(wt), ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ",
@@ -713,7 +733,8 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
       concat_strings("&::transformer_engine::normalization::",
                      warp_finalize ? "rmsnorm_bwd_finalize_v900_kernel<"
                                    : "rmsnorm_bwd_finalize_tuned_kernel<",
-                     rmsnorm_traits(finalize_traits, target), ">");
+                     rmsnorm_traits(finalize_traits, target),
+                     warp_finalize ? concat_strings(", ", finalize_columns) : "", ">");
   const int threads_per_cta = wm * wn * 32;
   const int smem_bytes = bwd_smem_bytes(ct, hidden, cr, wm, wn);
   const int sizeof_reduce_t = (ct == DType::kFloat32) ? 8 : 4;
@@ -725,14 +746,17 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
 
   auto closure = [main_kernels, finalize_label, finalize_kexpr, threads_per_cta,
                   smem_bytes, cr, wm, barrier_per_col, workspace_per_col, dgamma_part_per_col,
-                  finalize_ctas, finalize_threads_per_cta,
-                  narrow = warp_finalize && hidden == 512,
+                  finalize_ctas, finalize_threads_per_cta, narrow, streaming,
                   static_fallback](LaunchParams<BackwardKernelParams>& launch_params,
                                    const bool configure_params) {
     if (try_static_fallback(static_fallback, launch_params, configure_params)) {
       return;
     }
-    const auto& [main_label, main_kexpr] = main_kernels.select(launch_params.params.rows);
+    const auto& params = launch_params.params;
+    const auto& [main_label, main_kexpr] =
+        !streaming.label.empty() && stream_activations(params.rows, params.cols)
+            ? streaming
+            : main_kernels.select(params.rows);
     auto& mgr = rtc::KernelManager::instance();
     if (!mgr.is_compiled(main_label)) {
       compile_norm_kernel(mgr, main_label, main_kexpr,
@@ -761,7 +785,7 @@ void register_rmsnorm_bwd_tuned(DType wt, DType it, DType ot, DType ct, int hidd
       launch_params.params.ctas_per_col =
           std::min(ceil_div(launch_params.params.rows, wm),
                    launch_params.multiprocessorCount * ctas_per_sm / std::max(cr, 1));
-      // The 512-wide V900 finalize kernel reads 32 partials per iteration.
+      // The narrow V900 finalize kernel reads 32 partials per iteration.
       // Drop a short final group only if that adds no main-kernel iterations.
       if (narrow) {
         const int grid = launch_params.params.ctas_per_col;

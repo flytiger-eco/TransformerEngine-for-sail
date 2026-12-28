@@ -333,7 +333,7 @@ TEST(RMSNormTest, OptionalAmaxOnCachedPlan) {
   cudaDeviceProp prop;
   ASSERT_EQ(cudaGetDeviceProperties(&prop, 0), cudaSuccess);
   constexpr size_t rows = 257;
-  for (size_t hidden : {512, 1024, 1536, 3584, 7168}) {
+  for (size_t hidden : {128, 256, 512, 1024, 1280, 1536, 2048, 3584, 5120, 7168}) {
     SCOPED_TRACE(hidden);
     const std::vector<size_t> shape{rows, hidden};
     constexpr auto dtype = DType::kBFloat16;
@@ -385,10 +385,11 @@ INSTANTIATE_TEST_SUITE_P(
         }
       }
       if (dt == DType::kBFloat16) {
-        // Low-rank Q, latent experts and residual stream. Include partial row tiles.
-        for (size_t hidden : {1536, 3584, 7168}) {
+        // Per-head, low-rank, expert and residual norms. Include partial row tiles.
+        for (size_t hidden : {128, 256, 1280, 1536, 2048, 3584, 5120, 7168}) {
           // 2049 also exercises the last, uneven iteration of a persistent grid.
           for (size_t rows : {1, 129, 2049, 4096}) {
+            if (rows == 4096 && hidden == 2048) continue;  // Covered by tuned_test_cases.
             for (bool add : {false, true}) {
               v.emplace_back(false, NormType::RMSNorm, dt, dt, std::make_pair(rows, hidden),
                              rows == 129, false, add);

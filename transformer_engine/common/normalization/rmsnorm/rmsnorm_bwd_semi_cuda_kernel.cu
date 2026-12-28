@@ -235,13 +235,20 @@ void register_v900_bf16_backward_tiles() {
   // Group more rows per CTA to reduce FP32 partials and the 512-wide
   // weight-gradient reduction. Fused add keeps its original launch.
   register_v900_bf16_backward<512, Add ? 4 : 16, 1, 16, Add>();
-  register_v900_bf16_backward<1024, 4, 1, 16, Add>();
+  register_v900_bf16_backward<1024, Add ? 4 : 8, 1, 16, Add>();
   register_v900_bf16_backward<1536, 1, 2, 16, Add>();
   register_v900_bf16_backward<3584, 1, 4, 8, Add>();
   register_v900_bf16_backward<7168, 1, 8, 8, Add>();
 }
 
 [[maybe_unused]] const int v900_bf16_backward = [] {
+  // Plain RMSNorm only. The fused-add entry points retain their existing tiles.
+  // Coalesce sixteen head rows into one FP32 partial per CTA.
+  register_v900_bf16_backward<128, 16, 1, 8, false>();
+  register_v900_bf16_backward<256, 16, 1, 16, false>();
+  register_v900_bf16_backward<1280, 1, 2, 8, false>();
+  register_v900_bf16_backward<2048, 1, 4, 16, false>();
+  register_v900_bf16_backward<5120, 1, 4, 16, false>();
   register_v900_bf16_backward_tiles<false>();
   register_v900_bf16_backward_tiles<true>();
   return 0;

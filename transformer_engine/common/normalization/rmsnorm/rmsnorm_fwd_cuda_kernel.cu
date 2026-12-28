@@ -228,10 +228,15 @@ void register_v900_bf16_forward() {
 }
 
 [[maybe_unused]] const int v900_bf16_forward = [] {
+  register_v900_bf16_forward<128, 4, 1, 8>();
+  register_v900_bf16_forward<256, 4, 1, 16>();
   register_v900_bf16_forward<512, 4, 1, 16>();
   register_v900_bf16_forward<1024, 4, 1, 16>();
+  register_v900_bf16_forward<1280, 1, 2, 8>();
   register_v900_bf16_forward<1536, 1, 2, 16>();
-  register_v900_bf16_forward<3584, 1, 4, 8>();
+  register_v900_bf16_forward<2048, 1, 2, 16>();
+  register_v900_bf16_forward<3584, 1, 8, 4>();
+  register_v900_bf16_forward<5120, 1, 4, 16>();
   register_v900_bf16_forward<7168, 1, 4, 16>();
   return 0;
 }();

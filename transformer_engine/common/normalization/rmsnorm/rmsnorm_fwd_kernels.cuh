@@ -36,7 +36,8 @@ __device__ __forceinline__ void cp_async_wait_group() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <typename Ktraits, bool MaskPartialStrip = false, bool MayComputeAmax = true>
+template <typename Ktraits, bool MaskPartialStrip = false, bool MayComputeAmax = true,
+          bool StreamActivations = false>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_kernel(
     ForwardKernelParams params) {
   enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
@@ -56,11 +57,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
   using Ovec = typename Ktraits::Ovec;
   using Wvec = typename Ktraits::Wvec;
 
-  // One FP32 sum-of-squares reduction also suffices for a 512-wide
-  // row owned by a single warp. Keep the other tuned paths unchanged.
-  constexpr bool direct_rms =
-      Ktraits::V900_RMSNORM && (Ktraits::COLS == 512 || Ktraits::COLS == 1536 ||
-                                Ktraits::COLS == 3584 || Ktraits::COLS == 7168);
+  // All registered V900 BF16 tiles cover a full row. One FP32
+  // sum of squares suffices for RMSNorm, including single-warp rows.
+  constexpr bool direct_rms = Ktraits::V900_RMSNORM;
   using Stats = detail::conditional_t<direct_rms, Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>,
                                       typename Ktraits::Stats>;
 
@@ -82,10 +81,20 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
   compute_t *rs_ptr = static_cast<compute_t *>(params.rs);
 
   Wvec gamma[LDGS];
+  // Amortize conversion and the optional gamma shift over the grid-stride loop.
+  constexpr bool convert_weight =
+      StreamActivations && (Ktraits::COLS >= 3584 || Ktraits::COLS == 256);
+  compute_t weight[LDGS * NUM_ELTS];
   index_t idx = c;
 #pragma unroll
   for (int it = 0; it < LDGS; it++) {
     gamma[it].load_from(params.gamma, idx);
+    if constexpr (convert_weight) {
+#pragma unroll
+      for (int jt = 0; jt < NUM_ELTS; ++jt)
+        weight[it * NUM_ELTS + jt] = compute_t(gamma[it].data.elt[jt]) +
+                                    (params.zero_centered_gamma ? 1.f : 0.f);
+    }
     idx += VEC_COLS_PER_LDG;
   }
 
@@ -100,23 +109,38 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
   compute_t amax = 0;
   const bool requires_amax = MayComputeAmax && params.amax != nullptr;
 
-  // Each CTA owns a full row. Keep the next row in registers during the
-  // current reduction without dedicating a warp or a shared tile to copies.
+  // Each warp in a narrow tile advances to its own next grid-stride row.
   constexpr bool preload = direct_rms && !MayComputeAmax && !MaskPartialStrip &&
-                           ROWS_PER_CTA == 1 && CTAS_PER_ROW == 1;
+                           (ROWS_PER_CTA == 1 || Ktraits::COLS <= 256) && CTAS_PER_ROW == 1;
+  static_assert(!StreamActivations || preload);
   Ivec prefetched[LDGS];
+  // Hold two successive rows per warp only where the second prefetch
+  // hides enough latency to pay for the additional registers.
+  constexpr bool two_rows =
+      StreamActivations && (Ktraits::COLS == 256 || Ktraits::COLS >= 5120);
+  Ivec ahead[LDGS];
+  const index_t stride = params.ctas_per_col * ROWS_PER_CTA;
   auto load_next = [&](index_t row) {
     if (row >= static_cast<index_t>(params.rows)) return;
     if constexpr (preload) {
 #pragma unroll
       for (int it = 0; it < LDGS; ++it) {
         const index_t offset = row * Ktraits::VEC_COLS + c + it * VEC_COLS_PER_LDG;
-        prefetched[it].data.vec =
-            __ldcg(static_cast<const typename Ivec::Vec_type *>(params.x) + offset);
+        const auto *p = static_cast<const typename Ivec::Vec_type *>(params.x) + offset;
+        prefetched[it].data.vec = StreamActivations ? __ldcv(p) : __ldcg(p);
       }
     }
   };
-  if constexpr (preload) load_next(r);
+  if constexpr (preload) {
+    load_next(r);
+    if constexpr (two_rows) {
+      if (r < static_cast<index_t>(params.rows)) {
+#pragma unroll
+        for (int i = 0; i < LDGS; ++i) ahead[i] = prefetched[i];
+        load_next(r + stride);
+      }
+    }
+  }
 
   auto visit_row = [&](auto row, bool row_valid) {
     Ivec x[LDGS];
@@ -124,7 +148,12 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
 #pragma unroll
     for (int it = 0; it < LDGS; it++) {
       if constexpr (preload) {
-        x[it] = prefetched[it];
+        if constexpr (two_rows) {
+          x[it] = ahead[it];
+          ahead[it] = prefetched[it];
+        } else {
+          x[it] = prefetched[it];
+        }
       } else if (row_valid) {
         x[it].load_from(params.x, idx);
       } else {
@@ -144,7 +173,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
           sum_sq += v * v;
         }
       }
-      if constexpr (preload) load_next(static_cast<index_t>(row) + params.ctas_per_col);
+      if constexpr (preload) {
+        load_next(static_cast<index_t>(row) + (two_rows ? 2 : 1) * stride);
+      }
       rs = rsqrtf(stats.allreduce(sum_sq, Sum<compute_t>{}) * rn + params.epsilon);
     } else {
       using stats_t = typename Stats::stats_t;
@@ -173,10 +204,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
 #pragma unroll
       for (int jt = 0; jt < NUM_ELTS; jt++) {
         compute_t y_ij = rs * compute_t(x[it].data.elt[jt]);
-        compute_t g_ij = gamma[it].data.elt[jt];
-        if (params.zero_centered_gamma) {
-          g_ij += 1;
-        }
+        compute_t g_ij = convert_weight ? weight[it * NUM_ELTS + jt]
+                                        : compute_t(gamma[it].data.elt[jt]);
+        if (!convert_weight && params.zero_centered_gamma) g_ij += 1;
         compute_t temp_output = g_ij * y_ij;
 
         if (requires_amax) {
@@ -196,7 +226,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
 
         z[it].data.elt[jt] = output_t(temp_output);
       }
-      z[it].store_to(params.z, idx);
+      if constexpr (StreamActivations) {
+        __stwt(static_cast<typename Ovec::Vec_type *>(params.z) + idx, z[it].data.vec);
+      } else {
+        z[it].store_to(params.z, idx);
+      }
       idx += VEC_COLS_PER_LDG;
     }
   };
@@ -208,6 +242,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
       visit_row(strip + warp_m, true);
     }
     if (strip < rows) visit_row(strip + warp_m, strip + warp_m < rows);
+  } else if constexpr (two_rows) {
+#pragma unroll 2
+    for (int row = r; row < params.rows; row += stride) {
+      visit_row(row, true);
+    }
   } else {
     for (int row = r; row < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
       visit_row(row, true);
