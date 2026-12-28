@@ -8,7 +8,7 @@ import struct
 import torch
 import transformer_engine_torch as tex
 
-from ._mega_moe_mx_rtc import launch
+from ._mega_moe_mx_rtc import combine_nn, launch
 from ._mega_moe_peer import _workspace
 from ._mega_moe_train_route import return_grad, stage_source
 from .cpp_extensions import v900_gemm
@@ -125,9 +125,9 @@ def _apply(
     n, k = (i, twice_i) if back else (twice_i, i)
     q, sf = _mx(z, rows, h)
     y, sy = _mx(z, rows, k)
-    # NN pads X and H for Wgrad's strided B reads. dZ and dY use
-    # contiguous SW128 panels for A. Keep their original allocation sizes
-    # for compatibility. The extra sectors are unused, including for scales.
+    # NN reserves a padded pitch for dW's strided B reads. Qwen packs B
+    # during quantization, leaving the extra sectors at the end unused.
+    # dZ and dY use contiguous SW128 panels for A in every NN model.
     pad = 128 if nn else 0
     c, sc = _mx(z, k, rows, pad=pad)
     if not rows:
@@ -177,6 +177,7 @@ def _apply(
             dh=z.new_empty(rows, i),
             weights=_views(outputs),
             accumulate=accumulate,
+            grad_stack=outputs[0] if accumulate and outputs[0].ndim == 3 else None,
         )
         if nn:
             # The dW1 helpers sum our source slots after all peers finish dX.
@@ -191,12 +192,13 @@ def _apply(
     launch(
         "nvte_mega_moe_bwd" if back else "nvte_mega_moe_fwd",
         kimi=h == 3584,
+        qwen=h == 8192,
         nn=nn,
         peers=peers,
         maps=maps,
-        # A 140-CTA grid spans five full sets of 28 output panels for K3.
-        # Keep the existing cooperative grid for the other EP8 workloads.
-        grid=140 if h == 3584 and experts == 14 else 141,
+        # Five full sets of 28 K3 output panels. At 112 experts only
+        # the NN forward pair benefits from this grid.
+        grid=140 if h == 3584 and (experts == 14 or (experts == 112 and nn and not back)) else 141,
         threads=384,
         rank=plan.group.rank(),
         cap=plan.cap,
@@ -245,6 +247,11 @@ def _trim(saved, rows):
     return saved[0][:rows], *saved[1:]
 
 
+def _combine(slots, nn):
+    combined = combine_nn(slots) if nn else None
+    return tex.mega_moe_combine(slots) if combined is None else combined
+
+
 class MXTrain(torch.autograd.Function):
     """Only owner-private storage may survive the combine barrier."""
 
@@ -263,7 +270,7 @@ class MXTrain(torch.autograd.Function):
                 route, tiles, offsets, prob, *_trim(plan.queued, route.numel()), *weights
             )
             plan.queued = None
-            return tex.mega_moe_combine(slots)
+            return _combine(slots, nn)
         w1, t1, s1, st1 = _pack(weights[:half], cache, "fc1", kimi, nn=nn)
         w2, t2, s2, st2 = _pack(weights[half:], cache, "fc2", kimi, nn=nn)
         z = x.new_empty(route.numel(), weights[0].size(-2))
@@ -271,7 +278,7 @@ class MXTrain(torch.autograd.Function):
         _workspace(plan.group).handle.barrier(channel=2)
         ctx.plan = plan
         ctx.save_for_backward(route, tiles, offsets, prob, z, *inputs, t1, st1, t2, st2, *weights)
-        return tex.mega_moe_combine(slots)
+        return _combine(slots, nn)
 
     @staticmethod
     def backward(ctx, dy):

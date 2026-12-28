@@ -5,6 +5,18 @@
 #ifndef NVTE_GG_FWD_DX_K48
 #define NVTE_GG_FWD_DX_K48 0
 #endif
+#ifndef NVTE_MOE_WGRAD_K48
+#define NVTE_MOE_WGRAD_K48 0
+#endif
+#ifndef NVTE_MOE_DW_RELEASE
+#define NVTE_MOE_DW_RELEASE 0
+#endif
+#ifndef NVTE_MOE_BULK_DW
+#define NVTE_MOE_BULK_DW 0
+#endif
+#ifndef NVTE_MOE_MAPPED_DW1
+#define NVTE_MOE_MAPPED_DW1 0
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda/std/type_traits>
@@ -627,7 +639,8 @@ struct Gemm {
   }
 
 
-#if NVTE_GG_VECTOR_MODE == 12 || NVTE_GG_VECTOR_MODE == 13 || NVTE_GG_FWD_DX_K48
+#if NVTE_GG_VECTOR_MODE == 12 || NVTE_GG_VECTOR_MODE == 13 || NVTE_GG_FWD_DX_K48 || \
+    NVTE_MOE_WGRAD_K48
   // The bundled cutlass3 K48 wrapper fixes the A scale selector to zero.
   // Keep both 64-row halves in one 128-row panel and select the right
   // lanes explicitly. Offset counts 16-byte units, not 32-element scales.
@@ -680,7 +693,8 @@ struct Gemm {
       sa = sc[ia];
     }
     const auto a = descriptor(stage + (AcrossN ? 0 : wg * 128 * 128), !MX && TA);
-#if NVTE_GG_VECTOR_MODE == 12 || NVTE_GG_VECTOR_MODE == 13 || NVTE_GG_FWD_DX_K48
+#if NVTE_GG_VECTOR_MODE == 12 || NVTE_GG_VECTOR_MODE == 13 || NVTE_GG_FWD_DX_K48 || \
+    NVTE_MOE_WGRAD_K48
     if constexpr (MixedK) {
       static_assert(MX && Type == 2 && DualM &&
                     ((BM == 256 && BN == 128 && !AcrossN) || (BM == 128 && BN == 256 && AcrossN)));
@@ -956,14 +970,92 @@ struct Gemm {
   }
 #endif
 
-  // Each warp owns 16 rows. Stage four complete 512-byte FP32 rows in
-  // the existing 544-word warp scratch. AIU reduces directly into the
-  // aligned, in-place main_grad slice. No accumulator reload or extra map.
+  // Each warp owns 16 rows and reuses a 544-word private scratch area.
+  // Bulk updates require a unique writer per aligned output stripe.
+  template <bool Bulk = false, bool Second = false, int Ahead = 0>
   __device__ static void add_f32(NativeExpert e, int m, int n, char* smem,
-                                 const float (&acc)[1][64]) {
+                                 const float (&acc)[1][64], const uint4* prior = nullptr) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+#if NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE
+    if (!Bulk && !Second && (NVTE_MOE_MAPPED_DW1 || e.a)) {
+      // Each warp reduces a 16x32 strip with one 2D operation. SW128
+      // permutes 16-byte sectors within a row. Keep the first strip
+      // 1 KiB aligned and the last one inside the existing scratch.
+      static_assert(SharedStorageSize % 1024 == 0 && 1024 + 8 * 2048 <= 64 + 8 * 544 * 4);
+      auto* strip = reinterpret_cast<float*>(smem + SharedStorageSize + 1024) + warp * 512;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int pair = 0; pair < 8; ++pair) {
+          const int r = lane / 4 + pair % 2 * 8;
+          const int c = lane % 4 * 2 + pair / 2 * 8;
+          const int idx = j * 16 + pair * 2;
+          auto* dst = strip + 32 * r + (c ^ ((r & 7) * 4));
+          *reinterpret_cast<float2*>(dst) = make_float2(acc[0][idx], acc[0][idx + 1]);
+        }
+        cute::tma_store_fence();
+        __syncwarp();
+        if (lane == 0) {
+          const auto src = static_cast<unsigned>(__cvta_generic_to_shared(strip));
+          asm volatile(
+              "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.bulk_group "
+              "[%0, {%2, %3}], [%1];"
+              :: "l"(e.a), "r"(src), "r"(n + 32 * j), "r"(m + 16 * warp) : "memory");
+          cute::tma_store_arrive();
+          cute::tma_store_wait<0>();
+        }
+        __syncwarp();
+      }
+      return;
+    }
+#endif
     auto* tile = reinterpret_cast<float*>(smem + SharedStorageSize + Stages * 16) + warp * 544;
     auto* dst = reinterpret_cast<float*>(e.d) + int64_t(m + 16 * warp) * e.n + n;
+#if NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE
+    if constexpr (Bulk) {
+      // Transpose 8 rows x 64 columns at a time. All lanes contribute
+      // to each half of the row. The 4-word padding fits the original
+      // scratch and shifts the shared bank index between adjacent rows.
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        auto* stripe = dst + int64_t(r * 8) * e.n;
+        uint4 old[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+          old[i] = (r == 0 && i < Ahead)
+                       ? prior[i]
+                       : __ppu_global_ldcg_bulk_b32x4(stripe + int64_t(i) * e.n);
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int row = lane / 4, col = j * 8 + lane % 4 * 2;
+            const int k = (side * 8 + j) * 4 + r * 2;
+            auto* pair = reinterpret_cast<float2*>(tile + row * 68 + col);
+            *pair = make_float2(acc[0][k], acc[0][k + 1]);
+          }
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const auto v = __ppu_shared_load_bulk_b32x2(tile + i * 68);
+            auto add = [](unsigned x, unsigned y) {
+              return __float_as_uint(__uint_as_float(x) + __uint_as_float(y));
+            };
+            if (!side) {
+              old[i].x = add(old[i].x, v.x);
+              old[i].y = add(old[i].y, v.y);
+            } else {
+              old[i].z = add(old[i].z, v.x);
+              old[i].w = add(old[i].w, v.y);
+              __ppu_global_store_bulk_volatile_b32x4(stripe + int64_t(i) * e.n, old[i]);
+            }
+          }
+          __syncwarp();
+        }
+      }
+      return;
+    }
+#endif
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
 #pragma unroll
@@ -1000,9 +1092,10 @@ struct Gemm {
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
-            bool PadStage = false>
+            bool PadStage = false, bool SecondWeight = false>
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
     static_assert(DualM && Mode >= 2);
+    constexpr bool release = NVTE_MOE_DW_RELEASE && FP32 && LaneOrderedB && !SplitCommit;
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
     auto* empty = full + Stages;
     const int wg = threadIdx.x / 128, lane = threadIdx.x % 32;
@@ -1038,7 +1131,7 @@ struct Gemm {
       // At most one input panel may remain live. A split panel
       // contributes two batches but still has a single empty barrier.
       cute::warpgroup_wait<SplitCommit ? 2 : 1>();
-      if (threadIdx.x % 128 == 0 && cursor)
+      if (threadIdx.x % 128 == 0 && (release ? k != 0 : cursor != 0))
         empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
 #endif
       ++cursor;
@@ -1049,10 +1142,35 @@ struct Gemm {
       issue(k++);
       issue(k++);
     }
+    // Start the first rows of main_grad while the last MMA group
+    // drains. The odd K128 case waits inside the dummy-stage handoff.
+    constexpr bool bulk = LaneOrderedB && (NVTE_MOE_BULK_DW & (SecondWeight ? 2 : 1));
+    uint4 prior[4];
+#if NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && NVTE_MOE_SPLIT_BACKWARD
+    // K3 dW1 regresses with extra live registers. The early-release
+    // schedule keeps its original retirement and writeback sequence.
+    constexpr int ahead =
+        FP32 && bulk && (!NVTE_MOE_KIMI || SecondWeight) && !NVTE_MOE_DW_RELEASE ? 4 : 0;
+    auto prefetch = [&]() {
+      if constexpr (ahead) {
+        if (e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
+          const int row = m + wg * 64 + 16 * (threadIdx.x / 32);
+          auto* dst = reinterpret_cast<float*>(e.d) + int64_t(row) * e.n + n;
+#pragma unroll
+          for (int i = 0; i < ahead; ++i)
+            prior[i] = __ppu_global_ldcg_bulk_b32x4(dst + int64_t(i) * e.n);
+        }
+      }
+    };
+#else
+    constexpr int ahead = 0;
+    auto prefetch = []() {};
+#endif
     if (k < blocks) {
       issue(k);
+      prefetch();
       if constexpr (PadStage) {
-        // NN dW1 may end a pair after the first K128. Consume the
+        // NN dW may end a pair after the first K128. Consume the
         // producer's zero-byte arrival to keep both phases aligned.
         static_assert(PairScales && LaneOrderedB && Stages == 4 && !SplitCommit);
         full[cursor % Stages].wait((cursor / Stages) & 1);
@@ -1060,6 +1178,8 @@ struct Gemm {
         if (threadIdx.x % 128 == 0) empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
         ++cursor;
       }
+    } else {
+      prefetch();
     }
     if constexpr (SplitCommit) {
       // The outstanding group can now only write accum[1]. Keep the
@@ -1087,10 +1207,16 @@ struct Gemm {
       return;
     }
 #endif
+    if constexpr (release) {
+      // Make the whole ring available during the FP32 epilogue. A padded
+      // pair already released its real panel, so this retires the dummy.
+      if (blocks && threadIdx.x % 128 == 0) empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
+    }
     if constexpr (FP32) {
       if (e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
-        add_f32(e, m + wg * 64, n, smem, accum[0]);
-        add_f32(e, m + wg * 64 + 64, n, smem, accum[1]);
+        // Each projection selects whole-row updates independently of padding.
+        add_f32<bulk, SecondWeight, ahead>(e, m + wg * 64, n, smem, accum[0], prior);
+        add_f32<bulk, SecondWeight>(e, m + wg * 64 + 64, n, smem, accum[1]);
       } else {
         store_tile<Mode>(e, m + wg * 64, n, smem, accum[0]);
         store_tile<Mode>(e, m + wg * 64 + 64, n, smem, accum[1]);

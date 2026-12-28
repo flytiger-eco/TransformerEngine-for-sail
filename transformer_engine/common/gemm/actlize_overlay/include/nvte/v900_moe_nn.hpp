@@ -1,6 +1,26 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // See LICENSE for license information.
 #pragma once
+
+// Neighboring N tiles reuse A. Give the streaming B panel its own coherent
+// cache policy through the V900 AIU intrinsic. The SDK ignores the generic
+// cp.async L2 hint. All B maps describe a 128-by-128 byte copy.
+namespace moe_panel {
+using LoadArgs = int __attribute__((ext_vector_type(8)));
+extern "C" __device__ void moe_load_2d(LoadArgs, unsigned long long, int, unsigned long long)
+    asm("llvm.ppu.aiu.tensor.ld.v8i32.i64");
+
+__device__ __forceinline__ void load_b(const void* map, const void* barrier, void* dst, int x,
+                                      int y) {
+  constexpr int rank2 = 2 << 9, policy = 2;
+  constexpr unsigned address_mask = (1u << 18) - 1;
+  LoadArgs args{int(__cvta_generic_to_shared(dst) & address_mask),
+                int(__cvta_generic_to_shared(barrier)), 0, x, y, 0, 0, 0};
+  moe_load_2d(__builtin_shufflevector(args, args, 0, 1, 2, 3, 4, -1, -1, -1),
+              reinterpret_cast<unsigned long long>(map), rank2, policy);
+}
+}  // namespace moe_panel
+
 // The explicit named barrier joins both sides of a warp-specialized
 // branch. Each role executes the same number of queue and handoff steps.
 template <bool Split, bool Early = false>
@@ -8,23 +28,41 @@ __device__ __forceinline__ void project_barrier() {
   if constexpr (Early) {
     asm volatile("ppu.barrier.sync 7, 288;" ::: "memory");
   } else if constexpr (Split) {
-    asm volatile("ppu.barrier.sync 6, 384;" ::: "memory");
+    asm volatile("ppu.barrier.sync 6, 512;" ::: "memory");
   } else {
     __syncthreads();
   }
 }
 
+// FC1 and dH have a named barrier for their consumer and TMA roles.
+// Keep FC2's whole-CTA barrier on one convergent path. For the wider
+// Qwen dH use separate roles only when dW2 has a separate launch.
+template <bool Scatter, bool Back>
+constexpr bool separate_roles =
+    moe_schedule::overlap && (Scatter ? (Back && NVTE_MOE_DX_ONLY)
+                                     : (!Back || H != 8192 || NVTE_MOE_SPLIT_BACKWARD));
+
 template <int N, int K, bool Scatter, bool Back, bool Producer = false, bool Finish = false>
 __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, char* smem) {
   using namespace moe_schedule;
+  constexpr bool separate = separate_roles<Scatter, Back>;
   constexpr bool redistribute = NVTE_MOE_DX_ONLY && Back && Scatter;
   static_assert(!Finish || redistribute);
   // The 288-thread suffix has no helper warps to donate registers.
   if constexpr (redistribute && !Finish) {
+    constexpr int regs = long_k3 ? 184 : 176;
     if constexpr (Producer) {
-      __ppu_setmaxnreg_dec(152);
+      __ppu_setmaxnreg_dec(3 * 168 - 2 * regs);
     } else {
-      __ppu_setmaxnreg_inc(176);
+      __ppu_setmaxnreg_inc(regs);
+    }
+  }
+  constexpr bool paired = overlap && !Back && !Scatter;
+  if constexpr (paired) {
+    if constexpr (Producer) {
+      __ppu_setmaxnreg_dec(88);
+    } else {
+      __ppu_setmaxnreg_inc(168);
     }
   }
   unsigned cursor = 0;
@@ -39,13 +77,12 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   auto* full = reinterpret_cast<PG::Barrier*>(smem + PG::SharedStorageSize);
   auto* empty = full + 4;
 
-  constexpr bool paired = overlap && !Back && !Scatter;
   constexpr int group = paired ? 2 : 1;
   constexpr int cols = N / (group * 128);
-  constexpr int handoff = 21;  // Seven 32x32 squares per helper warp.
   constexpr int epilogue = PG::SharedStorageSize + 4 * 16;
   constexpr int ticket_offset = 230400;
-  static_assert(epilogue + 12 * moe_swiglu::ForwardWarpBytes <= ticket_offset);
+  constexpr int activation = epilogue + 8 * moe_swiglu::ForwardWarpBytes;
+  static_assert(activation + 7 * moe_swiglu::HalfPanelBytes <= ticket_offset);
   static_assert(ticket_offset + sizeof(int) <= 231424);
   auto* next = reinterpret_cast<int*>(smem + ticket_offset);
   // Pull workers join the shared tail after publishing the last batch.
@@ -58,11 +95,12 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   // Preserve e.m for pitches and addresses. Only the ticket ranges split.
   const int mid = redistribute ? suffix_start(e.m) / 256 : a.active_rows() / 256;
   const int count = (Finish ? e.m / 256 - mid : mid) * cols;
-  // Mixed-K dX has a wider spread in completion time across CTAs.
-  constexpr int tail_pct = overlap && !Scatter ? tail_percent
-                                               : (Finish ? 8
-                                                  : Back ? (NVTE_MOE_DX_ONLY ? 24 : 16)
-                                                         : 12);
+  // Leave more dynamic dX tickets for K3. On the other two shapes
+  // both dX launches can use the same small pool for load balancing.
+  constexpr int dx_tail = !NVTE_MOE_DX_ONLY ? 16 : (H == 3584 ? (Finish ? 8 : 24) : 4);
+  constexpr int scatter_tail = Back ? dx_tail : 12;
+  const int projection_tail = !Back && H == 3584 && a.experts >= 56 ? 6 : tail_percent;
+  const int tail_pct = Scatter ? scatter_tail : projection_tail;
   constexpr bool balance = overlap || !Back || Scatter;
   const int tail = balance ? static_tiles(count, compute, tail_pct) : count;
   int j = int(blockIdx.x) >= comm ? int(blockIdx.x) - comm : tail;
@@ -118,8 +156,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       }
     }
     if (!paired && j >= count) break;
-    if (j < count &&
-        ((paired || redistribute) ? !Producer || threadIdx.x == 256 : threadIdx.x <= 256)) {
+    if (j < count && (separate ? !Producer || threadIdx.x == 256 : threadIdx.x <= 256)) {
       int panel = j / cols + (Finish ? mid : 0);
       if constexpr (overlap && Scatter && !Back) {
         // Spread simultaneous FC2 stores across destination ranks. Below
@@ -154,7 +191,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       for (int i = 0; i < group; ++i) {
         // Keep gate and up on the same CTA so SwiGLU needs only a CTA barrier.
         const int n = (j % cols + i * cols) * 128;
-        if ((paired || redistribute) ? Producer : threadIdx.x == 256) {
+        if (separate ? Producer : threadIdx.x == 256) {
           if constexpr (overlap && !Scatter) {
             const int batch = j / (cols * batch_panels);
             if constexpr (dh) {
@@ -180,7 +217,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
           int g = reinterpret_cast<const int*>(a.tiles)[m / 256];
           auto* sa = reinterpret_cast<const char*>(Scatter ? a.act_sf : a.src_sf);
           auto* sb = reinterpret_cast<const char*>(Scatter ? a.w2_sf : a.w1_sf);
-          auto* weights = reinterpret_cast<const char*>(Scatter ? a.sb : a.sa) + U(g) * K * N;
+          const auto* weights = maps.map[Scatter ? 3 : 1];
 #pragma unroll 2
           for (int q = 0; q < steps; ++q, ++cursor) {
             // DeepSeek FC2 advances 18 stages per tile. Both sides of the
@@ -190,8 +227,9 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             char* stage = smem + s * PG::StageBytes;
             auto* bar = reinterpret_cast<uint64_t*>(full + s);
             full[s].arrive_and_expect_tx(PG::StageBytes + (q % 2 ? 0 : 3072));
-            cute::SM90_BULK_COPY_G2S::copy(weights + (q * N + n) * 128, bar, stage + 256 * 128,
-                                           16384);
+            // The pack already contains the SW128 permutation. Address a
+            // flat sequence of 128-byte rows without a second swizzle.
+            moe_panel::load_b(weights, bar, stage + 32768, 0, (g * steps + q) * N + n);
             auto load_a = [&] {
               const auto* src = reinterpret_cast<const char*>(Scatter ? a.act : a.src);
               cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage, 32768);
@@ -220,25 +258,15 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       }
     }
     if constexpr (paired) {
-      // Warps 9-11 finish the previous pair while warps 0-8 compute the
-      // current pair. Drain the last deferred work on the first invalid
-      // ticket. All eleven Z readers meet here. The TMA warp can move on
-      // to the next pair, since the empty barriers protect its input ring.
+      // Warps 9-15 finish the previous pair while 0-7 compute the next.
+      // Drain the last activation on the first invalid ticket. Warp 8
+      // may issue the next TMA loads as soon as the ring is available.
       const int warp = threadIdx.x / 32;
-#pragma unroll 1
-      for (int phase = 0; phase < 2; ++phase) {
-        if (phase && warp != 8) {
-          asm volatile("ppu.barrier.sync 5, 352;" ::: "memory");
-        }
-        const int item = phase ? j : previous;
-        if (item >= 0 && item < count && (phase ? warp != 8 : warp >= 9)) {
-          const int begin = phase ? warp - (warp > 8) + handoff : warp - 9;
-          moe_swiglu::forward<128>(a, smem + epilogue, (item / cols) * 256, (item % cols) * 128,
-                                   begin, phase ? 32 : handoff, phase ? 11 : 3);
-        }
+      if (warp >= 9 && previous >= 0 && previous < count) {
+        moe_swiglu::forward<128>(a, smem + activation, (previous / cols) * 256,
+                                 (previous % cols) * 128, warp - 9, 32, 7);
       }
-      // Each reader owns its scratch for both activation and epilogue.
-      // No other warp will reuse it, even if the next pair starts early.
+      if (warp != 8) asm volatile("ppu.barrier.sync 5, 480;" ::: "memory");
       if (j >= count) break;
       previous = j;
     }
@@ -259,8 +287,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
 template <int N, int K, bool Scatter, bool Back, bool Finish = false>
 __device__ __forceinline__ void project(const Args& a, const Maps& maps, char* smem) {
   PG::start_tma(smem);
-  if constexpr (moe_schedule::overlap &&
-                ((!Back && !Scatter) || (NVTE_MOE_DX_ONLY && Back && Scatter))) {
+  if constexpr (separate_roles<Scatter, Back>) {
     if (threadIdx.x >= 256) {
       project_tiles<N, K, Scatter, Back, true, Finish>(a, maps, smem);
     } else {

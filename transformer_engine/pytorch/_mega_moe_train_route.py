@@ -2,7 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""Build stable expert-major training rows from source slots on the training EP group."""
+"""Build expert-major training rows from source slots on the training EP group."""
 
 from dataclasses import dataclass
 from weakref import finalize
@@ -243,7 +243,17 @@ def _push(
 
 @triton.jit
 def _unpack(
-    buf, offsets, sizes, route, prob, links, tiles, E: tl.constexpr, NE: tl.constexpr, gate=None
+    buf,
+    offsets,
+    sizes,
+    route,
+    prob,
+    links,
+    tiles,
+    E: tl.constexpr,
+    NE: tl.constexpr,
+    gate=None,
+    owner=None,
 ):
     tile = tl.program_id(0)
     if gate is not None:
@@ -253,9 +263,23 @@ def _unpack(
     index = tl.arange(0, NE)
     starts = tl.load(offsets + index, index < E, 2147483647)
     expert = tl.sum((starts <= tile * 256).to(tl.int32), 0) - 1
-    valid = row < tl.load(offsets + expert) + tl.load(sizes + expert)
+    start = tl.load(offsets + expert)
+    size = tl.load(sizes + expert)
+    valid = row < start + size
     tl.store(tiles + tile, expert)
-    source = buf + 2 * row.to(tl.int64)
+    src = row
+    if owner is not None:
+        # Spread peer loads and stores of a long expert over the eight ranks.
+        # Stripe only whole MXFP8 reduction groups. The partial group and
+        # padding stay at the end, so dW can still skip the final empty panel.
+        groups = size // 32
+        group = (row - start) // 32
+        stripe = group % 8
+        src_group = stripe * (groups // 8) + tl.minimum(stripe, groups % 8) + group // 8
+        src_group += owner * groups // 8
+        src_group = tl.where(src_group >= groups, src_group - groups, src_group)
+        src = tl.where(group < groups, row + (src_group - group) * 32, row)
+    source = buf + 2 * src.to(tl.int64)
     tl.store(route + row, tl.load(source, valid, -1))
     payload = tl.load(source + 1, valid, 0)
     if links is not None:
@@ -411,7 +435,7 @@ def prepare(
     hidden = x.size(1)
     slots = ids.numel()
     eligible = (
-        (k in (6, 8) or (fused_mx and k == 16))
+        (k in (6, 8) or (fused_mx and k in (10, 16)))
         and 0 < width <= 16384
         and width % 256 == 0
         and hidden > 0
@@ -430,7 +454,6 @@ def prepare(
         and eligible
         and fused_mx
         and nn
-        and experts == (14 if kimi else 6)
         and limit * max(hidden, 2 * width) <= 2147483647
         and scratch.storage.numel() >= 2 * limit
         and state.peer_views is not None
@@ -479,6 +502,12 @@ def prepare(
         header[: bins + 2].copy_(cumulative[-1])
     reports = _gather_headers(header, group)
     rank = group.rank()
+    # Long experts benefit from spreading consecutive MX groups across
+    # peers. At 8K this also helps Qwen EP8/16 and DeepSeek EP16.
+    short_8k = tokens == 8192 and (
+        (k == 10 and experts in (48, 96)) or (k == 6 and experts == 24)
+    )
+    interleave = nn and not kimi and (slots >= 3072 * experts or short_8k)
     # Read only the fixed-size summary. Bases and segment sizes stay on the device.
     e = min(experts, _max_experts(world))
     bases = torch.empty(world * e, **kwargs)
@@ -533,6 +562,7 @@ def prepare(
             experts,
             triton.next_power_of_2(experts),
             gate,
+            owner=rank if interleave else None,
         )
         plan = TrainingRoute(group, tokens, tokens, k, False, False, fused_mx=True, nn=True)
         try:
@@ -628,6 +658,7 @@ def prepare(
                 tiles,
                 experts,
                 triton.next_power_of_2(experts),
+                owner=rank if interleave and fused_mx and not use_fanout else None,
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
     plan = TrainingRoute(

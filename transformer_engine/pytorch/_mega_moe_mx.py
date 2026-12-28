@@ -317,11 +317,16 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
     stacked = isinstance(w1, torch.Tensor)
     weights = (w1, w2) if stacked else (*w1, *w2)
     e, h, i, top = len(w1), x.size(1), w2[0].size(1), ids.size(1)
-    shape_ok = (
-        (e in (14, 112) and (h, i, top) == (3584, 3072, 16))
-        if kimi
-        else (e in (1, 6) and (h, i, top) == (5120, 2304, 6) and clamp_value == 10.0)
-    )
+    # The expert count is local. Replaying larger EP degrees on eight devices
+    # changes the number of weights, but not the per-source token count.
+    if kimi:
+        shape_ok = e in (14, 28, 56, 112) and (h, i, top) == (3584, 3072, 16)
+    elif clamp_value is None:
+        shape_ok = e in (12, 24, 48, 96) and (h, i, top) == (8192, 2048, 10)
+    else:
+        shape_ok = (
+            e in (1, 6, 12, 24, 48) and (h, i, top) == (5120, 2304, 6) and clamp_value == 10.0
+        )
     if (
         group is not None
         and group.size() in (8, 16)
@@ -334,11 +339,7 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None, weight_cache=None
                 if state.fused is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.fused.done)
                 fused_mx = shape_ok and group.size() == 8 and aligned
-                nn = (
-                    fused_mx
-                    and e == (14 if kimi else 6)
-                    and os.getenv("NVTE_V900_MOE_NN") == "1"
-                )
+                nn = fused_mx and e > 1 and os.getenv("NVTE_V900_MOE_NN") == "1"
                 with torch.no_grad():
                     cached = None
                     if (

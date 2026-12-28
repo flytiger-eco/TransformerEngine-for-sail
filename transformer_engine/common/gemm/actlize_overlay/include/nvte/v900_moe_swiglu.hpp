@@ -7,9 +7,10 @@
 // source. Keep the rounded BF16 activation in registers for both orientations.
 namespace moe_swiglu {
 
-// Match store_vector's 8x68-word private epilogue tile. The 32x32
-// BF16 transpose uses 2048 bytes of each warp's 2176-byte allocation.
+// Each matrix warp owns an 8x68-word epilogue. Each activation warp
+// uses a separate 32x16 BF16 transpose, keeping the other half in registers.
 constexpr int ForwardWarpBytes = 8 * 68 * sizeof(unsigned);
+constexpr int HalfPanelBytes = 32 * 16 * sizeof(B);
 static_assert(32 * 32 * sizeof(B) <= ForwardWarpBytes);
 
 // See _mega_moe_mx_single._apply. Use a wide offset for the padded pitch.
@@ -118,6 +119,9 @@ struct Capped {
     du = 1.f - tu * tu;
   }
 };
+#elif NVTE_MOE_QWEN
+__device__ __forceinline__ float clamp_gate(float x) { return x; }
+__device__ __forceinline__ float clamp_up(float x) { return x; }
 #else
 // Comparisons preserve NaNs from FC1 in both the activation and routing
 // derivative. fminf/fmaxf would silently replace them with a clamp bound.
@@ -186,8 +190,13 @@ __device__ __forceinline__ void derivatives(uint4 gate, uint4 up, uint4 grad, fl
     else
       partial = fmaf(h, v, partial);
     const float d = scaled * u * sig * fmaf(g, 1.f - sig, 1.f);
+#if NVTE_MOE_QWEN
+    reinterpret_cast<B*>(&dg)[j] = B(d);
+    reinterpret_cast<B*>(&du)[j] = B(scaled * (g * sig));
+#else
     reinterpret_cast<B*>(&dg)[j] = B(a <= 10.f ? d : 0.f);
     reinterpret_cast<B*>(&du)[j] = B(fabsf(b) <= 10.f ? scaled * (g * sig) : 0.f);
+#endif
 #endif
   }
 }
@@ -238,21 +247,22 @@ __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
           e};
 }
 
-// A nonzero pitch reads directly from the existing BF16 pull tile. The
-// activation path supplies the swizzled, warp-private panel instead.
+// A nonzero pitch reads directly from the full BF16 pull tile. Activation
+// warps pass vectors 0-1 or 2-3 from a private 32x16 half panel.
 template <int Cols, int Pitch = 0>
 __device__ __forceinline__ void encode_columns(const uint4* panel, Byte* col, Byte* sc, int x0,
-                                               int y0, int rows, int first, int height) {
+                                               int y0, int rows, int first, int height,
+                                               int phase = 0) {
   const int lane = threadIdx.x % 32;
   Byte scale = 0;
 #pragma unroll
-  for (int k = 0; k < 4; k += 2) {
+  for (int k = phase; k < phase + (Pitch ? 4 : 2); k += 2) {
     uint4 v[2];
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
       const int i = k + q;
       const int r = lane / 8 * 2 + (lane % 8 / 2) * 8 + lane % 2;
-      const int offset = Pitch ? r * Pitch + i : panel_offset(r, i);
+      const int offset = Pitch ? r * Pitch + i : r * 2 + q;
       const unsigned ptr = static_cast<unsigned>(__cvta_generic_to_shared(panel + offset));
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                    : "=r"(v[q].x), "=r"(v[q].y), "=r"(v[q].z), "=r"(v[q].w)
@@ -265,15 +275,19 @@ __device__ __forceinline__ void encode_columns(const uint4* panel, Byte* col, By
       const int i = k + q;
       const int c = x0 + i * 8 + lane / 4;
       const int y = y0 + (lane & 3) * 8;
-      const U dst = NVTE_MOE_BACKWARD ? panel_offset_a(c, y, Cols) : c * column_stride(rows) + y;
+      // Qwen also saves X and the activation in SW128 panels. That turns
+      // both later dW reads into contiguous copies, even with a padded pitch.
+      constexpr bool packed = NVTE_MOE_BACKWARD || NVTE_MOE_QWEN;
+      const U dst = packed ? panel_offset_a(c, y, Cols) : c * column_stride(rows) + y;
       *reinterpret_cast<uint2*>(col + dst) = data.bytes[q];
       if ((lane & 3) == i) scale = data.exponents >> (q * 8);
     }
   }
-  // Retain one exponent per lane and issue a single warp-wide store.
+  // Only the half being processed has valid exponents for this pass.
   const int x = x0 + (lane & 3) * 8 + lane / 4;
-  sc[NVTE_MOE_BACKWARD ? panel_scale_offset_a(x, y0 - first, height)
-                       : scale_off_b(x, y0 - first, height)] = scale;
+  if (Pitch || (lane & 2) == phase)
+    sc[NVTE_MOE_BACKWARD ? panel_scale_offset_a(x, y0 - first, height)
+                         : scale_off_b(x, y0 - first, height)] = scale;
 }
 #else
 
@@ -389,17 +403,17 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
 #if NVTE_MOE_NN
-    // Consume each BF16 vector immediately and retain only its unquantized
-    // copy in warp-private scratch for the independent column reduction.
+    // Keep the rounded BF16 values until both column halves are encoded.
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
     const auto* offsets = reinterpret_cast<const int*>(args.offsets);
     const int first = offsets[expert], height = offsets[expert + 1] - first;
-    auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32) * ForwardWarpBytes);
+    auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32 - 9) * HalfPanelBytes);
     auto* row = reinterpret_cast<Byte*>(args.act);
     auto* sr = reinterpret_cast<Byte*>(args.act_sf);
     auto* col = reinterpret_cast<Byte*>(args.act_col);
     auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
     Byte scale = 0;
+    uint4 saved[4];
 #pragma unroll
     for (int k = 0; k < 4; k += 2) {
       uint4 v[2];
@@ -407,7 +421,7 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
         v[q] = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
-        panel[panel_offset(lane / 4 * 4 + i, lane % 4)] = v[q];
+        saved[i] = v[q];
       }
       const auto data = quantize_pair(v[0], v[1]);
 #pragma unroll
@@ -418,9 +432,16 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
       }
     }
     sr[panel_scale_offset_a(y + (lane & 3), x0, I)] = scale;
-    __syncwarp();
-    encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height);
-    __syncwarp();
+#pragma unroll
+    for (int phase = 0; phase < 4; phase += 2) {
+      if ((lane & 2) == phase) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) panel[(lane / 4 * 4 + i) * 2 + lane % 2] = saved[i];
+      }
+      __syncwarp();
+      encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height, phase);
+      __syncwarp();
+    }
 #else
     uint4 in[4];
 #pragma unroll
