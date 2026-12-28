@@ -153,6 +153,108 @@ struct FwdPipeSmem {
   };
 };
 
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+namespace rmsnorm_detail {
+
+__device__ __forceinline__ float2 u32_bf162_to_f2(uint32_t u) {
+  union {
+    uint32_t u;
+    __nv_bfloat162 b;
+  } c;
+  c.u = u;
+  return __bfloat1622float2(c.b);
+}
+
+__device__ __forceinline__ uint32_t f2_to_bf162_u32(float a, float b) {
+  union {
+    uint32_t u;
+    __nv_bfloat162 b;
+  } c;
+  c.b = __float22bfloat162_rn(make_float2(a, b));
+  return c.u;
+}
+
+__device__ __forceinline__ float2 u32_fp162_to_f2(uint32_t u) {
+  union {
+    uint32_t u;
+    __half2 h;
+  } c;
+  c.u = u;
+  return __half22float2(c.h);
+}
+
+__device__ __forceinline__ uint32_t f2_to_fp162_u32(float a, float b) {
+  union {
+    uint32_t u;
+    __half2 h;
+  } c;
+  c.h = __float22half2_rn(make_float2(a, b));
+  return c.u;
+}
+
+template <typename T, typename C, uint32_t N>
+__device__ __forceinline__ void unpack_vec_to_compute(const Vec<T, N> &src, C (&dst)[N]) {
+  if constexpr (transformer_engine::detail::is_same_v<T, bf16> &&
+                transformer_engine::detail::is_same_v<C, float> && N == 8) {
+    const uint4 r = src.data.vec;
+    const float2 f0 = u32_bf162_to_f2(r.x);
+    const float2 f1 = u32_bf162_to_f2(r.y);
+    const float2 f2 = u32_bf162_to_f2(r.z);
+    const float2 f3 = u32_bf162_to_f2(r.w);
+    dst[0] = f0.x;
+    dst[1] = f0.y;
+    dst[2] = f1.x;
+    dst[3] = f1.y;
+    dst[4] = f2.x;
+    dst[5] = f2.y;
+    dst[6] = f3.x;
+    dst[7] = f3.y;
+  } else if constexpr (transformer_engine::detail::is_same_v<T, fp16> &&
+                       transformer_engine::detail::is_same_v<C, float> && N == 8) {
+    const uint4 r = src.data.vec;
+    const float2 f0 = u32_fp162_to_f2(r.x);
+    const float2 f1 = u32_fp162_to_f2(r.y);
+    const float2 f2 = u32_fp162_to_f2(r.z);
+    const float2 f3 = u32_fp162_to_f2(r.w);
+    dst[0] = f0.x;
+    dst[1] = f0.y;
+    dst[2] = f1.x;
+    dst[3] = f1.y;
+    dst[4] = f2.x;
+    dst[5] = f2.y;
+    dst[6] = f3.x;
+    dst[7] = f3.y;
+  } else {
+#pragma unroll
+    for (uint32_t k = 0; k < N; k++) {
+      dst[k] = static_cast<C>(src.data.elt[k]);
+    }
+  }
+}
+
+template <typename T, typename C, uint32_t N>
+__device__ __forceinline__ void pack_compute_to_vec(const C (&src)[N], Vec<T, N> &dst) {
+  if constexpr (transformer_engine::detail::is_same_v<T, bf16> &&
+                transformer_engine::detail::is_same_v<C, float> && N == 8) {
+    dst.data.vec = make_uint4(
+        f2_to_bf162_u32(src[0], src[1]), f2_to_bf162_u32(src[2], src[3]),
+        f2_to_bf162_u32(src[4], src[5]), f2_to_bf162_u32(src[6], src[7]));
+  } else if constexpr (transformer_engine::detail::is_same_v<T, fp16> &&
+                       transformer_engine::detail::is_same_v<C, float> && N == 8) {
+    dst.data.vec = make_uint4(
+        f2_to_fp162_u32(src[0], src[1]), f2_to_fp162_u32(src[2], src[3]),
+        f2_to_fp162_u32(src[4], src[5]), f2_to_fp162_u32(src[6], src[7]));
+  } else {
+#pragma unroll
+    for (uint32_t k = 0; k < N; k++) {
+      dst.data.elt[k] = static_cast<T>(src[k]);
+    }
+  }
+}
+
+}  // namespace rmsnorm_detail
+#endif  // defined(__CUDACC__) || defined(__CUDACC_RTC__)
+
 }  // namespace normalization
 }  // namespace transformer_engine
 

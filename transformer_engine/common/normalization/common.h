@@ -23,6 +23,7 @@
 
 #include "../common.h"
 #include "../cudnn_utils.h"
+#include "../util/cuda_runtime.h"
 #include "../util/system.h"
 #include "kernel_params.h"
 
@@ -85,7 +86,10 @@ class TeNormalizationRegistry {
     size_t required_row_multiple;
   };
   std::unordered_map<TupleKeyType, TunedLauncher, TupleHash> tuned_function_map;
+  std::unordered_map<TupleKeyType, TunedLauncher, TupleHash> v900_tuned_function_map;
   std::unordered_map<uint64_t, std::map<uint64_t, Function>> general_function_map;
+
+  static bool is_v900_ppu() { return cuda::sm_arch() == 90 && is_ppu_device(); }
 
   TeNormalizationRegistry() = default;
 
@@ -112,9 +116,24 @@ class TeNormalizationRegistry {
     return 0;
   }
 
+  static int registerV900Function(TupleKeyType key, Function func,
+                                  size_t required_row_multiple = 1) {
+    NVTE_CHECK(required_row_multiple > 0, "Invalid V900 tuned normalization row multiple.");
+    getInstance().v900_tuned_function_map.emplace(
+        key, TunedLauncher{std::move(func), required_row_multiple});
+    return 0;
+  }
+
   static Function getKernel(TupleKeyType key, size_t rows) {
     auto& instance = getInstance();
     auto [general_key, batch_size, hidden_size, is_tuned] = key;
+    if (is_tuned && is_v900_ppu()) {
+      auto v900_it = instance.v900_tuned_function_map.find(key);
+      if (v900_it != instance.v900_tuned_function_map.end() &&
+          rows % v900_it->second.required_row_multiple == 0) {
+        return v900_it->second.launch;
+      }
+    }
     if (is_tuned) {
       auto it = instance.tuned_function_map.find(key);
       if (it != instance.tuned_function_map.end() && rows % it->second.required_row_multiple == 0) {

@@ -375,3 +375,198 @@ REGISTER_NORM_LAUNCHER(RMSNorm, Forward, general, 8192, fp16, fp16, fp16, fp32, 
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, general, 8192, fp32, fp32, fp16, fp32, 1, 4, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, general, 8192, bf16, bf16, bf16, fp32, 1, 4, 16);
 REGISTER_NORM_LAUNCHER(RMSNorm, Forward, general, 8192, fp32, fp32, bf16, fp32, 1, 4, 16);
+
+// ---------------------------------------------------------------------------
+// V900-specific RMSNorm forward launchers & registrations.
+// Active only when cuda::sm_arch() == 90 && is_ppu_device().
+// ---------------------------------------------------------------------------
+template <typename weight_t, typename input_t, typename output_t, typename compute_t,
+          typename index_t, int HIDDEN_SIZE, int CTAS_PER_ROW, int WARPS_M, int WARPS_N,
+          int BYTES_PER_LDG, bool GAMMA_SMEM>
+void launch_rmsnorm_fwd_v900_tuned_(LaunchParams<ForwardKernelParams> &launch_params,
+                                    const bool configure_params) {  // NOLINT(*)
+  using Kernel_traits = Kernel_traits<weight_t, input_t, output_t, compute_t, index_t, HIDDEN_SIZE,
+                                      CTAS_PER_ROW, WARPS_M, WARPS_N, BYTES_PER_LDG>;
+  using SumReducer = transformer_engine::Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>;
+  auto kernel = &rmsnorm_fwd_v900_tuned_kernel<Kernel_traits, false, GAMMA_SMEM>;
+  if constexpr (WARPS_M > 1 && WARPS_N > 1) {
+    if (launch_params.params.rows % WARPS_M != 0) {
+      kernel = &rmsnorm_fwd_v900_tuned_kernel<Kernel_traits, true, GAMMA_SMEM>;
+    }
+  }
+  constexpr size_t smem_bytes = SumReducer::SMEM_BYTES;
+  if (configure_params) {
+    int ctas_per_sm = 0;
+    NVTE_CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &ctas_per_sm, kernel, Kernel_traits::THREADS_PER_CTA, smem_bytes));
+    launch_params.params.ctas_per_row = CTAS_PER_ROW;
+    launch_params.params.ctas_per_col =
+        launch_params.multiprocessorCount * ctas_per_sm / launch_params.params.ctas_per_row;
+    if (Kernel_traits::CTAS_PER_ROW > 1) {
+      launch_params.barrier_bytes = 2 * launch_params.params.ctas_per_col * sizeof(index_t);
+      launch_params.workspace_bytes = static_cast<size_t>(launch_params.params.ctas_per_col) *
+                                      Kernel_traits::WARPS_M * Kernel_traits::CTAS_PER_ROW *
+                                      sizeof(compute_t) * 2;
+    }
+    return;
+  }
+  if (smem_bytes >= 48 * 1024) {
+    NVTE_CHECK_CUDA(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+  }
+  auto stream = launch_params.stream;
+  auto ctas_per_col = launch_params.params.ctas_per_col;
+  auto ctas_per_row = launch_params.params.ctas_per_row;
+  if (ctas_per_row == 1) {
+    kernel<<<ctas_per_col, Kernel_traits::THREADS_PER_CTA, smem_bytes, stream>>>(
+        launch_params.params);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+  } else {
+    dim3 grid(ctas_per_row * ctas_per_col);
+    dim3 block(Kernel_traits::THREADS_PER_CTA);
+    void *params_ = reinterpret_cast<void *>(&launch_params.params);
+    NVTE_CHECK_CUDA(cudaLaunchCooperativeKernel(reinterpret_cast<void *>(kernel), grid, block,
+                                                reinterpret_cast<void **>(&params_), smem_bytes,
+                                                stream));
+  }
+}
+
+template <typename weight_t, typename input_t, typename output_t, typename compute_t,
+          typename index_t, int HIDDEN_SIZE, int THREADS_PER_ROW, int THREADS_PER_CTA,
+          int BYTES_PER_LDG>
+void launch_rmsnorm_fwd_v900_subwarp_(LaunchParams<ForwardKernelParams> &launch_params,
+                                      const bool configure_params) {  // NOLINT(*)
+  auto ceil_div = [](int x, int y) -> int { return (x + y - 1) / y; };
+  auto kernel = &rmsnorm_fwd_v900_subwarp_kernel<weight_t, input_t, output_t, compute_t, index_t,
+                                                 HIDDEN_SIZE, THREADS_PER_ROW, THREADS_PER_CTA,
+                                                 BYTES_PER_LDG>;
+  constexpr int rows_per_cta = THREADS_PER_CTA / THREADS_PER_ROW;
+  if (configure_params) {
+    int ctas_per_sm = 0;
+    NVTE_CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas_per_sm, kernel,
+                                                                  THREADS_PER_CTA, 0));
+    launch_params.params.ctas_per_row = 1;
+    launch_params.params.ctas_per_col =
+        std::min(ceil_div(launch_params.params.rows, rows_per_cta),
+                 launch_params.multiprocessorCount * ctas_per_sm);
+    return;
+  }
+  if (launch_params.params.ctas_per_col == 0) {
+    return;
+  }
+  kernel<<<launch_params.params.ctas_per_col, THREADS_PER_CTA, 0, launch_params.stream>>>(
+      launch_params.params);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+}
+
+#define REGISTER_NORM_LAUNCHER_RMSN_FWD_v900_tuned(HIDDEN_SIZE, WTYPE, ITYPE, OTYPE, CTYPE,       \
+                                                   CTAS_PER_ROW, WARPS_M, WARPS_N, BYTES_PER_LDG, \
+                                                   GAMMA_SMEM, STATIC_FALLBACK)                   \
+  [[maybe_unused]] static const int                                                               \
+      _rmsn_fwd_v900_tuned_##HIDDEN_SIZE##_##WTYPE##_##ITYPE##_##OTYPE##_##CTYPE##_##CTAS_PER_ROW##_##WARPS_M##_##WARPS_N##_##BYTES_PER_LDG##_##GAMMA_SMEM = \
+          ([] {                                                                                   \
+            ::transformer_engine::normalization::rtc_norm::register_rmsnorm_fwd_v900_tuned(       \
+                TypeToDType<WTYPE>::value, TypeToDType<ITYPE>::value, TypeToDType<OTYPE>::value,  \
+                TypeToDType<CTYPE>::value, HIDDEN_SIZE, CTAS_PER_ROW, WARPS_M, WARPS_N,           \
+                BYTES_PER_LDG, GAMMA_SMEM, STATIC_FALLBACK);                                      \
+            return 0;                                                                             \
+          })()
+
+#define REGISTER_NORM_LAUNCHER_RMSN_FWD_v900_subwarp(HIDDEN_SIZE, WTYPE, ITYPE, OTYPE, CTYPE,    \
+                                                     TPR, TPC, BYTES_PER_LDG, STATIC_FALLBACK)   \
+  [[maybe_unused]] static const int                                                              \
+      _rmsn_fwd_v900_subwarp_##HIDDEN_SIZE##_##WTYPE##_##ITYPE##_##OTYPE##_##CTYPE##_##TPR##_##TPC##_##BYTES_PER_LDG = \
+          ([] {                                                                                  \
+            ::transformer_engine::normalization::rtc_norm::register_rmsnorm_fwd_v900_subwarp(    \
+                TypeToDType<WTYPE>::value, TypeToDType<ITYPE>::value, TypeToDType<OTYPE>::value, \
+                TypeToDType<CTYPE>::value, HIDDEN_SIZE, TPR, TPC, BYTES_PER_LDG,                 \
+                STATIC_FALLBACK);                                                                \
+            return 0;                                                                            \
+          })()
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_subwarp, 128, bf16, bf16, fp8e4m3, fp32, 16, 512, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_subwarp, 128, fp16, fp16, fp8e4m3, fp32, 16, 512, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_subwarp, 128, fp16, fp16, fp16, fp32, 16, 512, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_subwarp, 128, bf16, bf16, bf16, fp32, 16, 512, 16);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 128, fp32, fp32, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 128, fp32, fp32, fp32, fp32, 1, 4, 1, 16,
+                       false);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, bf16, bf16, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, fp16, fp16, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, fp32, fp32, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, fp32, fp32, fp32, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, fp16, fp16, fp16, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 512, bf16, bf16, bf16, fp32, 1, 4, 1, 16,
+                       false);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, bf16, bf16, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, fp16, fp16, fp8e4m3, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, fp16, fp16, fp16, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, bf16, bf16, bf16, fp32, 1, 4, 1, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, fp32, fp32, fp8e4m3, fp32, 1, 1, 6, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 1536, fp32, fp32, fp32, fp32, 1, 1, 6, 16,
+                       false);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, bf16, bf16, fp8e4m3, fp32, 1, 2, 2, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, fp16, fp16, fp8e4m3, fp32, 1, 2, 2, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, fp16, fp16, fp16, fp32, 1, 2, 2, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, bf16, bf16, bf16, fp32, 1, 2, 2, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, fp32, fp32, fp8e4m3, fp32, 1, 1, 14, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 3584, fp32, fp32, fp32, fp32, 1, 1, 14, 16,
+                       false);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, bf16, bf16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, fp16, fp16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, fp32, fp32, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, fp32, fp32, fp32, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, fp16, fp16, fp16, fp32, 1, 1, 4, 16,
+                       true);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 4096, bf16, bf16, bf16, fp32, 1, 1, 4, 16,
+                       true);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, bf16, bf16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, fp16, fp16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, fp16, fp16, fp16, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, bf16, bf16, bf16, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, fp32, fp32, fp8e4m3, fp32, 1, 1, 14, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 7168, fp32, fp32, fp32, fp32, 1, 1, 14, 16,
+                       false);
+
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, bf16, bf16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, fp16, fp16, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, fp32, fp32, fp8e4m3, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, fp32, fp32, fp32, fp32, 1, 1, 4, 16,
+                       false);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, fp16, fp16, fp16, fp32, 1, 1, 4, 16,
+                       true);
+REGISTER_NORM_LAUNCHER(RMSNorm, Forward, v900_tuned, 8192, bf16, bf16, bf16, fp32, 1, 1, 4, 16,
+                       true);

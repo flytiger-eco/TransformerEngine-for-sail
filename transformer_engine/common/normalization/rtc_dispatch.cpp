@@ -833,6 +833,308 @@ void register_rmsnorm_bwd_general(DType wt, DType it, DType ot, DType ct, int hi
   TeNormalizationRegistry<BackwardKernelParams>::registerFunction(key, std::move(closure));
 }
 
+
+namespace {
+
+// Scalar compute_t Reducer dynamic SMEM bytes for V900 RMSNorm forward/backward kernels.
+int rmsnorm_v900_scalar_reducer_smem_bytes(DType ctype, int warps_m, int warps_n) {
+  return (warps_n == 1) ? 0 : warps_m * warps_n * byte_size_of(ctype) * 2;
+}
+
+int rmsnorm_bwd_v900_smem_bytes(DType ctype, int hidden_size, int ctas_per_row, int warps_m,
+                                int warps_n) {
+  const int dgrad = rmsnorm_v900_scalar_reducer_smem_bytes(ctype, warps_m, warps_n);
+  const int wgrad =
+      (ctas_per_row > 1 || warps_m == 1) ? 0 : warps_m * hidden_size * byte_size_of(ctype);
+  return dgrad + wgrad;
+}
+
+}  // namespace
+
+void register_rmsnorm_fwd_v900_tuned(DType wt, DType it, DType ot, DType ct, int hidden, int cr,
+                                     int wm, int wn, int bl, bool gamma_smem,
+                                     StaticFallback<ForwardKernelParams> static_fallback) {
+  const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::Forward,
+                           wt, it, ot, ct, 0, hidden, false, true);
+  const std::string label =
+      concat_strings("rmsnorm_fwd_v900_tuned,w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+                     ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden,
+                     ",cr=", cr, ",wm=", wm, ",wn=", wn, ",bl=", bl, ",gs=", gamma_smem ? 1 : 0);
+  const std::string traits = kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl);
+  const char* gs_flag = gamma_smem ? "true" : "false";
+  const std::string full_label = label;
+  const std::string full_kexpr = concat_strings(
+      "&::transformer_engine::normalization::rmsnorm_fwd_v900_tuned_kernel<", traits, ", false, ",
+      gs_flag, ">");
+  const bool need_partial = (wm > 1 && wn > 1);
+  const std::string partial_label = need_partial ? concat_strings(label, ",partial") : full_label;
+  const std::string partial_kexpr =
+      need_partial ? concat_strings(
+                         "&::transformer_engine::normalization::rmsnorm_fwd_v900_tuned_kernel<",
+                         traits, ", true, ", gs_flag, ">")
+                   : full_kexpr;
+  const int threads_per_cta = wm * wn * 32;
+  const int smem_bytes = rmsnorm_v900_scalar_reducer_smem_bytes(ct, wm, wn);
+  const int barrier_per_col = 2 * 4;
+  const int workspace_per_col = wm * cr * byte_size_of(ct) * 2;
+
+  auto closure = [full_label, full_kexpr, partial_label, partial_kexpr, need_partial, wm,
+                  threads_per_cta, smem_bytes, cr, barrier_per_col, workspace_per_col,
+                  static_fallback](LaunchParams<ForwardKernelParams>& launch_params,
+                                   const bool configure_params) {
+    if (try_static_fallback(static_fallback, launch_params, configure_params)) {
+      return;
+    }
+    const bool use_partial = need_partial && (launch_params.params.rows % wm != 0);
+    const std::string& selected_label = use_partial ? partial_label : full_label;
+    const std::string& selected_kexpr = use_partial ? partial_kexpr : full_kexpr;
+    auto& mgr = rtc::KernelManager::instance();
+    if (!mgr.is_compiled(selected_label)) {
+      compile_norm_kernel(mgr, selected_label, selected_kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu,
+                          "rmsnorm_fwd_kernel.cu");
+    }
+    if (configure_params) {
+      const int ctas_per_sm =
+          mgr.occupancy_max_active_blocks_per_sm(selected_label, threads_per_cta, smem_bytes);
+      launch_params.params.ctas_per_row = cr;
+      launch_params.params.ctas_per_col =
+          launch_params.multiprocessorCount * ctas_per_sm / std::max(cr, 1);
+      if (cr > 1) {
+        launch_params.barrier_bytes =
+            static_cast<size_t>(barrier_per_col) * launch_params.params.ctas_per_col;
+        launch_params.workspace_bytes =
+            static_cast<size_t>(workspace_per_col) * launch_params.params.ctas_per_col;
+      }
+      return;
+    }
+    if (smem_bytes >= 48 * 1024) {
+      mgr.set_function_attribute(selected_label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                 smem_bytes);
+    }
+    if (cr == 1) {
+      mgr.launch(selected_label, dim3(launch_params.params.ctas_per_col), dim3(threads_per_cta),
+                 smem_bytes, launch_params.stream, launch_params.params);
+    } else {
+      mgr.launch_cooperative(selected_label, dim3(cr * launch_params.params.ctas_per_col),
+                             dim3(threads_per_cta), smem_bytes, launch_params.stream,
+                             launch_params.params);
+    }
+  };
+  TeNormalizationRegistry<ForwardKernelParams>::registerV900Function(key, std::move(closure), 1);
+}
+
+void register_rmsnorm_fwd_v900_subwarp(DType wt, DType it, DType ot, DType ct, int hidden,
+                                       int threads_per_row, int threads_per_cta, int bl,
+                                       StaticFallback<ForwardKernelParams> static_fallback) {
+  const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::Forward,
+                           wt, it, ot, ct, 0, hidden, false, true);
+  const std::string label = concat_strings(
+      "rmsnorm_fwd_v900_subwarp,w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+      ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden,
+      ",tpr=", threads_per_row, ",tpc=", threads_per_cta, ",bl=", bl);
+  const std::string kexpr = concat_strings(
+      "&::transformer_engine::normalization::rmsnorm_fwd_v900_subwarp_kernel<", cpp_name_for(wt),
+      ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ", cpp_name_for(ct), ", uint32_t, ",
+      hidden, ", ", threads_per_row, ", ", threads_per_cta, ", ", bl, ">");
+  const int rows_per_cta = threads_per_cta / threads_per_row;
+  auto closure = [label, kexpr, threads_per_cta, rows_per_cta, static_fallback](
+                     LaunchParams<ForwardKernelParams>& launch_params,
+                     const bool configure_params) {
+    if (try_static_fallback(static_fallback, launch_params, configure_params)) {
+      return;
+    }
+    auto& mgr = rtc::KernelManager::instance();
+    if (!mgr.is_compiled(label)) {
+      compile_norm_kernel(mgr, label, kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_fwd_kernel_cu,
+                          "rmsnorm_fwd_kernel.cu");
+    }
+    if (configure_params) {
+      auto ceil_div = [](int x, int y) { return (x + y - 1) / y; };
+      const int ctas_per_sm = mgr.occupancy_max_active_blocks_per_sm(label, threads_per_cta, 0);
+      launch_params.params.ctas_per_row = 1;
+      launch_params.params.ctas_per_col =
+          std::min(ceil_div(launch_params.params.rows, rows_per_cta),
+                   launch_params.multiprocessorCount * ctas_per_sm);
+      return;
+    }
+    if (launch_params.params.ctas_per_col == 0) {
+      return;
+    }
+    mgr.launch(label, dim3(launch_params.params.ctas_per_col), dim3(threads_per_cta), 0,
+               launch_params.stream, launch_params.params);
+  };
+  TeNormalizationRegistry<ForwardKernelParams>::registerV900Function(key, std::move(closure), 1);
+}
+
+void register_rmsnorm_bwd_v900_tuned(DType wt, DType it, DType ot, DType ct, int hidden, int cr,
+                                     int wm, int wn, int bl_main, int bl_final, bool with_add,
+                                     StaticFallback<BackwardKernelParams> static_fallback) {
+  const auto stage = with_add ? NVTE_Norm_Stage::BackwardAdd : NVTE_Norm_Stage::Backward;
+  const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, stage, wt, it, ot, ct, 0,
+                           hidden, false, true);
+  const std::string add_tag = with_add ? "_add" : "";
+  const std::string label = concat_strings(
+      "rmsnorm_bwd_v900_tuned", add_tag, ",w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+      ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden, ",cr=", cr,
+      ",wm=", wm, ",wn=", wn, ",bl=", bl_main, ",blf=", bl_final);
+  const std::string finalize_label = concat_strings(label, ",finalize");
+  const std::string traits = kernel_traits_expr(wt, it, ot, ct, hidden, cr, wm, wn, bl_main);
+  const char* add_flag = with_add ? "true" : "false";
+  const auto main_kernels = rmsnorm_row_strips(
+      label + ",main",
+      "&::transformer_engine::normalization::rmsnorm_bwd_v900_tuned_kernel<" + traits + ", " +
+          add_flag,
+      wm, wn);
+  const std::string finalize_traits =
+      concat_strings("::transformer_engine::normalization::Kernel_traits_finalize<", hidden, ", ",
+                     cpp_name_for(wt), ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ",
+                     cpp_name_for(ct), ", uint32_t, 1024, ", bl_final, ">");
+  const std::string finalize_kexpr = concat_strings(
+      "&::transformer_engine::normalization::rmsnorm_bwd_v900_finalize_kernel<", finalize_traits,
+      ">");
+  const int threads_per_cta = wm * wn * 32;
+  const int smem_bytes = rmsnorm_bwd_v900_smem_bytes(ct, hidden, cr, wm, wn);
+  const int barrier_per_col = 2 * 4;
+  const int workspace_per_col = wm * cr * byte_size_of(ct) * 2;
+  const int dgamma_part_per_col = hidden * byte_size_of(ct);
+  const int colspass = hidden * byte_size_of(ct) / bl_final;
+  const int finalize_ctas = colspass / 32;
+  const int finalize_threads_per_cta = 1024;
+
+  auto closure = [main_kernels, finalize_label, finalize_kexpr, threads_per_cta, smem_bytes, cr, wm,
+                  barrier_per_col, workspace_per_col, dgamma_part_per_col, finalize_ctas,
+                  finalize_threads_per_cta,
+                  static_fallback](LaunchParams<BackwardKernelParams>& launch_params,
+                                   const bool configure_params) {
+    if (try_static_fallback(static_fallback, launch_params, configure_params)) {
+      return;
+    }
+    const auto& [main_label, main_kexpr] = main_kernels.select(launch_params.params.rows);
+    auto& mgr = rtc::KernelManager::instance();
+    if (!mgr.is_compiled(main_label)) {
+      compile_norm_kernel(mgr, main_label, main_kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu,
+                          "rmsnorm_bwd_kernel.cu");
+    }
+    if (!mgr.is_compiled(finalize_label)) {
+      compile_norm_kernel(mgr, finalize_label, finalize_kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu,
+                          "rmsnorm_bwd_kernel.cu");
+    }
+    if (configure_params) {
+      auto ceil_div = [](int x, int y) { return (x + y - 1) / y; };
+      const int ctas_per_sm =
+          mgr.occupancy_max_active_blocks_per_sm(main_label, threads_per_cta, smem_bytes);
+      launch_params.params.ctas_per_row = cr;
+      launch_params.params.ctas_per_col =
+          std::min(ceil_div(launch_params.params.rows, wm),
+                   launch_params.multiprocessorCount * ctas_per_sm / std::max(cr, 1));
+      if (cr > 1) {
+        launch_params.barrier_bytes =
+            static_cast<size_t>(barrier_per_col) * launch_params.params.ctas_per_col;
+        launch_params.workspace_bytes =
+            static_cast<size_t>(workspace_per_col) * launch_params.params.ctas_per_col;
+      }
+      launch_params.dgamma_part_bytes =
+          static_cast<size_t>(dgamma_part_per_col) * launch_params.params.ctas_per_col;
+      return;
+    }
+    if (smem_bytes >= 48 * 1024) {
+      mgr.set_function_attribute(main_label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                 smem_bytes);
+    }
+    const auto stream = launch_params.stream;
+    const auto ctas_per_col = launch_params.params.ctas_per_col;
+    if (ctas_per_col > 0) {
+      if (cr == 1) {
+        mgr.launch(main_label, dim3(ctas_per_col), dim3(threads_per_cta), smem_bytes, stream,
+                   launch_params.params);
+      } else {
+        mgr.launch_cooperative(main_label, dim3(cr * ctas_per_col), dim3(threads_per_cta),
+                               smem_bytes, stream, launch_params.params);
+      }
+    }
+    mgr.launch(finalize_label, dim3(finalize_ctas), dim3(finalize_threads_per_cta), 0, stream,
+               launch_params.params);
+  };
+  TeNormalizationRegistry<BackwardKernelParams>::registerV900Function(key, std::move(closure), 1);
+}
+
+void register_rmsnorm_bwd_v900_subwarp(DType wt, DType it, DType ot, DType ct, int hidden,
+                                       int threads_per_row, int threads_per_cta, int bl_main,
+                                       int bl_final, bool with_add,
+                                       StaticFallback<BackwardKernelParams> static_fallback) {
+  const auto stage = with_add ? NVTE_Norm_Stage::BackwardAdd : NVTE_Norm_Stage::Backward;
+  const auto key = get_key(NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, stage, wt, it, ot, ct, 0,
+                           hidden, false, true);
+  const std::string add_tag = with_add ? "_add" : "";
+  const std::string label = concat_strings(
+      "rmsnorm_bwd_v900_subwarp", add_tag, ",w=", static_cast<int>(wt), ",i=", static_cast<int>(it),
+      ",o=", static_cast<int>(ot), ",c=", static_cast<int>(ct), ",h=", hidden,
+      ",tpr=", threads_per_row, ",tpc=", threads_per_cta, ",bl=", bl_main, ",blf=", bl_final);
+  const std::string main_label = concat_strings(label, ",main");
+  const std::string finalize_label = concat_strings(label, ",finalize");
+  const char* add_flag = with_add ? "true" : "false";
+  const std::string main_kexpr = concat_strings(
+      "&::transformer_engine::normalization::rmsnorm_bwd_v900_subwarp_kernel<", cpp_name_for(wt),
+      ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ", cpp_name_for(ct), ", uint32_t, ",
+      hidden, ", ", threads_per_row, ", ", threads_per_cta, ", ", bl_main, ", ", add_flag, ">");
+  const std::string finalize_traits =
+      concat_strings("::transformer_engine::normalization::Kernel_traits_finalize<", hidden, ", ",
+                     cpp_name_for(wt), ", ", cpp_name_for(it), ", ", cpp_name_for(ot), ", ",
+                     cpp_name_for(ct), ", uint32_t, 1024, ", bl_final, ">");
+  const std::string finalize_kexpr = concat_strings(
+      "&::transformer_engine::normalization::rmsnorm_bwd_v900_finalize_kernel<", finalize_traits,
+      ">");
+  const int rows_per_cta = threads_per_cta / threads_per_row;
+  const int dgamma_part_per_col = hidden * byte_size_of(ct);
+  const int colspass = hidden * byte_size_of(ct) / bl_final;
+  const int finalize_ctas = colspass / 32;
+  const int finalize_threads_per_cta = 1024;
+
+  auto closure = [main_label, main_kexpr, finalize_label, finalize_kexpr, threads_per_cta,
+                  rows_per_cta, dgamma_part_per_col, finalize_ctas, finalize_threads_per_cta,
+                  static_fallback](LaunchParams<BackwardKernelParams>& launch_params,
+                                   const bool configure_params) {
+    if (try_static_fallback(static_fallback, launch_params, configure_params)) {
+      return;
+    }
+    auto& mgr = rtc::KernelManager::instance();
+    if (!mgr.is_compiled(main_label)) {
+      compile_norm_kernel(mgr, main_label, main_kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu,
+                          "rmsnorm_bwd_kernel.cu");
+    }
+    if (!mgr.is_compiled(finalize_label)) {
+      compile_norm_kernel(mgr, finalize_label, finalize_kexpr,
+                          string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu,
+                          "rmsnorm_bwd_kernel.cu");
+    }
+    if (configure_params) {
+      auto ceil_div = [](int x, int y) { return (x + y - 1) / y; };
+      const int ctas_per_sm =
+          mgr.occupancy_max_active_blocks_per_sm(main_label, threads_per_cta, 0);
+      launch_params.params.ctas_per_row = 1;
+      launch_params.params.ctas_per_col =
+          std::min(ceil_div(launch_params.params.rows, rows_per_cta),
+                   launch_params.multiprocessorCount * ctas_per_sm);
+      launch_params.dgamma_part_bytes =
+          static_cast<size_t>(dgamma_part_per_col) * launch_params.params.ctas_per_col;
+      return;
+    }
+    const auto stream = launch_params.stream;
+    if (launch_params.params.ctas_per_col > 0) {
+      mgr.launch(main_label, dim3(launch_params.params.ctas_per_col), dim3(threads_per_cta), 0,
+                 stream, launch_params.params);
+    }
+    mgr.launch(finalize_label, dim3(finalize_ctas), dim3(finalize_threads_per_cta), 0, stream,
+               launch_params.params);
+  };
+  TeNormalizationRegistry<BackwardKernelParams>::registerV900Function(key, std::move(closure), 1);
+}
+
 }  // namespace rtc_norm
 }  // namespace normalization
 }  // namespace transformer_engine

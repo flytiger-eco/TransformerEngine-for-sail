@@ -65,6 +65,23 @@ void register_rmsnorm_bwd_general(DType wtype, DType itype, DType otype, DType c
                                   int bytes_per_ldg_final, bool with_add,
                                   StaticFallback<BackwardKernelParams> static_fallback = nullptr);
 
+void register_rmsnorm_fwd_v900_tuned(
+    DType wtype, DType itype, DType otype, DType ctype, int hidden_size, int ctas_per_row,
+    int warps_m, int warps_n, int bytes_per_ldg, bool gamma_smem,
+    StaticFallback<ForwardKernelParams> static_fallback = nullptr);
+void register_rmsnorm_fwd_v900_subwarp(
+    DType wtype, DType itype, DType otype, DType ctype, int hidden_size, int threads_per_row,
+    int threads_per_cta, int bytes_per_ldg,
+    StaticFallback<ForwardKernelParams> static_fallback = nullptr);
+void register_rmsnorm_bwd_v900_tuned(
+    DType wtype, DType itype, DType otype, DType ctype, int hidden_size, int ctas_per_row,
+    int warps_m, int warps_n, int bytes_per_ldg_main, int bytes_per_ldg_final, bool with_add,
+    StaticFallback<BackwardKernelParams> static_fallback = nullptr);
+void register_rmsnorm_bwd_v900_subwarp(
+    DType wtype, DType itype, DType otype, DType ctype, int hidden_size, int threads_per_row,
+    int threads_per_cta, int bytes_per_ldg_main, int bytes_per_ldg_final, bool with_add,
+    StaticFallback<BackwardKernelParams> static_fallback = nullptr);
+
 }  // namespace rtc_norm
 }  // namespace normalization
 }  // namespace transformer_engine
