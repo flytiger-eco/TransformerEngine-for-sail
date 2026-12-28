@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <cstdint>
 #include <type_traits>
 
 #include "../../common.h"
@@ -62,7 +63,7 @@ __device__ __forceinline__ unsigned exponents(unsigned a, unsigned& inverse) {
   return e;
 }
 
-template <bool Weight>
+template <bool Weight, bool PreserveSignedZero = false>
 __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
   unsigned short out;
   if constexpr (Weight) {
@@ -73,13 +74,24 @@ __device__ __forceinline__ unsigned convert(unsigned v, float s0, float s1) {
     return out;
   }
   unsigned f = (__float_as_uint(s0) >> 16) | (__float_as_uint(s1) & 0xffff0000u);
-  asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
-      "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
-      "fma.rn.f32.bf16 x, a, s, 0f00000000; "
-      "fma.rn.f32.bf16 y, b, t, 0f00000000; "
-      "cvt.rn.satfinite.e4m3x2.f32 %0, y, x; }"
-      : "=h"(out)
-      : "r"(v), "r"(f));
+  if constexpr (PreserveSignedZero) {
+    // Match the dense generic multiply, including negative zero and underflow.
+    asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
+        "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
+        "fma.rn.f32.bf16 x, a, s, 0f80000000; "
+        "fma.rn.f32.bf16 y, b, t, 0f80000000; "
+        "cvt.rn.satfinite.e4m3x2.f32 %0, y, x; }"
+        : "=h"(out)
+        : "r"(v), "r"(f));
+  } else {
+    asm("{ .reg.b16 a,b,s,t; .reg.f32 x,y; "
+        "mov.b32 {a,b}, %1; mov.b32 {s,t}, %2; "
+        "fma.rn.f32.bf16 x, a, s, 0f00000000; "
+        "fma.rn.f32.bf16 y, b, t, 0f00000000; "
+        "cvt.rn.satfinite.e4m3x2.f32 %0, y, x; }"
+        : "=h"(out)
+        : "r"(v), "r"(f));
+  }
   return out;
 }
 
@@ -89,6 +101,15 @@ enum class Output { kTranspose, kRow, kColumn, kBoth };
 // scale panels need the local expert's height and start when scales are swizzled.
 struct GroupedInput {
   const unsigned short* data;
+  const int64_t* offsets;
+  const float* noop;
+  bool swizzled;
+};
+
+// A separate template input type preserves the existing GroupedInput kernel
+// symbol and conversion semantics while matching the dense cast's signed zeros.
+struct DenseInput {
+  const uint16_t* data;
   const int64_t* offsets;
   const float* noop;
   bool swizzled;
@@ -171,7 +192,7 @@ __device__ __forceinline__ void transpose_panel(int64_t count, int groups, int y
 
 // Both load paths own a 32x32 square per warp. The caller places the
 // four packed vectors from each lane in the layout used for its stores.
-template <Output Mode, bool weights, typename Store>
+template <Output Mode, bool weights, bool preserve_signed_zero = false, typename Store>
 __device__ __forceinline__ void quantize_warp(const uint4 (&in)[4], const uint4 (&mag)[4], int lane,
                                               unsigned& er, unsigned& ec, Store store) {
   constexpr bool write_row = Mode != Output::kColumn;
@@ -228,13 +249,14 @@ __device__ __forceinline__ void quantize_warp(const uint4 (&in)[4], const uint4 
     for (int j = 0; j < 4; j++) {
       const unsigned v = reinterpret_cast<const unsigned*>(&in[i])[j];
       if constexpr (write_row) {
-        reinterpret_cast<unsigned*>(&packed)[j / 2] |= convert<weights>(v, f, f) << (16 * (j % 2));
+        reinterpret_cast<unsigned*>(&packed)[j / 2] |=
+            convert<weights, preserve_signed_zero>(v, f, f) << (16 * (j % 2));
       }
       if constexpr (write_col) {
         const float s0 = __uint_as_float(invs[j] << 16);
         const float s1 = __uint_as_float(invs[j] & 0xffff0000u);
-        reinterpret_cast<unsigned*>(&column)[j / 2] |= convert<weights>(v, s0, s1)
-                                                       << (16 * (j % 2));
+        reinterpret_cast<unsigned*>(&column)[j / 2] |=
+            convert<weights, preserve_signed_zero>(v, s0, s1) << (16 * (j % 2));
       }
     }
     store(i, packed, column);
@@ -679,7 +701,9 @@ __global__ void __launch_bounds__(TileRows* TileCols / 32)
   __shared__ __align__(16) Byte rs[32][kWarps], cs[32][kWarps];
 
   uint2 result[4] = {};
-  quantize_warp<Mode, weights>(in, mag, lane, er, ec, [&](int i, uint2 packed, uint2 column) {
+  constexpr bool preserve_signed_zero = std::is_same_v<Input, DenseInput>;
+  quantize_warp<Mode, weights, preserve_signed_zero>(in, mag, lane, er, ec,
+                                                    [&](int i, uint2 packed, uint2 column) {
     const int stripe = (warp / kWarpCols) * 8 + lane / 4;
     const int slot = (warp % kWarpCols) ^ (TileCols == 64 ? 0 : lane / 4 % 4);
     if constexpr (write_row) rows_buf[i][stripe][slot][lane % 4] = packed;
@@ -825,7 +849,7 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
   }
   // Use TMA for contiguous activations with explicit splits and both outputs.
   // This grid uses a 64-row tile, so check its y extent independently.
-  if constexpr (Mode == Output::kBoth ||
+  if constexpr ((Mode == Output::kBoth && std::is_same_v<Input, GroupedInput>) ||
                 (Mode == Output::kTranspose && !std::is_same_v<Input, WeightList>)) {
     GroupedInput input;
     if constexpr (Mode == Output::kBoth) {
@@ -908,6 +932,53 @@ bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, 
   return true;
 }
 #endif
+
+bool try_v900_dense_quantize(NVTETensor input_handle, NVTETensor output_handle,
+                             cudaStream_t stream) {
+#if defined(__HGGCCC__)
+  if (cuda::sm_arch() != 90) return false;
+  const auto& input = *convertNVTETensorCheck(input_handle);
+  auto& output = *convertNVTETensorCheck(output_handle);
+  const bool supported_rank = input.data.shape.size() == 2 ||
+                              (input.data.shape.size() == 3 && input.data.shape[1] == 1);
+  if (!supported_rank || input.dtype() != DType::kBFloat16 ||
+      output.scaling_mode != NVTE_MXFP8_1D_SCALING ||
+      output.data.dtype != DType::kFloat8E4M3 ||
+      output.columnwise_data.dtype != DType::kFloat8E4M3 ||
+      !output.with_gemm_swizzled_scales || output.amax.dptr || output.columnwise_amax.dptr) {
+    return false;
+  }
+  const auto [rows, cols] = input.flat_2d_dims();
+  if (!rows || !cols || rows % 128 || cols % 128 || rows > INT_MAX / cols ||
+      rows > 65535 * 64 || output.data.shape != input.data.shape ||
+      output.columnwise_data.shape != input.data.shape ||
+      output.scale_inv.shape != Shape{rows, cols / 32} ||
+      output.columnwise_scale_inv.shape != Shape{rows / 32, cols} ||
+      output.scale_inv.dtype != DType::kFloat8E8M0 ||
+      output.columnwise_scale_inv.dtype != DType::kFloat8E8M0) {
+    return false;
+  }
+  const auto aligned = [](const void* ptr) {
+    return ptr && reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+  };
+  if (!aligned(input.data.dptr) || !aligned(output.data.dptr) ||
+      !aligned(output.columnwise_data.dptr) || !aligned(output.scale_inv.dptr) ||
+      !aligned(output.columnwise_scale_inv.dptr)) {
+    return false;
+  }
+  // Preserve the public quantize NVTX scope for the successful fast path.
+  // Unsupported inputs return before the scope; the fallback supplies its own.
+  NVTE_API_CALL(nvte_quantize_v2);
+  checkCuDriverContext(stream);
+  const DenseInput src{static_cast<const uint16_t*>(input.data.dptr), nullptr, nullptr, true};
+  launch_mxfp8<Output::kBoth>(src, nullptr, 1, rows, cols, rows * cols, cols, output.data.dptr,
+                              output.columnwise_data.dptr, output.scale_inv.dptr,
+                              output.columnwise_scale_inv.dptr, stream);
+  return true;
+#else
+  return false;
+#endif
+}
 
 void v900_mxfp8_quantize_transpose(const void* input, const int64_t* splits, int groups, int rows,
                                    int cols, int group_stride, int row_stride, void* row, void* col,
