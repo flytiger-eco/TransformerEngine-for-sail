@@ -982,6 +982,12 @@ class GroupedTensorStorage:
         # edge case: handle the case where tensor_offsets is given but offsets is not set
         if self.offsets is None and self.tensor_offsets is not None:
             self.offsets = self.tensor_offsets.tolist()
+        elif self.offsets is None and (self.first_dims is not None or self.last_dims is not None):
+            # A packed GEMM operand can carry only device sizes. Derive offsets here,
+            # when splitting already needs host shapes, without a separate GPU scan.
+            self.offsets = [0]
+            for member_shape in self.tensor_shapes:
+                self.offsets.append(self.offsets[-1] + math.prod(member_shape))
 
         # Case 1: No quantization - return regular torch tensors
         if no_quantization:

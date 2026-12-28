@@ -184,7 +184,6 @@ def test_expert_quantize_transpose(heights, cols, monkeypatch):
 @pytest.mark.parametrize("groups", [1, 4, 32, 33, 56, 64])
 def test_expert_quantize_transpose_replay(groups, monkeypatch):
     """Re-read the device splits after capture and transpose within each expert."""
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch import _mega_moe_mx as mx
 
     monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
@@ -195,10 +194,12 @@ def test_expert_quantize_transpose_replay(groups, monkeypatch):
         splits = torch.zeros(groups, device=x.device, dtype=torch.int64)
         splits[0] = x.size(0)
         assert mx._use_fused_mx(x, 256, splits)
-        tex._v900_mxfp8_quantize_transpose(x, splits)
+        mx._quantize_transpose(x, splits)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-            row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x, splits)
+            rowwise, transposed = mx._quantize_transpose(x, splits)
+        row, sr = rowwise.rowwise_data, rowwise.scale_inv
+        col, sc = transposed.rowwise_data, transposed.scale_inv
         for start, stop in [(0, groups - 1), (min(31, groups - 1), min(32, groups - 1))]:
             sizes = [0] * groups
             sizes[start] += 384
@@ -247,8 +248,11 @@ def test_mx_training_quantize_transpose_toggle(monkeypatch):
         monkeypatch.setenv("NVTE_MOE_MX_QUANT_TRANSPOSE", str(int(enabled)))
         shape = torch.full((4,), 128, dtype=torch.int64, device="cuda")
         assert mx._use_fused_mx(x[:512], width, shape) == enabled
-        out = te.mxfp8_mega_moe(x, ids, probs, w1, w2)
-        return (out, *torch.autograd.grad(out, (x, probs, *w1, *w2), grad))
+        with patch.object(mx.tex, "group_quantize", wraps=mx.tex.group_quantize) as calls:
+            out = te.mxfp8_mega_moe(x, ids, probs, w1, w2)
+            grads = torch.autograd.grad(out, (x, probs, *w1, *w2), grad)
+        assert any(c.kwargs.get("transpose_columnwise") for c in calls.call_args_list) == enabled
+        return (out, *grads)
 
     monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
     reference = run(False)

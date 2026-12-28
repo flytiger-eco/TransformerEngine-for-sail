@@ -18,7 +18,6 @@ from triton.language.extra.cuda import libdevice
 from deep_ep import Buffer, topk_idx_t
 
 import transformer_engine.pytorch as te
-import transformer_engine_torch as tex
 from transformer_engine.pytorch import _mega_moe_mx as mx
 from transformer_engine.pytorch import _mega_moe_mx_single as single
 from transformer_engine.pytorch._mega_moe_train import _save_activation, _activation_grad
@@ -116,8 +115,8 @@ def _situ(z, prob, out, dh, dp, I: tl.constexpr):
 
 
 def dual(x, splits):
-    data, trans, scales, st = tex._v900_mxfp8_quantize_transpose(x, splits)
-    return mx._mx_storage(data, scales, splits, x.size(1)), (trans, st)
+    row, transposed = mx._quantize_transpose(x, splits)
+    return row, (transposed.rowwise_data, transposed.scale_inv)
 
 
 class Grouped:

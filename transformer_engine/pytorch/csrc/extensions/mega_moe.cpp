@@ -21,12 +21,11 @@
 #include "transformer_engine/gemm.h"
 
 namespace transformer_engine::pytorch {
-namespace {
 using at::Tensor;
-using Weights = std::vector<Tensor>;
 
-std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
-                                                              const std::optional<Tensor> &splits) {
+// Shared by group_quantize(transpose_columnwise=True) and the legacy binding.
+std::tuple<Tensor, Tensor, Tensor, Tensor> v900_quantize_transpose(
+    const Tensor &x, const std::optional<Tensor> &splits) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.numel() > 0 &&
                   x.numel() <= INT_MAX && x.dim() == (splits ? 2 : 3) && x.size(-2) % 128 == 0 &&
                   x.size(-2) / 32 <= 65535 && x.size(-1) % 128 == 0 &&
@@ -54,6 +53,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
                                      at::cuda::getCurrentCUDAStream());
   return {row, col, sr, sc};
 }
+
+namespace {
+using Weights = std::vector<Tensor>;
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> multi_quantize(const Weights &weights) {
   TORCH_CHECK(!weights.empty() && weights.size() <= 32, "Expected 1..32 expert weights");
@@ -563,7 +565,7 @@ Tensor combine(const Tensor &slots) {
 void init_mega_moe_bindings(pybind11::module &m) {
   m.def("_v900_mxfp8_multi_quantize", &multi_quantize,
         pybind11::call_guard<pybind11::gil_scoped_release>());
-  m.def("_v900_mxfp8_quantize_transpose", &quantize_transpose, pybind11::arg("x"),
+  m.def("_v900_mxfp8_quantize_transpose", &v900_quantize_transpose, pybind11::arg("x"),
         pybind11::arg("splits") = pybind11::none(),
         pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_bulk_push", &bulk_push, pybind11::call_guard<pybind11::gil_scoped_release>());

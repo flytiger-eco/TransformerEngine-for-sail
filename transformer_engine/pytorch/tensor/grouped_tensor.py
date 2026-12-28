@@ -5,7 +5,7 @@
 """Grouped tensor class for handling collections of tensors with different shapes"""
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 import torch
 from torch.utils._pytree import tree_map
@@ -65,8 +65,43 @@ BANNED_SHAPE_OPS = {
 }
 
 
+class GroupedMXFP8Transpose(NamedTuple):
+    """Two rowwise GEMM operands with per-expert shapes (M_i, K) and (K, M_i)."""
+
+    rowwise: GroupedTensorStorage
+    transposed: GroupedTensorStorage
+
+
 class GroupedTensor(GroupedTensorStorage, torch.Tensor):
     """Tensor wrapper class for grouped tensor storage."""
+
+    @classmethod
+    def _from_mxfp8_transpose(
+        cls, quantizer, num_tensors, rows, cols, first_dims, tensor_offsets, buffers
+    ) -> GroupedMXFP8Transpose:
+        """Wrap both kernel outputs without copying data or reading device sizes on the host."""
+        row, col_t, sr, sc = buffers
+        storage = GroupedTensorStorage if quantizer.internal else cls
+        # The second matrix is rowwise in its own coordinate system. Storing it in
+        # columnwise_data would tell grouped GEMM that its shape was still (M_i, K).
+        q = quantizer.copy()
+        q.columnwise_usage = False
+        q.optimize_for_gemm = True
+        common = dict(
+            dtype=torch.bfloat16,
+            num_tensors=num_tensors,
+            quantizer=q,
+            tensor_offsets=tensor_offsets,
+            with_gemm_swizzled_scales=True,
+        )
+        # Uniform groups flatten along the first dimension in both orientations.
+        transposed_shape = (
+            (cols, rows) if first_dims is not None else (num_tensors * cols, rows // num_tensors)
+        )
+        return GroupedMXFP8Transpose(
+            storage((rows, cols), data=row, scale_inv=sr, first_dims=first_dims, **common),
+            storage(transposed_shape, data=col_t, scale_inv=sc, last_dims=first_dims, **common),
+        )
 
     def __new__(
         cls,
