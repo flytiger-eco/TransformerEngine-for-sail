@@ -303,13 +303,15 @@ def mxfp8_mega_moe(
     master weights. Hidden and intermediate widths must be multiples of 128.
     Quantize operands along the reduction axis of each of the six GEMMs with
     E8M0 scales per 32 values. Training uses straight-through gradients.
-    On EP8 the supported DeepSeek V4.1 and Kimi K3 shapes use one fused
-    kernel per direction. Each expert owner pulls BF16 X and dY in route
+    On EP8 the supported DeepSeek V4.1, Qwen4-Max and Kimi K3 shapes use
+    fused kernels. Each expert owner pulls BF16 X and dY in route
     order. It quantizes both orientations independently for projections
     and weight gradients, with one scale per 32 elements. Set clamp_value=10 for
     DeepSeek or activation="k3" for K3's smooth caps. K3 accepts a pair of
     contiguous stacked weights [E,6144,3584] and [E,3584,3072], with
-    14 (EP64 workload replay) or 112 local experts.
+    14, 28, 56 or 112 local experts. Qwen4-Max uses unclamped SwiGLU with
+    H=8192, I=2048, Top-10 and 12, 24, 48 or 96 local experts. DeepSeek
+    supports 6, 12, 24 or 48 local experts and the one-expert test case.
     For ordinary SwiGLU with clamp_value=L, clamp gate above L and up to [-L,L].
     For fused EP8, a per-layer weight_cache can reuse both MXFP8
     layouts during one gradient accumulation window. The caller must clear
