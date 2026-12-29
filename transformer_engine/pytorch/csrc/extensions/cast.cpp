@@ -18,6 +18,7 @@
 
 #include "../extensions.h"
 #include "common.h"
+#include "common/cast/mxfp8/v900_quantize.h"
 #include "common/common.h"
 #include "common/util/system.h"
 #include "pybind.h"
@@ -305,6 +306,22 @@ py::object group_quantize(const at::Tensor &tensor, py::handle quantizer, const 
                                         GetTransformerEngineDType(tensor.scalar_type()),
                                         std::vector<size_t>{static_cast<size_t>(tensor.numel())});
 
+  // Request fresh output storage for the offsets only when the grouped cast
+  // can produce them itself. Leave user-supplied offsets and no-op calls alone.
+  const bool build_offsets =
+      !tensor_offsets && !noop_flag && first_dims && !last_dims && num_tensors > 0 &&
+      num_tensors <= 64 && tensor.is_cuda() && tensor.is_contiguous() &&
+      tensor.scalar_type() == at::kBFloat16 && tensor.numel() >= 16 * 1024 * 1024 &&
+      logical_first_dim % 128 == 0 && logical_last_dim % 128 == 0 &&
+      first_dims->device() == tensor.device() && first_dims->is_contiguous() &&
+      first_dims->scalar_type() == at::kLong &&
+      first_dims->numel() == static_cast<int64_t>(num_tensors) &&
+      detail::IsMXFP8Quantizers(quantizer.ptr()) && quantizer_cpp->rowwise_usage &&
+      quantizer_cpp->columnwise_usage && quantizer_cpp->optimize_for_gemm;
+  if (build_offsets) {
+    tensor_offsets = at::empty({static_cast<int64_t>(num_tensors) + 1}, first_dims->options());
+  }
+
   // Create output GroupedTensor.
   auto [grouped_output_tensor_cpp, grouped_output_py] = quantizer_cpp->create_grouped_tensor(
       num_tensors, logical_shape, GetTransformerEngineDType(tensor.scalar_type()),
@@ -369,8 +386,18 @@ py::object group_quantize(const at::Tensor &tensor, py::handle quantizer, const 
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
       NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        const bool done = build_offsets && rtc::try_v900_group_quantize_with_offsets(
+                                               grouped_input_tensor.data(),
+                                               grouped_output_tensor_cpp.data(), stream);
+        if (!done) {
+          if (build_offsets) {
+            nvte_splits_to_offsets(first_dims->data_ptr<int64_t>(), tensor_offsets->data_ptr<int64_t>(),
+                                   num_tensors, logical_last_dim, stream);
+          }
+          nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+                              quant_config_cpp, stream);
+        }
       });
       break;
     }
