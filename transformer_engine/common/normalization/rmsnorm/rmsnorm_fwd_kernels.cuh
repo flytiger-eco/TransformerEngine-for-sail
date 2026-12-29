@@ -127,7 +127,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_fwd_tuned_ke
       for (int it = 0; it < LDGS; ++it) {
         const index_t offset = row * Ktraits::VEC_COLS + c + it * VEC_COLS_PER_LDG;
         const auto *p = static_cast<const typename Ivec::Vec_type *>(params.x) + offset;
-        prefetched[it].data.vec = StreamActivations ? __ldcv(p) : __ldcg(p);
+        if constexpr (StreamActivations) {
+          prefetched[it].data.vec = Ktraits::load_streaming_x(p, it, params.rows);
+        } else {
+          prefetched[it].data.vec = __ldcg(p);
+        }
       }
     }
   };

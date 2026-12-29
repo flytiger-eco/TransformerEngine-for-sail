@@ -139,7 +139,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
           const auto *grad = static_cast<const typename Ovec::Vec_type *>(params.dz) + idx;
           const auto *in = static_cast<const typename Ivec::Vec_type *>(params.x) + idx;
           dz[it].data.vec = StreamActivations ? __ldcv(grad) : __ldcg(grad);
-          x[it].data.vec = StreamActivations ? __ldcv(in) : __ldcg(in);
+          if constexpr (StreamActivations) {
+            x[it].data.vec = Ktraits::load_streaming_x(in, it, params.rows);
+          } else {
+            x[it].data.vec = __ldcg(in);
+          }
         } else {
           dz[it].load_from(params.dz, idx);
           x[it].load_from(params.x, idx);
@@ -245,7 +249,17 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
     idx = r * Ktraits::VEC_COLS + c;
 #pragma unroll
     for (int it = 0; it < LDGS; it++) {
-      dzy_sum[it].store_to(params.dgamma_part, idx);
+      if constexpr (StreamActivations && COLS == 7168 && NUM_ELTS == 4) {
+        // The finalize grid reads these FP32 partials across CTA boundaries.
+        auto *dst = static_cast<typename Cvec::Vec_type *>(params.dgamma_part) + idx;
+        if (params.rows == 8192) {
+          __stcg(dst, dzy_sum[it].data.vec);
+        } else {
+          *dst = dzy_sum[it].data.vec;
+        }
+      } else {
+        dzy_sum[it].store_to(params.dgamma_part, idx);
+      }
       idx += Ktraits::VEC_COLS_PER_LDG;
     }
   } else {

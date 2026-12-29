@@ -50,6 +50,17 @@ struct Kernel_traits_base {
 template <typename Traits>
 struct V900RMSNormTraits : Traits {
   static constexpr bool V900_RMSNORM = true;
+
+  // X is read by both passes. Each load iteration spans the same 1024 BF16
+  // columns in forward (128 x 8) and backward (256 x 4). Cache 48 MiB of X
+  // in the 64 MiB LLC, leaving space for partial dgamma and row statistics.
+  template <typename Vec>
+  static __device__ __forceinline__ Vec load_streaming_x(const Vec *ptr, int it, int rows) {
+    if constexpr (Traits::COLS == 7168 && Traits::LDGS == 7) {
+      if (it < 3 && rows == 8192) return __ldcg(ptr);
+    }
+    return __ldcv(ptr);
+  }
 };
 
 template <uint32_t HIDDEN_SIZE_, typename weight_t_, typename input_t_, typename output_t_,
