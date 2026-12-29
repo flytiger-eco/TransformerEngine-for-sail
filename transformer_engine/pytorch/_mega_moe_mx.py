@@ -5,6 +5,7 @@
 
 import os
 from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import triton
@@ -64,12 +65,20 @@ def _quantize(x, splits, *, rowwise=True, columnwise=False):
     return tex.group_quantize(x, q, splits.numel(), splits)
 
 
-def _quantize_transpose(x, splits):
-    """Pack rowwise inputs for the projection and transposed inputs for wgrad."""
+@lru_cache(maxsize=1)
+def _transpose_quantizer():
+    """Device-independent input configuration. Each output gets its own copy."""
     q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
     q.internal = True
     q.optimize_for_gemm = True
-    return tex.group_quantize(x, q, splits.numel(), splits, transpose_columnwise=True)
+    return q
+
+
+def _quantize_transpose(x, splits):
+    """Pack rowwise inputs for the projection and transposed inputs for wgrad."""
+    return tex.group_quantize(
+        x, _transpose_quantizer(), splits.numel(), splits, transpose_columnwise=True
+    )
 
 
 def _weights(weights, save_columns):

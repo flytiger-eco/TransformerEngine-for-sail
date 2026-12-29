@@ -7,8 +7,10 @@
 #include "common/rtc/mega_moe.h"
 
 #include <ATen/ATen.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
@@ -41,11 +43,20 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> v900_quantize_transpose(
                 "Expected contiguous group-major or token-major data");
   }
   c10::cuda::CUDAGuard guard(x.device());
-  auto options = x.options().dtype(at::kByte);
-  auto row = at::empty({x.numel()}, options);
-  auto col = at::empty_like(row);
-  auto sr = at::empty({x.numel() / 32}, options);
-  auto sc = at::empty_like(sr);
+  // Allocate independent, contiguous byte buffers on the guarded device. Keep the
+  // regular ATen factory when a dispatch mode needs to observe tensor creation.
+  const auto keys = c10::impl::tls_local_dispatch_key_set().included_;
+  const bool direct = (keys - c10::default_included_set).empty();
+  auto *allocator = at::cuda::getCUDADeviceAllocator();
+  const auto allocate = [&](int64_t n) {
+    if (!direct) return at::empty({n}, x.options().dtype(at::kByte));
+    constexpr c10::DispatchKeySet cuda_keys(c10::DispatchKey::CUDA);
+    return Tensor(at::detail::empty_generic({n}, allocator, cuda_keys, at::kByte, std::nullopt));
+  };
+  auto row = allocate(x.numel());
+  auto col = allocate(x.numel());
+  auto sr = allocate(x.numel() / 32);
+  auto sc = allocate(x.numel() / 32);
   rtc::v900_mxfp8_quantize_transpose(x.data_ptr(), splits ? splits->data_ptr<int64_t>() : nullptr,
                                      splits ? splits->numel() : x.size(0), x.size(-2), x.size(-1),
                                      splits || x.size(0) == 1 ? 0 : x.stride(0), x.stride(-2),

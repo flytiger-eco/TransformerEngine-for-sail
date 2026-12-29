@@ -81,26 +81,38 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
     ) -> GroupedMXFP8Transpose:
         """Wrap both kernel outputs without copying data or reading device sizes on the host."""
         row, col_t, sr, sc = buffers
-        storage = GroupedTensorStorage if quantizer.internal else cls
         # The second matrix is rowwise in its own coordinate system. Storing it in
         # columnwise_data would tell grouped GEMM that its shape was still (M_i, K).
         q = quantizer.copy()
         q.columnwise_usage = False
         q.optimize_for_gemm = True
-        common = dict(
-            dtype=torch.bfloat16,
-            num_tensors=num_tensors,
-            quantizer=q,
-            tensor_offsets=tensor_offsets,
-            with_gemm_swizzled_scales=True,
-        )
         # Uniform groups flatten along the first dimension in both orientations.
         transposed_shape = (
             (cols, rows) if first_dims is not None else (num_tensors * cols, rows // num_tensors)
         )
+        wrap = GroupedTensorStorage._from_swizzled_mxfp8
+        wrapper = None if q.internal else cls
         return GroupedMXFP8Transpose(
-            storage((rows, cols), data=row, scale_inv=sr, first_dims=first_dims, **common),
-            storage(transposed_shape, data=col_t, scale_inv=sc, last_dims=first_dims, **common),
+            wrap(
+                (rows, cols),
+                num_tensors,
+                q,
+                row,
+                sr,
+                first_dims=first_dims,
+                tensor_offsets=tensor_offsets,
+                wrapper_cls=wrapper,
+            ),
+            wrap(
+                transposed_shape,
+                num_tensors,
+                q,
+                col_t,
+                sc,
+                last_dims=first_dims,
+                tensor_offsets=tensor_offsets,
+                wrapper_cls=wrapper,
+            ),
         )
 
     def __new__(

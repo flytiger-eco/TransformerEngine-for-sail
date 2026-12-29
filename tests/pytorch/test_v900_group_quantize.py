@@ -114,6 +114,12 @@ def test_group_quantize_transpose(internal, precompute, monkeypatch):
     assert row.last_dims is None and trans.first_dims is None
     for operand in out:
         assert type(operand) is (GroupedTensorStorage if internal else GroupedTensor)
+        assert operand.fake_dtype == x.dtype
+        if not internal:
+            assert operand.shape == operand.logical_shape
+            assert operand.stride() == (operand.logical_shape[1], 1)
+            assert operand.dtype == x.dtype and operand.device == x.device
+            assert not operand.requires_grad and operand.storage_offset() == 0
         assert operand.columnwise_data is None and operand.columnwise_scale_inv is None
         assert operand._with_gemm_swizzled_scales and operand.quantizer.optimize_for_gemm
         assert operand.quantizer.rowwise_usage and not operand.quantizer.columnwise_usage
@@ -135,6 +141,30 @@ def test_group_quantize_transpose(internal, precompute, monkeypatch):
     for part, expected in zip(parts, ref.columnwise_data.view_as(x).split(sizes)):
         assert torch.equal(part._rowwise_data, expected.T)
         assert part._rowwise_scale_inv.shape == (k, expected.size(0) // 32)
+
+
+def test_group_quantize_transpose_dispatch_mode():
+    """A user dispatch mode can still observe all four output allocations."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    allocations = set()
+
+    class TrackBuffers(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype == torch.uint8:
+                allocations.add(out.data_ptr())
+            return out
+
+    x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    dims = torch.tensor([128], device=x.device, dtype=torch.int64)
+    q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+    q.internal = True
+    with TrackBuffers():
+        pair = tex.group_quantize(x, q, 1, dims, transpose_columnwise=True)
+    buffers = [buf for operand in pair for buf in (operand.rowwise_data, operand.scale_inv)]
+    assert len({buf.data_ptr() for buf in buffers}) == 4
+    assert all(buf.data_ptr() in allocations for buf in buffers)
 
 
 def test_group_quantize_transpose_uniform():

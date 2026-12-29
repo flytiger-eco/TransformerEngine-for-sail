@@ -10,6 +10,9 @@ import os
 import torch
 import transformer_engine_torch as tex
 
+from ..constants import DType
+from ..tensor.mxfp8_tensor import MXFP8Quantizer
+from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..utils import is_ppu_device
 
@@ -134,27 +137,14 @@ def dense_gemm(a, b, layout, dtype, out, alpha, beta, grad, fused):
 
 def mx_storage(data, scales, groups, shape, *, first_dims=None, last_dims=None):
     """Wrap a private RTC operand whose scales were written in GEMM order."""
-    from ..tensor.mxfp8_tensor import MXFP8Quantizer
-    from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
-
-    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=False)
     q.optimize_for_gemm = True
-    return GroupedTensorStorage(
-        shape,
-        torch.bfloat16,
-        num_tensors=groups,
-        quantizer=q,
-        data=data,
-        scale_inv=scales,
-        with_gemm_swizzled_scales=True,
-        first_dims=first_dims,
-        last_dims=last_dims,
+    return GroupedTensorStorage._from_swizzled_mxfp8(
+        shape, groups, q, data, scales, first_dims=first_dims, last_dims=last_dims
     )
 
 
 def _quant(x, both):
-    from ..tensor.mxfp8_tensor import MXFP8Quantizer
-
     return MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=both)(x.contiguous())
 
 
@@ -211,7 +201,6 @@ def mark_accumulated(w):
 
 
 def _project_tn(a, b, groups, m, n, k, out=None):
-    from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
     from .gemm import general_grouped_gemm_for_grouped_tensor
 
     accumulate = out is not None

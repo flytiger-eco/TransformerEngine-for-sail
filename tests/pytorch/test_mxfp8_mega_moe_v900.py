@@ -217,6 +217,35 @@ def test_expert_quantize_transpose_replay(groups, monkeypatch):
             assert torch.equal(col, expected)
 
 
+def test_expert_quantize_transpose_independent_outputs():
+    """Later projections must not reuse mutable metadata or buffers from earlier calls."""
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    x = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+    splits = torch.tensor([128, 128], device=x.device, dtype=torch.int64)
+    first = mx._quantize_transpose(x, splits)
+    first.rowwise.quantizer.rowwise_usage = False
+    first.transposed.quantizer.optimize_for_gemm = False
+    other = torch.tensor([0, 256], device=x.device, dtype=torch.int64)
+    second = mx._quantize_transpose(-x, other)
+    assert (
+        first.rowwise.first_dims.data_ptr()
+        == first.transposed.last_dims.data_ptr()
+        == splits.data_ptr()
+    )
+    assert (
+        second.rowwise.first_dims.data_ptr()
+        == second.transposed.last_dims.data_ptr()
+        == other.data_ptr()
+    )
+    for a, b in zip(first, second):
+        assert a.quantizer is not b.quantizer
+        assert b.quantizer.rowwise_usage and not b.quantizer.columnwise_usage
+        assert b.quantizer.internal and b.quantizer.optimize_for_gemm
+        assert a.rowwise_data.data_ptr() != b.rowwise_data.data_ptr()
+        assert a.scale_inv.data_ptr() != b.scale_inv.data_ptr()
+
+
 def test_expert_quantize_transpose_group_limit():
     """Reject split lists beyond the two per-lane values accepted by the launcher."""
     import transformer_engine_torch as tex
