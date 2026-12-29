@@ -243,9 +243,10 @@ __device__ __forceinline__ void quantize_warp(const uint4 (&in)[4], const uint4 
 
 // A warp resolves the expert containing this aligned 128-row band. Each lane
 // handles at most two experts. Expert offsets are in rows and may repeat.
-template <bool Wide>
-__device__ __forceinline__ int2 transpose_bounds(const int64_t* splits, unsigned groups,
-                                                unsigned rows, unsigned y) {
+template <bool Transpose, bool Wide>
+__device__ __forceinline__ int2 expert_bounds(const int64_t* splits, unsigned groups,
+                                             unsigned rows, unsigned y, unsigned cols,
+                                             unsigned bx, int64_t* offsets) {
   const unsigned lane = threadIdx.x % 32;
   // The unsigned comparison also rejects negative int64 splits.
   const uint64_t a = lane < groups ? splits[lane] : 0;
@@ -265,7 +266,21 @@ __device__ __forceinline__ int2 transpose_bounds(const int64_t* splits, unsigned
   }
   if constexpr (Wide) hi += __shfl_sync(0xffffffff, lo, 31);
   const unsigned total = __shfl_sync(0xffffffff, Wide ? hi : lo, 31);
-  if (total != rows) asm volatile("trap;");
+  if constexpr (Transpose) {
+    if (total != rows) asm volatile("trap;");
+  } else {
+    // Public grouped casts can have unused capacity. Publish element offsets
+    // once, even for empty groups. No other CTA consumes them in this launch.
+    if (total > rows) asm volatile("trap;");
+    if (bx == 0 && y == 0) {
+      if (lane == 0) offsets[0] = 0;
+      if (lane < groups) offsets[lane + 1] = lo * cols;
+      if constexpr (Wide) {
+        if (lane + 32 < groups) offsets[lane + 33] = hi * cols;
+      }
+    }
+    if (y >= total) return make_int2(0, 0);
+  }
   const unsigned mask = __ballot_sync(0xffffffff, y < lo);
   unsigned end = lo, count = static_cast<unsigned>(a);
   unsigned chosen = mask;
@@ -295,11 +310,14 @@ __device__ __forceinline__ unsigned transpose_slot_mask(unsigned r) {
   return r % 4 + r / 16 % 2 * 4 + r / 8 % 2 * 8;
 }
 
-template <bool Wide, unsigned Adjacent>
-__global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
+// The column quantization uses the same 32-row blocks for both layouts.
+// Only the private MoE path physically transposes the second FP8 output.
+template <bool Transpose, bool Wide, unsigned Adjacent>
+__global__ void __launch_bounds__(128) v900_warp_quantize_mxfp8(
     const __grid_constant__ CUtensorMap map, const int64_t* splits,
     int groups, int rows, int cols, Byte* __restrict__ row,
-    Byte* __restrict__ col, Byte* __restrict__ sr, Byte* __restrict__ sc) {
+    Byte* __restrict__ col, Byte* __restrict__ sr, Byte* __restrict__ sc,
+    int64_t* __restrict__ offsets) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
   constexpr int kWarps = 4;
   const unsigned lane = threadIdx.x % 32, panel = threadIdx.x / 32;
@@ -322,7 +340,7 @@ __global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
         bx * 128, y + panel * 32, &ready);
   }
   if (panel == 1) {
-    const int2 bounds = transpose_bounds<Wide>(splits, groups, rows, y);
+    const int2 bounds = expert_bounds<Transpose, Wide>(splits, groups, rows, y, cols, bx, offsets);
     if (lane == 0) expert = bounds;
   }
   if (lane == 0) {
@@ -386,6 +404,12 @@ __global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
   cs[ci + 8][seg][panel] = e1 - 8;
   cs[ci + 9][seg][panel] = (e1 >> 16) - 8;
 
+  if constexpr (!Transpose) {
+    // Do not touch the unused tail of a capacity-sized grouped tensor.
+    __syncthreads();
+    if (expert.y == 0) return;
+  }
+
   const unsigned s[4] = {__shfl_sync(0xffffffff, rs_inv[0], 0, 2),
                          __shfl_sync(0xffffffff, rs_inv[0], 1, 2),
                          __shfl_sync(0xffffffff, rs_inv[1], 0, 2),
@@ -400,12 +424,12 @@ __global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
   asm("shfl.sync.idx.b32 %0, %1, 8, 0x071f, 0xffffffff;" : "=r"(invs[5]) : "r"(inv1));
   asm("shfl.sync.idx.b32 %0, %1, 16, 0x071f, 0xffffffff;" : "=r"(invs[6]) : "r"(inv1));
   asm("shfl.sync.idx.b32 %0, %1, 24, 0x071f, 0xffffffff;" : "=r"(invs[7]) : "r"(inv1));
-  // Convert r and r+4 consecutively. Retain just one FP8 vector so that
+  // For transpose, convert r and r+4 consecutively. Retain one vector so that
   // the pair can supply two aligned 16-byte operands to ldmatrix.
   uint4 upper;
 #pragma unroll
   for (int it = 0; it < 8; ++it) {
-    const int i = it % 2 * 4 + it / 2;
+    const int i = Transpose ? it % 2 * 4 + it / 2 : it;
     uint4 rr = {}, cc = {};
     const uint4 a = buf[y0 + i][x0];
     const uint4 b = buf[y0 + i][x0 + 1];
@@ -422,7 +446,10 @@ __global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
     const unsigned dst = (y + y0 + i) * cols + bx * 128 + x0 * 8;
     asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
                  :: "l"(row + dst), "r"(rr.x), "r"(rr.y), "r"(rr.z), "r"(rr.w) : "memory");
-    if (i < 4) {
+    if constexpr (!Transpose) {
+      asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(col + dst), "r"(cc.x), "r"(cc.y), "r"(cc.z), "r"(cc.w) : "memory");
+    } else if (i < 4) {
       upper = cc;
     } else {
       // All eight lanes reading this row must be finished before the
@@ -434,32 +461,33 @@ __global__ void __launch_bounds__(128) v900_warp_transpose_mxfp8(
       buf[r][(x0 + 1) ^ mask] = make_uint4(upper.z, upper.w, cc.z, cc.w);
     }
   }
-  // The only block barrier publishes the transpose input, both scale panels
-  // and the expert bounds. The rowwise stores have already been issued.
-  __syncthreads();
+  // Each layout has one CTA barrier. The grouped variant already published
+  // the bounds before conversion. Transpose must first stage the FP8 tiles.
+  if constexpr (Transpose) __syncthreads();
   const unsigned first = expert.x, height = expert.y;
   const unsigned local = y - first;
-
-  // One matrix load transposes eight columns of a 64-row stripe.
-  // The row stride of the transposed output is this expert's height.
+  if constexpr (Transpose) {
+    // One matrix load transposes eight columns of a 64-row stripe.
+    // The row stride of the transposed output is this expert's height.
 #pragma unroll
-  for (unsigned t = 0; t < 8; ++t) {
-    const unsigned x8 = panel + t / 2 * 4;
-    const unsigned stripe = (t % 2) * 64;
-    const unsigned r = stripe + lane / 4 % 4 * 16 + lane / 16 * 8 + lane % 4;
-    const unsigned a = __cvta_generic_to_shared(&buf[r][x8 ^ transpose_slot_mask(r)]);
-    uint4 z;
-    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
-                 : "r"(a)
-                 : "memory");
-    const unsigned dst =
-        first * cols + (bx * 128 + x8 * 8 + lane / 4) * height + local + stripe + lane % 4 * 16;
-    asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(col + dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+    for (unsigned t = 0; t < 8; ++t) {
+      const unsigned x8 = panel + t / 2 * 4;
+      const unsigned stripe = (t % 2) * 64;
+      const unsigned r = stripe + lane / 4 % 4 * 16 + lane / 16 * 8 + lane % 4;
+      const unsigned a = __cvta_generic_to_shared(&buf[r][x8 ^ transpose_slot_mask(r)]);
+      uint4 z;
+      asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w)
+                   : "r"(a)
+                   : "memory");
+      const unsigned dst =
+          first * cols + (bx * 128 + x8 * 8 + lane / 4) * height + local + stripe + lane % 4 * 16;
+      asm volatile("st.global.wb.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(col + dst), "r"(z.x), "r"(z.y), "r"(z.z), "r"(z.w) : "memory");
+    }
   }
-  // Keep the four warps together through the transposed stores. Only two
-  // warps need to write the complete 512-byte scale panels.
+  // Warps 0 and 1 each write a complete 512-byte scale panel. The column scale
+  // layout is local to the expert for both physical data layouts.
   if (panel == 0) {
     const unsigned pr = (by * (static_cast<unsigned>(cols) / 128) + bx) * 512;
     *reinterpret_cast<uint4*>(sr + pr + lane * 16) = *reinterpret_cast<uint4*>(rs[lane]);
@@ -771,6 +799,37 @@ __global__ void __launch_bounds__(TileRows* TileCols / 32)
 #endif
 }
 
+template <bool Transpose>
+void launch_warp_quantize(const uint16_t* src, const int64_t* splits, int groups, int rows, int cols,
+                          void* row, void* col, void* sr, void* sc, int64_t* offsets,
+                          cudaStream_t stream) {
+  alignas(128) CUtensorMap map{};
+  SimpleTensor tensor(const_cast<uint16_t*>(src), {}, DType::kBFloat16);
+  create_2D_tensor_map(map, tensor, rows, cols, 32, 128, cols, 0, 16);
+  auto run = [&](auto wide, auto adjacent) {
+    constexpr unsigned step = decltype(adjacent)::value;
+    const dim3 grid(cols / 128 * step, rows / (128 * step));
+    v900_warp_quantize_mxfp8<Transpose, decltype(wide)::value, step>
+        <<<grid, 128, 0, stream>>>(map, splits, groups, rows, cols, static_cast<Byte*>(row),
+                                   static_cast<Byte*>(col), static_cast<Byte*>(sr),
+                                   static_cast<Byte*>(sc), offsets);
+  };
+  auto dispatch = [&](auto wide) {
+    if constexpr (Transpose) {
+      if (rows % 256 == 0 && int64_t{rows} * cols <= 64 * 1024 * 1024) {
+        run(wide, std::integral_constant<unsigned, 2>{});
+        return;
+      }
+    }
+    run(wide, std::integral_constant<unsigned, 1>{});
+  };
+  if (groups <= 32)
+    dispatch(std::false_type{});
+  else
+    dispatch(std::true_type{});
+  NVTE_CHECK_CUDA(cudaGetLastError());
+}
+
 template <Output Mode = Output::kTranspose, typename Input>
 void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int cols,
                   int group_stride, int row_stride, void* row, void* col, void* sr, void* sc,
@@ -790,7 +849,7 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
   constexpr int kLarge = 20 * 1024 * 1024;
   const auto total = int64_t{rows} * cols * batches;
   // The private expert path requires a physically transposed second
-  // output. Keep dense batches, weights and public grouped casts unchanged.
+  // output. Public grouped casts with fused offsets are dispatched separately.
   if constexpr (Mode == Output::kTranspose && !std::is_same_v<Input, WeightList>) {
     if (splits && row_stride == cols && rows % 128 == 0 && cols % 128 == 0 &&
         rows / 32 <= 65535 && reinterpret_cast<uintptr_t>(src) % 16 == 0) {
@@ -798,27 +857,8 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
       // two-range lookup at every matrix size when there are more than 32.
       if (groups > 32 ||
           (total >= 16 * 1024 * 1024 && getenv<int>("NVTE_V900_MX_TRANSPOSE_TILE", 1))) {
-        alignas(128) CUtensorMap map{};
-        SimpleTensor tensor(const_cast<uint16_t*>(src), {}, DType::kBFloat16);
-        create_2D_tensor_map(map, tensor, rows, cols, 32, 128, cols, 0, 16);
-        auto run = [&](auto wide, auto adjacent) {
-          constexpr unsigned step = decltype(adjacent)::value;
-          const dim3 grid(cols / 128 * step, rows / (128 * step));
-          v900_warp_transpose_mxfp8<decltype(wide)::value, step><<<grid, 128, 0, stream>>>(
-              map, splits, groups, rows, cols, static_cast<Byte*>(row), static_cast<Byte*>(col),
-              static_cast<Byte*>(sr), static_cast<Byte*>(sc));
-        };
-        auto dispatch = [&](auto wide) {
-          if (rows % 256 == 0 && total <= 64 * 1024 * 1024)
-            run(wide, std::integral_constant<unsigned, 2>{});
-          else
-            run(wide, std::integral_constant<unsigned, 1>{});
-        };
-        if (groups <= 32)
-          dispatch(std::false_type{});
-        else
-          dispatch(std::true_type{});
-        NVTE_CHECK_CUDA(cudaGetLastError());
+        launch_warp_quantize<true>(src, splits, groups, rows, cols, row, col, sr, sc, nullptr,
+                                   stream);
         return;
       }
     }
@@ -854,10 +894,9 @@ void launch_mxfp8(Input src, const int64_t* splits, int groups, int rows, int co
     launch(Large{}, Large{});
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
-}  // namespace
 
-bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, const Tensor& noop,
-                             cudaStream_t stream) {
+bool try_group_quantize(const GroupedTensor& input, GroupedTensor& output, const Tensor& noop,
+                        bool build_offsets, cudaStream_t stream) {
   const size_t rows = input.logical_shape.data[0];
   const size_t cols = input.logical_shape.data[1];
   const size_t groups = output.num_tensors;
@@ -889,6 +928,23 @@ bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, 
   }
   if (cuda::sm_arch() != 90 || !getenv<int>("NVTE_V900_MX_GROUP_QUANTIZE", 1)) return false;
 
+  if (build_offsets) {
+    // Returning false tells the binding to initialize offsets before the
+    // regular dispatch. Never pass uninitialized offsets to a fallback.
+    if (!row || !col || uniform || groups > 64 || output.last_dims.dptr || noop.data.dptr ||
+        !output.with_gemm_swizzled_scales || rows % 128 || rows / 32 > 65535 ||
+        rows * cols < 16 * 1024 * 1024 || !getenv<int>("NVTE_V900_GROUP_TILE", 1)) {
+      return false;
+    }
+    checkCuDriverContext(stream);
+    launch_warp_quantize<false>(
+        static_cast<const uint16_t*>(input.data.dptr),
+        static_cast<const int64_t*>(output.first_dims.dptr), groups, rows, cols, output.data.dptr,
+        output.columnwise_data.dptr, output.scale_inv.dptr, output.columnwise_scale_inv.dptr,
+        static_cast<int64_t*>(output.tensor_offsets.dptr), stream);
+    return true;
+  }
+
   const GroupedInput src{static_cast<const unsigned short*>(input.data.dptr),
                          static_cast<const int64_t*>(output.tensor_offsets.dptr),
                          static_cast<const float*>(noop.data.dptr),
@@ -907,7 +963,23 @@ bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, 
     launch(std::integral_constant<Output, Output::kColumn>{});
   return true;
 }
+}  // namespace
+
+bool try_v900_group_quantize(const GroupedTensor& input, GroupedTensor& output, const Tensor& noop,
+                             cudaStream_t stream) {
+  return try_group_quantize(input, output, noop, false, stream);
+}
 #endif
+
+bool try_v900_group_quantize_with_offsets(NVTEGroupedTensor input, NVTEGroupedTensor output,
+                                          cudaStream_t stream) {
+#if defined(__HGGCCC__)
+  return try_group_quantize(*convertNVTEGroupedTensorCheck(input),
+                            *convertNVTEGroupedTensorCheck(output), Tensor{}, true, stream);
+#else
+  return false;
+#endif
+}
 
 void v900_mxfp8_quantize_transpose(const void* input, const int64_t* splits, int groups, int rows,
                                    int cols, int group_stride, int row_stride, void* row, void* col,

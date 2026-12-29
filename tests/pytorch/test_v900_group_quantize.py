@@ -119,3 +119,92 @@ def test_group_quantize_graph_replay(monkeypatch, block, cols):
         noop.zero_()
         graph.replay()
         _assert_bytes(out, tex.group_quantize(x, q, 3, dims))
+
+
+@pytest.mark.parametrize("m,k", [(32768, 512), (32896, 2048)])
+@pytest.mark.parametrize("groups", [4, 32, 33, 56, 64, 65])
+@pytest.mark.parametrize("precompute", [False, True])
+def test_group_quantize_offset_replay(monkeypatch, groups, precompute, m, k):
+    """Replay one graph across the warp boundary, empty panels and unused capacity."""
+    monkeypatch.setenv(_SWITCH, "1")
+    monkeypatch.setenv("NVTE_V900_GROUP_TILE", "1")
+    q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = True
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        dims = torch.zeros(groups, dtype=torch.int64, device="cuda")
+        dims[0] = m
+        offsets = torch.zeros(groups + 1, dtype=torch.int64, device="cuda") if precompute else None
+        if precompute:
+            offsets[1:].fill_(m * k)
+        tex.group_quantize(x, q, groups, dims, None, offsets)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = tex.group_quantize(x, q, groups, dims, None, offsets)
+
+        # Include the last expert, holes across lanes 31/32 and a live tail shorter than m.
+        for counts in ([1, 2, m // 128 - 3], [0, 0, 0], [2, 0, 1], [0, m // 128 - 4, 4]):
+            sizes = [0] * groups
+            sizes[0], sizes[min(31, groups - 2)], sizes[-1] = [n * 128 for n in counts]
+            dims.copy_(torch.tensor(sizes, device="cuda", dtype=torch.int64))
+            expected = torch.tensor([0, *sizes], device="cuda", dtype=torch.int64).cumsum(0) * k
+            if precompute:
+                offsets.copy_(expected)
+            else:
+                out.tensor_offsets.fill_(-1)
+            for name in _FIELDS:
+                getattr(out, name).fill_(37)
+            graph.replay()
+            assert torch.equal(out.tensor_offsets, expected)
+            if precompute:
+                assert out.tensor_offsets.data_ptr() == offsets.data_ptr()
+                assert torch.equal(offsets, expected)
+            monkeypatch.setenv(_SWITCH, "0")
+            ref = tex.group_quantize(x, q, groups, dims)
+            for name in _FIELDS:
+                n = sum(sizes) * k // (32 if "scale" in name else 1)
+                a, b = getattr(out, name), getattr(ref, name)
+                assert torch.equal(a[:n], b[:n]), name
+                assert (a[n:] == 37).all(), name
+
+
+@pytest.mark.parametrize("repeats", [8, 32, 33])
+def test_group_quantize_panel_patterns(monkeypatch, repeats):
+    """All BF16 codes at the entry threshold, the tile cutoff and just above it."""
+    monkeypatch.setenv("NVTE_V900_GROUP_TILE", "1")
+    q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = True
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16)
+    rows = bits.view(torch.bfloat16).repeat_interleave(32).repeat(repeats).view(-1, 512)
+    for x in (rows, rows.T.contiguous()):
+        dims = torch.tensor([128, 0, x.size(0) - 128], device="cuda", dtype=torch.int64)
+        monkeypatch.setenv(_SWITCH, "0")
+        ref = tex.group_quantize(x, q, 3, dims)
+        monkeypatch.setenv(_SWITCH, "1")
+        out = tex.group_quantize(x, q, 3, dims)
+        _assert_bytes(out, ref)
+        assert torch.equal(out.tensor_offsets, ref.tensor_offsets)
+
+
+@pytest.mark.parametrize("switch", [_SWITCH, "NVTE_V900_GROUP_TILE"])
+def test_group_quantize_panel_fallback_offsets(monkeypatch, switch):
+    """Disabled fast paths must still initialize offsets on every graph replay."""
+    monkeypatch.setenv(_SWITCH, "1")
+    monkeypatch.setenv("NVTE_V900_GROUP_TILE", "1")
+    monkeypatch.setenv(switch, "0")
+    q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = True
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.randn(32768, 512, device="cuda", dtype=torch.bfloat16)
+        dims = torch.tensor([0, 32768, 0], device="cuda", dtype=torch.int64)
+        tex.group_quantize(x, q, 3, dims)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = tex.group_quantize(x, q, 3, dims)
+        for sizes in ([0, 32768, 0], [128, 0, 32640]):
+            dims.copy_(torch.tensor(sizes, dtype=torch.int64, device=x.device))
+            out.tensor_offsets.fill_(-1)
+            graph.replay()
+            expected = torch.tensor([0, *sizes], device=x.device).cumsum(0) * x.size(1)
+            assert torch.equal(out.tensor_offsets, expected)
+            _assert_bytes(out, tex.group_quantize(x, q, 3, dims, None, expected))
