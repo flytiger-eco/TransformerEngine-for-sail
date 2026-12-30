@@ -14,8 +14,10 @@
 #include <cuda/barrier>
 
 #include "common/common.h"
+#include "common/util/cuda_runtime.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
+#include "hadamard_transform_sm100.cuh"
 #include "hadamard_transform_utils.cuh"
 
 namespace transformer_engine {
@@ -527,6 +529,24 @@ void hadamard_transform(const Tensor& input_, Tensor& output_, uint16_t random_s
              "row_length must be divisible by hadamard_dimension.");
   NVTE_CHECK(num_rows % kHadamardDimension == 0,
              "num_rows must be divisible by hadamard_dimension");
+
+#if CUDA_VERSION >= 12080
+  // The standalone API returns RHT(input.T) in output_.data. TMA requires
+  // 16-byte alignment and the vectorized BF16 stores require 32-byte alignment.
+  const int sm = cuda::sm_arch();
+  if ((sm == 100 || sm == 103) && return_transposed && !return_identity &&
+      num_rows > 0 && row_length > 0 && num_rows <= INT32_MAX && row_length <= INT32_MAX &&
+      is_aligned_ptr(input.dptr, TMA_GMEM_ALIGNMENT) && is_aligned_ptr(output_t.dptr, 32)) {
+    alignas(64) CUtensorMap input_map{};
+    create_2D_tensor_map(input_map, input, num_rows, row_length, kRhtRows, kRhtBoxCols,
+                         row_length, 0, sizeof(IType) * 8, CU_TENSOR_MAP_SWIZZLE_128B);
+    dim3 grid(DIVUP<size_t>(row_length, kRhtCols), DIVUP<size_t>(num_rows, kRhtRows));
+    HadamardTransformKernelSm100<<<grid, kRhtCols, 0, stream>>>(
+        input_map, static_cast<IType*>(output_t.dptr), random_sign_mask_t, num_rows, row_length);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+    return;
+  }
+#endif
 
   constexpr uint64_t kThreadBlockX = 4;
   // Configure 4 is used for Hopper, 8 is used for Blackwell for extra memory bandwidth.
