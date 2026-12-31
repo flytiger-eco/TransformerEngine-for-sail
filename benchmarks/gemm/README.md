@@ -455,6 +455,17 @@ For K3 with all-K48, FC2 interleaves eight stripes within each expert
 when there are at least 16 padded panels per local expert on average.
 Other modes keep the 32-panel threshold.
 
+For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
+readiness once per pair of K128 panels. It retains a separate release
+per panel and targets an 8% dynamic tail.
+
+In all-K48 NN backward, Qwen processes 15 panels per pull batch.
+DeepSeek and Qwen prefetch the first wave of the next 32-row dY stripe
+during the current row drain. Only registers span the column pass.
+The shared tile is reused after the CTA barrier.
+Their packed BF16 reductions use maxNum through the final shuffle, then
+clear any all-NaN halves before converting scales to E8M0.
+
 The saved activation layout is independent of the K48 switches. K3 uses strided dW
 input maps with hardware SW128. Two consecutive CTAs work on adjacent 256-row tiles
 sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.

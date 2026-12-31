@@ -218,31 +218,41 @@ struct QuantizedPair {
 };
 template <bool Adjacent = false>
 __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
-  // max.bf16x2 ignores a lone NaN. Clear any all-NaN half before
-  // comparing positive BF16 bit patterns as unsigned integers.
-  auto reduce = [](uint4 v) {
-    auto mx = [](unsigned x, unsigned y) {
-      unsigned result;
-      asm("max.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(y));
-      return result;
-    };
+  // max.bf16x2 ignores a lone NaN. If every reduction uses maxNum, we
+  // only need to clear all-NaN halves once, after the final shuffle.
+  constexpr bool defer_clear = NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 && !NVTE_MOE_KIMI;
+  auto mx = [](unsigned x, unsigned y) {
+    unsigned result;
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(y));
+    return result;
+  };
+  auto reduce = [&](uint4 v) {
     constexpr unsigned mask = 0x7fff7fffu;
-    return mx(mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask)), 0u);
+    const unsigned m = mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask));
+    return defer_clear ? m : mx(m, 0u);
+  };
+  auto merge = [&](unsigned x, unsigned y) {
+    return defer_clear ? mx(x, y) : amax2(x, y);
   };
   const unsigned x = reduce(a), y = reduce(b);
   unsigned u;
   if constexpr (Adjacent) {
     // Two adjacent lanes cover one K32 group. Replicate its maximum
     // in both halves for the packed E8M0 conversion and BF16 multiply.
-    u = amax2(x, y);
-    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
-    u = amax2(u, __byte_perm(u, u, 0x1032));
+    u = merge(x, y);
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = merge(u, __byte_perm(u, u, 0x1032));
   } else {
     // Four lanes cover two independent K32 groups.
-    u = amax2((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
-    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
-    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 2));
+    if constexpr (defer_clear) {
+      u = merge(__byte_perm(x, y, 0x5410), __byte_perm(x, y, 0x7632));
+    } else {
+      u = merge((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
+    }
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 2));
   }
+  if constexpr (defer_clear) u = mx(u, 0u);
   const unsigned e = scale_pair(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000));
   // Neither exponent exceeds 254 after maxNum and satfinite. Subtracting
   // both at once therefore cannot borrow from the high byte.

@@ -834,6 +834,9 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
             y.backward(dy)
         kernels = {c.args[1]: c.args for c in calls.call_args_list}
         assert kernels["nvte_mega_moe_fwd_sum"][0] == kernels["nvte_mega_moe_fwd"][0]
+        for call in calls.call_args_list:
+            if call.args[1].startswith("nvte_mega_moe_fwd"):
+                assert call.kwargs["local_experts"] == e
         bwd = kernels["nvte_mega_moe_bwd"]
         assert bwd[6] and bwd[8] == split
         # Verify the kernel actually selected the expected bulk and early-release paths.
@@ -903,6 +906,25 @@ def test_v900_all_k48_rtc_key(monkeypatch):
             assert "NVTE_MOE_DX_ONLY 1" in both and "NVTE_MOE_WGRAD_K48 1" in both
             assert "NVTE_MOE_ALL_K48 1" in both
             assert "NVTE_GG_FWD_DX_K48 1" in source("fwd", True, False, True)
+
+            def paired(phase, experts, qwen=True):
+                rtc._kernel(
+                    0, "nvte_mega_moe_" + phase, 0, False, False, True, True, qwen,
+                    local_experts=experts,
+                )
+                return b"NVTE_MOE_PAIR_FC2 1" in module.call_args.args[-1]
+
+            assert not paired("fwd", 49)
+            assert paired("fwd", 48)
+            calls = module.call_count
+            assert paired("fwd", 12) and module.call_count == calls
+            assert paired("fwd_fc2", 48)
+            assert paired("fwd_sum", 48)
+            assert not paired("fwd_fc2", 96)
+            assert not paired("bwd", 48)
+            assert not paired("fwd", 48, qwen=False)
+            monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "0")
+            assert not paired("fwd_fc2", 48)
             other = source("bwd", False, False, True)
             assert "NVTE_MOE_ALL_K48 0" in other and "NVTE_MOE_WGRAD_K48 0" in other
     finally:

@@ -31,6 +31,9 @@ using PG = Gemm<false, true, 2, false, 256, 128, 4, false, true>;
 #ifndef NVTE_MOE_SPLIT_BACKWARD
 #define NVTE_MOE_SPLIT_BACKWARD 0
 #endif
+#ifndef NVTE_MOE_PAIR_FC2
+#define NVTE_MOE_PAIR_FC2 0
+#endif
 #ifndef NVTE_MOE_ALL_K48
 #define NVTE_MOE_ALL_K48 0
 #endif
@@ -227,7 +230,10 @@ constexpr bool long_k3 = H == 3584 && NVTE_MOE_DX_ONLY && !NVTE_MOE_SPLIT_BACKWA
 // DeepSeek has 16 stripes per panel. A batch of 15 gives each of the
 // 60 pull workers four stripes before handing off to all-K48 dH.
 constexpr int ds_bwd_batch = NVTE_MOE_ALL_K48 ? 15 : 18;
-constexpr int bwd_batch = H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? 20 : ds_bwd_batch);
+// 15 Qwen panels give the 61 pull CTAs 480 stripes, at most eight each.
+constexpr int qwen_bwd_batch = NVTE_MOE_ALL_K48 ? 15 : 20;
+constexpr int bwd_batch =
+    H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? qwen_bwd_batch : ds_bwd_batch);
 // A smaller first pull shortens the wait before DeepSeek's FC1 can start.
 constexpr int qwen_fwd_batch = NVTE_MOE_ALL_K48 ? 14 : 20;
 constexpr int fwd_batch = H == 5120 ? 12 : (H == 8192 ? qwen_fwd_batch : 33);
@@ -318,7 +324,14 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
     first_task -= start % workers;
     if (first_task < 0) first_task += workers;
   }
-  for (int task = start + first_task; task < end / 32 * parts; task += workers) {
+  // During the drain, prefetch the first dY wave of the next stripe.
+  // The packet stays private until this stripe's column pass releases
+  // shared memory. K3 keeps its wider packets local to a single wave.
+  constexpr bool prefetch = NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 &&
+                            !NVTE_MOE_KIMI;
+  const int initial = start + first_task, stop = end / 32 * parts;
+  uint4 packet[stride / 256];
+  for (int task = initial; task < stop; task += workers) {
     int y = task / parts * 32;
     const int x = task % parts * stride;
     if constexpr (moe_schedule::overlap && !NVTE_MOE_BACKWARD) {
@@ -328,32 +341,46 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
       y += (int(a.rank) * groups / 8) * 32;
       if (y >= end) y -= end - begin;
     }
-    // A warp owns a row within one stripe. Launch the next
-    // read before quantizing its previous row, then drain without a read.
-    // The non-NN path still uses one cooperative 32-row quantization pass.
+    // One warp owns a row. Issue each read before quantizing the prior
+    // row, except for wave zero if it was already fetched by the drain.
     constexpr int drain = moe_schedule::overlap ? 1 : 0;
     const int rounds = (32 + warps - 1) / warps;
 #pragma unroll 1
     for (int wave = 0; wave < rounds + drain; ++wave) {
       const int r = warp + wave * warps;
-      uint4 v[stride / 256]{};
-      if (r < 32) {
-        const auto key = reinterpret_cast<const int64_t*>(a.route)[y + r];
+      uint4 local[stride / 256]{};
+      auto* v = prefetch ? packet : local;
+      int row = y + r, col = x;
+      bool load = r < 32;
+      if constexpr (prefetch) {
+        if (wave == 0 && task != initial) load = false;
+        if (wave == rounds) {
+          const int next = task + workers;
+          load = next < stop;
+          row = next / parts * 32 + warp;
+          col = next % parts * stride;
+        }
+      }
+      if (load) {
+        const auto key = reinterpret_cast<const int64_t*>(a.route)[row];
         const int peer = key < 0 ? int(a.rank) : int(key >> 32);
         const int slot = key < 0 ? 0 : int(unsigned(key));
         const U base = a.peers[peer];
-        if (x == 0 && lane == 0) {
+        if (col == 0 && lane == 0) {
           const int64_t dst = base + (a.cap + slot) * H * sizeof(B);
-          reinterpret_cast<int64_t*>(a.dest)[y + r] =
+          reinterpret_cast<int64_t*>(a.dest)[row] =
               key < 0 ? 0 : (peer == int(a.rank) ? -dst : dst);
         }
-        const auto* src = reinterpret_cast<const B*>(base) + U(slot / Top) * H + x;
+        const auto* src = reinterpret_cast<const B*>(base) + U(slot / Top) * H + col;
         if (key >= 0 && peer != int(a.rank)) {
 #pragma unroll
           for (int j = 0; j < stride / 256; ++j) v[j] = __ppu_remote_load_bulk_b32x4(src + j * 256);
         } else if (key >= 0) {
 #pragma unroll
           for (int j = 0; j < stride / 256; ++j) v[j] = __ppu_global_ldcg_bulk_b32x4(src + j * 256);
+        } else if constexpr (prefetch) {
+#pragma unroll
+          for (int j = 0; j < stride / 256; ++j) v[j] = make_uint4(0, 0, 0, 0);
         }
       }
 #if NVTE_MOE_NN

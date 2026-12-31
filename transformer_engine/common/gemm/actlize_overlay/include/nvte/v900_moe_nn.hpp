@@ -50,6 +50,7 @@ template <int N, int K, bool Scatter, bool Back, bool Producer = false, bool Fin
 __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, char* smem) {
   using namespace moe_schedule;
   constexpr bool wide = wide_fc2<Scatter, Back>;
+  constexpr bool pair_full = wide && NVTE_MOE_PAIR_FC2;
   constexpr bool separate = separate_roles<Scatter, Back>;
   // Wide FC2 assigns eight warps to the MMA and one to the TMA ring.
   // The other three warps rejoin at the final CTA barrier before flush.
@@ -85,6 +86,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   constexpr int mode = wide ? PG::WidePeerMatrixStore
                             : (Scatter ? PG::PeerMatrixStore : PG::LocalBulkStore);
   constexpr int steps = K / 128;
+  static_assert(!pair_full || steps % 4 == 0);
   auto* full = reinterpret_cast<PG::Barrier*>(smem + PG::SharedStorageSize);
   auto* empty = full + 4;
 
@@ -115,7 +117,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   constexpr int dx_tail = !NVTE_MOE_DX_ONLY ? 16 : (H == 3584 ? (Finish ? 8 : 24) : 4);
   // Many small experts leave more entirely padded M128 halves. Hand
   // out more tickets dynamically to balance their uneven distribution.
-  const int scatter_tail = Back ? dx_tail : (wide && a.experts == 96 ? 48 : 12);
+  const int scatter_tail =
+      Back ? dx_tail : (pair_full ? 8 : (wide && a.experts == 96 ? 48 : 12));
   const int projection_tail = !Back && H == 3584 && a.experts >= 56 ? 6 : tail_percent;
   const int tail_pct = Scatter ? scatter_tail : projection_tail;
   constexpr bool balance = overlap || !Back || Scatter;
@@ -254,7 +257,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             int s = steps % 4 == 0 ? q % 4 : cursor % 4;
             if (cursor >= 4) empty[s].wait(((cursor / 4) & 1) ^ 1);
             char* stage = smem + s * PG::StageBytes;
-            auto* bar = reinterpret_cast<uint64_t*>(full + s);
+            auto* bar = reinterpret_cast<uint64_t*>(full + (pair_full ? (s & ~1) : s));
             // On odd Qwen dH steps, load the next scale pair one step
             // early. The wait for t-4 protects the slot used at t-5 and
             // t-4. Consumers wait on full[t] before using the pair at t+1.
@@ -262,7 +265,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             const int ahead = prefetch && (q & 1);
             const int p = q + ahead;
             const bool load_scales = prefetch ? (q == 0 || (ahead && p < steps)) : q % 2 == 0;
-            full[s].arrive_and_expect_tx(PG::StageBytes + (load_scales ? 3072 : 0));
+            if constexpr (pair_full) {
+              // One even slot accounts for both panels and their shared
+              // K256 scales. The odd slot still waits for its own release.
+              static_assert(!pair_full || !prefetch);
+              if (!(s & 1)) full[s].arrive_and_expect_tx(2 * PG::StageBytes + 3072);
+            } else {
+              full[s].arrive_and_expect_tx(PG::StageBytes + (load_scales ? 3072 : 0));
+            }
             // The pack already contains the SW128 permutation. Address a
             // flat sequence of 128-byte rows without a second swizzle.
             const int b = (g * steps + q) * N + n;
@@ -304,7 +314,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
           }
         } else {
           ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true, false, false,
-                                                         extra_pair>(e, m, n, smem, cursor);
+                                                         extra_pair, pair_full>(
+              e, m, n, smem, cursor);
         }
       }
     }

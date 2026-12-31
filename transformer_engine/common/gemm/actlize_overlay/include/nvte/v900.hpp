@@ -1170,9 +1170,14 @@ struct Gemm {
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
-            bool PadStage = false, bool SecondWeight = false, int ExtraPair = 0>
+            bool PadStage = false, bool SecondWeight = false, int ExtraPair = 0,
+            bool PairFull = false>
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
     static_assert(DualM && Mode >= 2);
+    // Two full slots share one arrival. Each empty slot still protects
+    // its own K128 panel through the last dependent MMA.
+    static_assert(!PairFull || (Stages == 4 && PairScales && LaneOrderedB && !SplitCommit &&
+                                !PadStage && !ClipK));
     constexpr bool release = NVTE_MOE_DW_RELEASE && FP32 && LaneOrderedB && !SplitCommit;
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
     auto* empty = full + Stages;
@@ -1194,7 +1199,7 @@ struct Gemm {
     auto issue = [&](int k) {
       const int s = cursor % Stages;
       char* stage = smem + s * StageBytes;
-      full[s].wait((cursor / Stages) & 1);
+      if (!PairFull || !(s & 1)) full[s].wait((cursor / Stages) & 1);
       zero_tail<ClipK>(e, stage, k);
       cute::warpgroup_arrive();
       static_assert(ExtraPair == 0 || (PairScales && LaneOrderedB));
