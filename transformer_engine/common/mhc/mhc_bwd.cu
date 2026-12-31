@@ -5,14 +5,11 @@
  ************************************************************************/
 
 #include <cuda_bf16.h>
-#include <cuda_runtime.h>
-#include <transformer_engine/mhc.h>
 
 namespace {
 using U = unsigned;
 using B = __nv_bfloat162;
-constexpr int D = 20480;
-constexpr int W = 4;
+constexpr int D = NVTE_MHC_WIDTH;
 struct Frag {
   U v[4];
 };
@@ -20,7 +17,6 @@ struct Acc {
   float v[8];
 };
 
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
 __device__ __forceinline__ void mma(Acc &c, Frag a, Frag b) {
   asm volatile(
       "ppu.tc02.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
@@ -58,18 +54,17 @@ __device__ __forceinline__ B combine(float p, float q, B x, float a, B res, B ag
   B dx = __floats2bfloat162_rn(p + __fmul_rn(a, xx.x), q + __fmul_rn(a, xx.y));
   return __hadd2(__hadd2(res, agg), dx);
 }
-#endif
 
 struct alignas(16) Vec {
   B p[4];
 };
-constexpr int STRIPE = D / (16 * W);
+constexpr int STRIPE = D / 64;
+}  // namespace
 
-__global__ void mhc_bwd(const B *__restrict__ x, const float *__restrict__ w,
-                        const float *__restrict__ g, const float *__restrict__ a,
-                        const B *__restrict__ res, const B *__restrict__ agg, B *__restrict__ out,
-                        float *__restrict__ dw, int n) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+extern "C" __global__ void mhc_bwd(const B *__restrict__ x, const float *__restrict__ w,
+                                   const float *__restrict__ g, const float *__restrict__ a,
+                                   const B *__restrict__ res, const B *__restrict__ agg,
+                                   B *__restrict__ out, float *__restrict__ dw, int n) {
   int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   int r = lane / 4, c = (lane % 4) * 2;
   // CTA 0..319 own dW stripes. The other CTAs produce the final input
@@ -212,37 +207,4 @@ __global__ void mhc_bwd(const B *__restrict__ x, const float *__restrict__ w,
     int d = c + (j / 2) * 8;
     *reinterpret_cast<Vec *>(out + (row * D + col + d * 4) / 2) = yy[j];
   }
-#else
-  asm volatile("trap;");
-#endif
-}
-}  // namespace
-
-extern "C" cudaError_t nvte_mhc_projection_backward_check_support(void) {
-#if !defined(__HGGC__)
-  return cudaErrorNotSupported;
-#else
-  int device, major, minor;
-  cudaError_t status = cudaGetDevice(&device);
-  if (status != cudaSuccess) return status;
-  status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  if (status != cudaSuccess) return status;
-  status = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device);
-  if (status != cudaSuccess) return status;
-  if (major != 8 || minor != 9) return cudaErrorNotSupported;
-  return cudaSuccess;
-#endif
-}
-
-extern "C" cudaError_t nvte_mhc_projection_backward(const void *x, const float *w, const float *g,
-                                                    const float *a, const void *residual,
-                                                    const void *aggregate, void *dx, float *dw,
-                                                    int n, cudaStream_t stream) {
-  if (n <= 0 || n % 64 || n > 2147483647 / D) return cudaErrorInvalidValue;
-  const cudaError_t status = nvte_mhc_projection_backward_check_support();
-  if (status != cudaSuccess) return status;
-  mhc_bwd<<<STRIPE * (1 + n / 64), 32 * W, 0, stream>>>(
-      static_cast<const B *>(x), w, g, a, static_cast<const B *>(residual),
-      static_cast<const B *>(aggregate), static_cast<B *>(dx), dw, n);
-  return cudaGetLastError();
 }

@@ -398,7 +398,7 @@ list(APPEND transformer_engine_cuda_sources
      fused_softmax/scaled_masked_softmax.cu
      fused_softmax/scaled_upper_triang_masked_softmax.cu
      fused_softmax/scaled_aligned_causal_masked_softmax.cu
-     mhc/mhc_bwd.cu
+     mhc/rtc_dispatch.cu
      fused_rope/fused_rope.cu
      fused_router/fused_moe_aux_loss.cu
      fused_router/fused_score_for_moe_aux_loss.cu
@@ -855,6 +855,9 @@ make_string_header_from_file(fused_softmax/scaled_aligned_causal_masked_softmax.
                              string_code_fused_softmax_scaled_aligned_causal_masked_softmax_cu)
 make_string_header_from_file(gemm/rtc/cutlass_grouped_gemm.cu
                              string_code_gemm_rtc_cutlass_grouped_gemm_cu)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/mhc/mhc_bwd.cu")
+make_string_header_from_file(mhc/mhc_bwd.cu string_code_mhc_bwd_cu)
 foreach(kernel mega_moe mega_moe_backward mega_moe_backward_gemm)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                "${CMAKE_CURRENT_SOURCE_DIR}/rtc/${kernel}.cu")

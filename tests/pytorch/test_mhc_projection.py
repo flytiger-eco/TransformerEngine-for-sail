@@ -10,10 +10,12 @@ import torch
 import transformer_engine.pytorch as te
 
 
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not te.is_mhc_projection_backward_available(),
     reason="Fused mHC projection backward is unavailable",
 )
+
+
 @pytest.mark.parametrize("n", [64, 192])
 def test_mhc_projection_backward(n):
     """Exactly representable inputs expose lost low parts and reordered gradient sums."""
@@ -45,3 +47,25 @@ def test_mhc_projection_backward(n):
         te.mhc_projection_backward(x, w, g, misaligned, residual, aggregate)
     with pytest.raises(RuntimeError, match="FP32"):
         te.mhc_projection_backward(x, w.bfloat16(), g, a, residual, aggregate)
+
+
+def test_mhc_projection_backward_graph_replay():
+    """Warm up the JIT before capture and verify that replay reads the live inputs."""
+    x = torch.ones(64, 20480, device="cuda", dtype=torch.bfloat16)
+    w = torch.ones(24, 20480, device="cuda", dtype=torch.float32)
+    g = torch.ones(64, 24, device="cuda", dtype=torch.float32)
+    a = torch.ones(64, device="cuda", dtype=torch.float32)
+    args = (x, w, g, a, torch.zeros_like(x), torch.zeros_like(x))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        te.mhc_projection_backward(*args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            dx, dw = te.mhc_projection_backward(*args)
+        for sign in (1, -1):
+            x.fill_(sign)
+            graph.replay()
+            torch.testing.assert_close(dx, torch.full_like(x, 24 + sign), atol=0, rtol=0)
+            torch.testing.assert_close(dw, torch.full_like(w, 64 * sign), atol=0, rtol=0)

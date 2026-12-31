@@ -11,10 +11,11 @@
 extern "C" {
 #endif
 
-/*! Return cudaSuccess when the current device and build support fused mHC backward. */
+/*! Check support without compiling. Returns cudaErrorNotSupported if NVRTC is disabled. */
 cudaError_t nvte_mhc_projection_backward_check_support(void);
 
 /*! Four-stream mHC projection backward. Buffers must be contiguous and 16-byte aligned.
+ * The first call compiles the kernel. Warm up before graph capture.
  * x, residual, aggregate and dx are BF16 [n,20480]. w and dw are FP32 [24,20480].
  * g is FP32 [n,24], a is FP32 [n]. n must be divisible by 64.
  * dx = bf16(bf16(residual + aggregate) + bf16(g @ w + a[:,None] * x)).
