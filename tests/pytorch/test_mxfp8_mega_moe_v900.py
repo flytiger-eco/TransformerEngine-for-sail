@@ -538,6 +538,7 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
 
     rank, device = ep8_group
     torch.manual_seed(807 + rank)
+    monkeypatch.delenv("NVTE_V900_MOE_ALL_K48", raising=False)
     monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
@@ -649,6 +650,13 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
             assert torch.all(untouched == (0.125 if accumulate else 0))
         return y.detach(), x.grad, p.grad, *dw
 
+    if case in ("padding", "dx_only"):
+        # A cold, sparse route needs less space than the queued launch.
+        # Reserve that launch's full capacity even when running this test alone.
+        from transformer_engine.pytorch._mega_moe_train_route import _scratch
+
+        _scratch(dist.group.WORLD, device, 2 * (ids.numel() + weights[0].size(0) * 256))
+
     ref = step(False)
     result = step(True)
     for got, expected in zip(result, ref, strict=True):
@@ -668,6 +676,17 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         for got, expected in zip(mixed[3:], result[3:], strict=True):
             denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
             assert torch.linalg.vector_norm(got.float() - expected.float()) <= 1e-3 * denom
+
+    if case == "dx_only":
+        # Reuse both W packs and switch dH and FP32 dW2 without changing
+        # the dX schedule. Disable the independent dX and dW switches.
+        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "0")
+        monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "0")
+        all_k48 = step(True, guarded=True)
+        for got, expected in zip(all_k48, result, strict=True):
+            denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
+            assert torch.linalg.vector_norm(got.float() - expected.float()) <= 0.01 * denom
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
@@ -734,19 +753,29 @@ def test_v900_dw1_grad_maps(monkeypatch, ep8_group, stacked, e):
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize(
     "h,i,top,e",
-    [(8192, 2048, 10, 48), (8192, 2048, 10, 96), (5120, 2304, 6, 48), (3584, 3072, 16, 112)],
+    [
+        (8192, 2048, 10, 48),
+        (8192, 2048, 10, 96),
+        (5120, 2304, 6, 24),
+        (5120, 2304, 6, 48),
+        (3584, 3072, 16, 56),
+        (3584, 3072, 16, 112),
+    ],
 )
 def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
-    """Compare split dW2 against full K with empty experts and partial K128 pairs."""
+    """Compare both split weight gradients across empty experts and partial K128 pairs."""
     from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
 
     rank, device = ep8_group
     torch.manual_seed(185 + rank)
+    monkeypatch.delenv("NVTE_V900_MOE_ALL_K48", raising=False)
     for key in ("NVTE_MOE_EP8_FUSED", "NVTE_V900_MAIN_GRAD", "NVTE_V900_MOE_NN"):
         monkeypatch.setenv(key, "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
     monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "1")
     qwen48 = h == 8192 and e == 48
+    kimi56 = h == 3584 and e == 56
     opts = {}
     if h == 3584:
         opts["activation"] = "k3"
@@ -761,7 +790,8 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     x = sample(2048, h).requires_grad_()
     dy = sample(2048, h, std=0.125)
     ids = torch.full((2048, top), -1, dtype=torch.int32, device=device)
-    counts = (1, 127, 128, 129, 255, 256, 257, 384)
+    counts = (1, 31, 32, 33, 47, 48, 49, 96, 97, 127, 128, 129, 255, 256, 257, 384)
+    assert sum(counts) <= ids.shape[0] and len(counts) < e
     start = 0
     for expert, count in enumerate(counts):
         ids[start : start + count, 0] = ((rank + 1) % 8) * e + expert
@@ -793,10 +823,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
         assert bwd[6] and bwd[8] == split
         # Verify the kernel actually selected the expected bulk and early-release paths.
         assert bwd[9] == (accumulate and qwen48 and not split)
-        bulk = (1 if qwen48 else 3) if accumulate and split else 0
+        bulk = (1 if qwen48 else 2 if kimi56 else 3) if accumulate and split else 0
         if mask is not None:
             bulk = mask
-        assert bwd[10:] == (bulk, accumulate and qwen48)
+        assert bwd[10:] == (bulk, accumulate and (qwen48 or kimi56))
         result = []
         for group in (a, b):
             grads = [w.main_grad if accumulate else w.grad for w in group]
@@ -809,6 +839,18 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     trimmed = run(True)
     for got, expected in zip(trimmed, full, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    if h == 3584 and not accumulate:
+        # Exercise K3's linear tile traversal. dW2 has identical inputs.
+        # dW1 consumes the activation gradient, which now also uses K48.
+        del trimmed
+        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+        linear = run(True)
+        for index, (got, expected) in enumerate(zip(linear, full, strict=True)):
+            if index >= len(counts):
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
+            else:
+                denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
+                assert torch.linalg.vector_norm(got.float() - expected.float()) <= 0.01 * denom
     if e == 96 and accumulate:
         del trimmed, got
         for mask in (1, 2):
@@ -817,6 +859,34 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
             for got, expected in zip(isolated, full, strict=True):
                 torch.testing.assert_close(got, expected, rtol=0, atol=0)
             del isolated, got
+
+
+def test_v900_all_k48_rtc_key(monkeypatch):
+    """All six NN projections can use K48 without dropping the separate dX launch."""
+    from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
+
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "0")
+    rtc._kernel.cache_clear()
+    try:
+        with patch.object(rtc, "_module") as module, patch.object(
+            rtc.cu, "cuModuleGetFunction", return_value=(0, 1)
+        ):
+            def source(phase, nn, joint, enable):
+                monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", str(int(enable)))
+                rtc._kernel(0, "nvte_mega_moe_" + phase, 0, False, True, joint, nn)
+                return module.call_args.args[-1].decode()
+
+            legacy = source("bwd", True, True, False)
+            assert "NVTE_MOE_DX_ONLY 0" in legacy and "NVTE_MOE_WGRAD_K48 0" in legacy
+            both = source("bwd", True, True, True)
+            assert "NVTE_MOE_DX_ONLY 1" in both and "NVTE_MOE_WGRAD_K48 1" in both
+            assert "NVTE_MOE_ALL_K48 1" in both
+            assert "NVTE_GG_FWD_DX_K48 1" in source("fwd", True, False, True)
+            other = source("bwd", False, False, True)
+            assert "NVTE_MOE_ALL_K48 0" in other and "NVTE_MOE_WGRAD_K48 0" in other
+    finally:
+        rtc._kernel.cache_clear()
 
 
 @pytest.mark.parametrize("hidden,top", [(3584, 16), (8192, 10), (5120, 6)])

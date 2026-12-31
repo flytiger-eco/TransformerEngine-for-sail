@@ -31,9 +31,13 @@ using PG = Gemm<false, true, 2, false, 256, 128, 4, false, true>;
 #ifndef NVTE_MOE_SPLIT_BACKWARD
 #define NVTE_MOE_SPLIT_BACKWARD 0
 #endif
+#ifndef NVTE_MOE_ALL_K48
+#define NVTE_MOE_ALL_K48 0
+#endif
+// The dX suffix schedule is independent of dH's instruction width.
 template <bool Scatter>
 using ProjectionGemm = Gemm<false, true, 2, false, 256, 128, 4, false, true,
-                            NVTE_GG_FWD_DX_K48 && (!NVTE_MOE_DX_ONLY || Scatter)>;
+                            NVTE_GG_FWD_DX_K48 && (NVTE_MOE_ALL_K48 || !NVTE_MOE_DX_ONLY || Scatter)>;
 // NN keeps independent K32 scales
 // but reads the projection weights in [expert, K, N] order.
 struct alignas(64) Maps {
@@ -479,9 +483,9 @@ __device__ __forceinline__ void project(const Args& a, const Maps& maps, char* s
 // the activation gradient. dW1 consumes dZ and runs after dX.
 // Each K128 panel owns its scales, including a single valid panel in
 // the final pair. Mixed K changes only the instructions within a panel.
-// Qwen and DeepSeek can use mixed K for FP32 dW2 on the combined
-// dX-only path. Keep short reductions and K3 on K32 for FP32 dW2.
-constexpr bool mixed_dw2 = !NVTE_MOE_ACCUMULATE ||
+// The independent dW switch keeps FP32 dW2 on K32 for short reductions
+// and K3. The all-projection mode also covers those reductions.
+constexpr bool mixed_dw2 = NVTE_MOE_ALL_K48 || !NVTE_MOE_ACCUMULATE ||
                            (NVTE_MOE_DX_ONLY && !NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_KIMI);
 template <bool Second>
 using WeightGemm = Gemm<false, true, 2, NVTE_MOE_ACCUMULATE, 256, 128, 4, false, true,
@@ -507,10 +511,11 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
     constexpr int cols = N / 128;
     const int id = j % panels;
     int m, n;
-    // Neighboring CTAs reuse B without reordering the K reduction.
-    // On K3, keep long dW2 reductions in their original column order.
+    // K3's all-K48 schedule keeps consecutive N panels on the same
+    // A tile. Preserve the paired B-reuse order for the original path.
     constexpr bool pair_rows = (Second && moe_schedule::qwen_dx) ||
-                               (NVTE_MOE_KIMI && !NVTE_MOE_ACCUMULATE && (!Second || split));
+                               (NVTE_MOE_KIMI && !NVTE_MOE_ALL_K48 && !NVTE_MOE_ACCUMULATE &&
+                                (!Second || split));
     if constexpr (pair_rows) {
       static_assert(M % 512 == 0);
       m = (id / (2 * cols) * 2 + id % 2) * 256;
@@ -595,7 +600,10 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
         }
       }
     } else {
-      WG::template dual_consumer<3, false, true, true, trim, Second>(e, m, n, smem, cursor);
+      // These short BF16 reductions always write complete tiles with beta zero.
+      constexpr bool direct = split && NVTE_MOE_WGRAD_K48 && !NVTE_MOE_ACCUMULATE;
+      constexpr int mode = direct ? WG::RegisterStore : 3;
+      WG::template dual_consumer<mode, false, true, true, trim, Second>(e, m, n, smem, cursor);
     }
   }
 }

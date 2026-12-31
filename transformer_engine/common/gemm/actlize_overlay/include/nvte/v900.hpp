@@ -363,6 +363,55 @@ struct Gemm {
   // signed destination address per padded row instead of a contiguous tile.
   static constexpr int PeerMatrixStore = 15;
   static constexpr int LocalBulkStore = 16;
+  static constexpr int RegisterStore = 17;
+
+  // DeepGEMM's eight-lane BF16 epilogue for full 16x128 warp tiles.
+  // Transpose packed pairs in registers. Each group of eight lanes then
+  // writes a contiguous 128-byte row without a shared-memory round trip.
+  __device__ static __forceinline__ void store_bf16_8lane(
+      NativeExpert e, int m, int n, const float (&acc)[64]) {
+    static_assert(DualM && MX && !FP32 && !OutHalf && !AcrossN && BN == 128);
+    const int lane = threadIdx.x % 32;
+    auto exchange = [=](unsigned& lo, unsigned& hi, int bit) {
+      const unsigned word = __shfl_xor_sync(0xffffffff, (lane & bit) ? lo : hi, bit);
+      if (lane & bit) lo = word;
+      else hi = word;
+    };
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = m + half * 8 + lane / 8 * 2;
+      auto* dst = reinterpret_cast<Output*>(e.d) + int64_t(row) * e.n + n + lane % 8 * 8;
+#pragma unroll
+      for (int g = 0; g < 2; ++g) {
+        unsigned pairs[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int i = g * 32 + r * 16 + j * 4 + half * 2;
+            const auto v = __floats2bfloat162_rn(acc[i], acc[i + 1]);
+            pairs[r][j] = *reinterpret_cast<const unsigned*>(&v);
+          }
+          // Transpose four BF16 pairs within a quad, then exchange
+          // adjacent quads to separate the even and odd output rows.
+          exchange(pairs[r][0], pairs[r][1], 1);
+          exchange(pairs[r][2], pairs[r][3], 1);
+          exchange(pairs[r][0], pairs[r][2], 2);
+          exchange(pairs[r][1], pairs[r][3], 2);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) exchange(pairs[0][j], pairs[1][j], 4);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          asm volatile("ppu.st.global.wt.v4.u32 [%0], {%1,%2,%3,%4};"
+                       :
+                       : "l"(dst + g * 64 + r * e.n), "r"(pairs[r][0]), "r"(pairs[r][1]),
+                         "r"(pairs[r][2]), "r"(pairs[r][3])
+                       : "memory");
+        }
+      }
+    }
+  }
 
   // Each warp owns sixteen rows. Transpose the accumulator fragments in
   // 32-column strips so adjacent lanes can store a full vector apiece.
@@ -376,6 +425,10 @@ struct Gemm {
       // each row by one vector so neighboring rows hit different banks.
       const int warp = threadIdx.x / 32;
       const int row = m + warp * 16;
+      if constexpr (Mode == RegisterStore) {
+        store_bf16_8lane(e, row, n, acc[0]);
+        return;
+      }
       int64_t destinations = 0;
       if constexpr (Mode == PeerMatrixStore) {
         static_assert(MX && !AcrossN);

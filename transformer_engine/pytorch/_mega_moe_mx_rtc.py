@@ -102,14 +102,17 @@ def _module(device, header, source=None):
     return _checked(cu.cuModuleLoadData(_compile(header, source)))
 
 
-def _dx_only(name, enabled, mixed_k):
-    # The joint switch takes precedence. A separate choice keeps dH and
-    # both weight gradients on K32 while changing only the final dX dot.
+def _all_k48(nn):
+    return nn and os.getenv("NVTE_V900_MOE_ALL_K48") == "1"
+
+
+def _separate_dx(name, kimi, nn, mixed_k):
+    # Keep the dX suffix and the short-expert split when all six NN
+    # projections use K48. Otherwise preserve the legacy switch precedence.
     return (
-        enabled
+        (kimi or nn)
         and name.startswith("nvte_mega_moe_bwd")
-        and not mixed_k
-        and os.getenv("NVTE_V900_MOE_DX_K48") == "1"
+        and (_all_k48(nn) or (not mixed_k and os.getenv("NVTE_V900_MOE_DX_K48") == "1"))
     )
 
 
@@ -127,10 +130,13 @@ def _kernel(
     bulk_dw=0,
     release_dw=False,
 ):
+    all_k48 = _all_k48(nn) and name.startswith("nvte_mega_moe_")
     mixed_dw = (
-        nn and name.startswith("nvte_mega_moe_bwd") and os.getenv("NVTE_V900_MOE_DW_K48") == "1"
+        nn
+        and name.startswith("nvte_mega_moe_bwd")
+        and (all_k48 or os.getenv("NVTE_V900_MOE_DW_K48") == "1")
     )
-    dx_only = _dx_only(name, kimi or nn, mixed_k)
+    dx_only = _separate_dx(name, kimi, nn, mixed_k)
     return _kernel_for_mode(
         device,
         name,
@@ -146,6 +152,7 @@ def _kernel(
         mapped_dw1,
         bulk_dw,
         release_dw,
+        all_k48,
     )
 
 
@@ -165,10 +172,12 @@ def _kernel_for_mode(
     mapped_dw1=False,
     bulk_dw=0,
     release_dw=False,
+    all_k48=False,
 ):
     backward = name.startswith("nvte_mega_moe_bwd")
     source = (
-        f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k or dx_only)}\n"
+        f"#define NVTE_GG_FWD_DX_K48 {int(all_k48 or mixed_k or dx_only)}\n"
+        f"#define NVTE_MOE_ALL_K48 {int(all_k48)}\n"
         f"#define NVTE_MOE_DX_ONLY {int(dx_only)}\n"
         f"#define NVTE_MOE_WGRAD_K48 {int(mixed_dw)}\n"
         f"#define NVTE_MOE_SPLIT_BACKWARD {int(split)}\n"
@@ -383,7 +392,7 @@ def launch(
     split = (
         nn
         and backward
-        and _dx_only(name, True, mixed_k)
+        and _separate_dx(name, kimi, nn, mixed_k)
         and args.experts >= (56 if kimi else 48 if qwen else 24)
     )
 
@@ -410,7 +419,7 @@ def launch(
             raise ValueError("NN backward needs a peer barrier before dW1")
         suffix = "_wgrad" if backward else "_fc2"
         tail = resolve(suffix)
-        if _dx_only(name, kimi or nn, mixed_k):
+        if _separate_dx(name, kimi, nn, mixed_k):
             finish_dx = resolve("_dx")
     middle = (resolve("_dw2"), resolve("_dx_prefix")) if split else ()
     # The paired gate/up projection uses eight consumer warps, one TMA

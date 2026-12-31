@@ -360,6 +360,10 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   stage to preserve the paired scale layout across experts.
   The short EP8/16 dW2 kernel in the split schedule uses this
   optimization too. Its FP32 store selection stays independent of padding.
+  For split BF16 weight gradients with K48 enabled, the epilogue transposes
+  pairs in registers. Eight neighboring lanes write a contiguous 128-byte
+  segment directly to the gradient tensor. The FP32 accumulation path and
+  the combined schedule retain their original stores.
   Eligible MCore weights support in-place FP32 `main_grad` accumulation.
   The launcher validates the destination intervals separately for dW1
   and dW2 on every call. For disjoint, 512-byte aligned rows a warp can
@@ -406,6 +410,12 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   FP32 dW2 on the combined Qwen and DeepSeek EP32/64 paths. FP32 dW2
   keeps K32 on K3 and in the split schedule.
   It preserves K32 scaling and the original handling of partial panels.
+  To run all six NN GEMMs with the 48 + 48 + 32 sequence, set
+  `NVTE_V900_MOE_ALL_K48=1`. This optional switch overrides the individual
+  instruction settings for NN only. It keeps the separate dX suffix and
+  the split dH/dW2/dX prefix on short reductions, including when accumulating
+  FP32 gradients. K32 scale groups and weight packs are unchanged. Measure
+  the full step on the target workload before opting in.
   Enable the same options on all eight ranks.
 
 The old two-stage source quantizer, scale-transfer controls and separate
@@ -420,7 +430,9 @@ the B operand of all six GEMMs. Projection weights use an unswizzled map
 over the prepacked 128-byte rows. Qwen packs both dW inputs during
 columnwise quantization. For K3 and DeepSeek the dW input maps apply SW128
 to strided rows. Two consecutive CTAs work on adjacent 256-row tiles
-sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2. Qwen uses
+sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.
+With `NVTE_V900_MOE_ALL_K48=1`, K3 traverses consecutive N panels of a
+single 256-row A tile instead. Qwen uses
 that order for dW2 with both BF16 and FP32 gradients in dX-only mixed K
 mode. This preserves the reduction order within each output tile.
 The Python launcher and RTC header must agree on these maps.
