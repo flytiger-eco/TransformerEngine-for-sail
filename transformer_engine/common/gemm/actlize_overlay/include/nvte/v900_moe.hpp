@@ -689,6 +689,25 @@ __device__ __forceinline__ void wgrad2_and_swiglu(const Args& a, const Maps& map
   constexpr int scratch = WeightGemm<true>::SharedStorageSize + 4 * 16 + 8 * 8 * 68 * sizeof(unsigned);
   static_assert(scratch + 3 * warp_bytes <= 231424);
   WeightGemm<true>::start_tma(smem);
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD && NVTE_MOE_ACCUMULATE && \
+    (NVTE_MOE_BULK_DW & 2)
+  // Assign the entire third warpgroup its smaller quota before it
+  // splits. Warp 8 fills the TMA ring and warps 9-11 drain the middle
+  // activation queue from private scratch. The enclosing kernel joins
+  // all roles before publishing the next stage.
+  constexpr int regs = H == 3584 ? 184 : (H == 8192 ? 200 : 192);
+  if (threadIdx.x >= 256) {
+    __ppu_setmaxnreg_dec(3 * 168 - 2 * regs);
+    if (threadIdx.x < 288) {
+      wgrad_tiles<true, true>(a, maps, smem);
+    } else {
+      moe_swiglu::backward(a, smem + scratch - 9 * warp_bytes);
+    }
+  } else {
+    __ppu_setmaxnreg_inc(regs);
+    wgrad_tiles<false, true>(a, maps, smem);
+  }
+#else
   if (threadIdx.x < 288) {
     wgrad_stage<true>(a, maps, smem);
     // Only these nine warps reuse the GEMM stages for their transpose.
@@ -699,6 +718,7 @@ __device__ __forceinline__ void wgrad2_and_swiglu(const Args& a, const Maps& map
     smem += scratch - 9 * warp_bytes;
   }
   moe_swiglu::backward(a, smem);
+#endif
 }
 #else
 template <int M, int N, bool Second>

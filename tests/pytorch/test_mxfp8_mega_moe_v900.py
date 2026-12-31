@@ -813,6 +813,8 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     p = torch.rand(ids.shape, device=device, requires_grad=True)
     cache = {}
 
+    saved_columns = []
+
     def run(separate_dx, mask=None):
         # The 24-expert Qwen case keeps dH, dW2 and the dX prefix fused.
         split = separate_dx and not qwen24
@@ -835,6 +837,17 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
             y = te.mxfp8_mega_moe(
                 x, ids, p, a, b, ep_group=dist.group.WORLD, weight_cache=cache, **opts
             )
+            if h == 3584:
+                # Compare the actual dW2 inputs. The pitch has 128 unused
+                # columns, and early routing can reserve extra rows.
+                route, _, _, _, _, _, _, col, sf, *_ = y.grad_fn.saved_tensors
+                rows = route.numel()
+                saved = (col[:, :rows], sf[: rows * i // 32])
+                if not saved_columns:
+                    saved_columns.extend(t.clone() for t in saved)
+                else:
+                    for got, expected in zip(saved, saved_columns, strict=True):
+                        torch.testing.assert_close(got, expected, rtol=0, atol=0)
             y.backward(dy)
         kernels = {c.args[1]: c.args for c in calls.call_args_list}
         assert kernels["nvte_mega_moe_fwd_sum"][0] == kernels["nvte_mega_moe_fwd"][0]
@@ -875,16 +888,20 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
     monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
     all_k48, actual_y = run(True)
-    if accumulate and not (qwen24 or qwen48 or kimi56):
-        # Disable each bulk update separately with identical upstream K48 rounding.
-        for mask in (1, 2):
+    if accumulate and not (qwen24 or qwen48):
+        # Only dW2 is eligible on K3 with 56 local experts. Hold K48 rounding
+        # fixed and check the activation work shared with dW2 as well.
+        ref_dx, ref_dp = x.grad, p.grad
+        for mask in ((0,) if kimi56 else (1, 2)):
             with patch.object(rtc, "_bulk_dw_mask", return_value=mask):
                 isolated, _ = run(True, mask)
+            torch.testing.assert_close(x.grad, ref_dx, rtol=0, atol=0)
+            torch.testing.assert_close(p.grad, ref_dp, rtol=0, atol=0)
             for got, expected in zip(all_k48, isolated, strict=True):
                 torch.testing.assert_close(got, expected, rtol=0, atol=0)
             del isolated, got
-    if h == 8192:
-        # Widening each store must preserve the slot and BF16 rounding.
+    if h in (3584, 8192):
+        # K3 row-pair transposition and Qwen wide stores preserve BF16 output slots.
         torch.testing.assert_close(actual_y, expected_y, rtol=0, atol=0)
     for index, (got, expected) in enumerate(zip(all_k48, full, strict=True)):
         dw2 = index >= len(counts)

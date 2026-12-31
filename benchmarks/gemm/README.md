@@ -362,6 +362,10 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   scale buffer occupies 3072 bytes of unused shared memory before the
   work counter. The four data stages and the total shared memory
   allocation stay unchanged.
+  In all-K48 mode K3 FC1 transposes two 16x32 activation tiles per
+  warp through the existing 1 KiB scratch area. It preserves the
+  strided columns and scale layout read by dW2. Standalone
+  DeepSeek dH allocates 192 registers per consumer and 120 per producer.
   Both dX launches use the same stream and the original tensor strides
   with separate work counters. In dX-only mixed K mode, each dX launch
   reserves a 4% dynamic tail on Qwen and DeepSeek. K3 uses 24% for the
@@ -403,8 +407,12 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   With whole-row dW1 or either whole-row K3 projection, the split
   dW1 kernel grants its two consumer groups 208 registers per thread
   and its producer group 88, except for all-K48 DeepSeek with early
-  release off, which uses 224 and 56. The dW2 kernel keeps the original split
-  to preserve overlap with the activation gradient. BF16 dW1 uses
+  release off, which uses 224 and 56.
+  In split all-K48 FP32 dW2 with bulk updates enabled, warp 8 issues
+  TMA loads and warps 9-11 process the middle activation queue. The
+  consumer/producer register quotas are 184/136 on K3, 192/120 on
+  DeepSeek and 200/104 on Qwen. BF16, combined launches and dW2
+  without bulk updates keep the original allocation. BF16 dW1 uses
   192 registers per consumer and 120 per producer for all three shapes.
   Both projections use this path for K3 with 112 or 14 local experts,
   Qwen with 96, 24 or 12, and DeepSeek with 48, 24, 12 or 6. K3 with 56 or

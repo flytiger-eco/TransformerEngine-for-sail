@@ -443,6 +443,12 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
     const float weights[4] = {p.x, p.y, p.z, p.w};
     // Keep the rounded BF16 values until both column halves are encoded.
     Byte scale = 0;
+    constexpr bool row_pairs = NVTE_MOE_ALL_K48 && H == 3584 && !NVTE_MOE_BACKWARD;
+    static_assert(!row_pairs || !moe_schedule::pack_saved);
+    // K3 streams two 16x32 halves through the same 1 KiB as a 32x16
+    // tile. All lanes write two vectors per pass. The XORs distribute
+    // adjacent sectors across banks without changing the column layout.
+    auto offset = [](int r, int v) { return (r ^ ((r >> 1) & 1)) * 4 + (v ^ (r >> 2)); };
     uint4 saved[4];
 #pragma unroll
     for (int k = 0; k < 4; k += 2) {
@@ -451,7 +457,11 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
         v[q] = activation(gate + U(y + i) * (2 * I) + x, weights[i]);
-        saved[i] = v[q];
+        if constexpr (row_pairs) {
+          panel[offset(lane / 4 * 2 + q, lane & 3)] = v[q];
+        } else {
+          saved[i] = v[q];
+        }
       }
       const auto data = quantize_pair(v[0], v[1]);
 #pragma unroll
@@ -460,17 +470,54 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
         *reinterpret_cast<uint2*>(row + panel_offset_a(y + i, x, args.rows)) = data.bytes[q];
         if ((lane & 3) == i) scale = data.exponents >> (q * 8);
       }
+      if constexpr (row_pairs) {
+        __syncwarp();
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const int r = (lane & 6) * 2 + (lane & 1) + ((lane & 8) >> 2);
+          const int c = p * 2 + lane / 16;
+          const unsigned ptr = static_cast<unsigned>(__cvta_generic_to_shared(panel + offset(r, c)));
+          auto& fragment = saved[k + p];
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                       : "=r"(fragment.x), "=r"(fragment.y), "=r"(fragment.z), "=r"(fragment.w)
+                       : "r"(ptr)
+                       : "memory");
+        }
+        __syncwarp();
+      }
     }
     sr[panel_scale_offset_a(y + (lane & 3), x0, I)] = scale;
+    if constexpr (row_pairs) {
+      // Gather rows 0,1,4,5 and 2,3,6,7 from the two passes. Reassemble
+      // the original eight-row vector before the K32 scale reduction.
+      Byte column_scale = 0;
 #pragma unroll
-    for (int phase = 0; phase < 4; phase += 2) {
-      if ((lane & 2) == phase) {
+      for (int p = 0; p < 2; ++p) {
+        const auto lo = saved[p], hi = saved[p + 2];
+        const auto a = make_uint4(lo.x, hi.x, lo.y, hi.y);
+        const auto b = make_uint4(lo.z, hi.z, lo.w, hi.w);
+        const auto data = quantize_pair(a, b);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) panel[(lane / 4 * 4 + i) * 2 + lane % 2] = saved[i];
+        for (int t = 0; t < 2; ++t) {
+          const int i = p * 2 + t;
+          const int c = x0 + i * 8 + lane / 4;
+          const U dst = c * column_stride(int(args.rows)) + y0 + (lane & 3) * 8;
+          *reinterpret_cast<uint2*>(col + dst) = data.bytes[t];
+          if ((lane & 3) == i) column_scale = data.exponents >> (t * 8);
+        }
       }
-      __syncwarp();
-      encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height, phase);
-      __syncwarp();
+      sc[scale_off_b(x0 + (lane & 3) * 8 + lane / 4, y0 - first, height)] = column_scale;
+    } else {
+#pragma unroll
+      for (int phase = 0; phase < 4; phase += 2) {
+        if ((lane & 2) == phase) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) panel[(lane / 4 * 4 + i) * 2 + lane % 2] = saved[i];
+        }
+        __syncwarp();
+        encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height, phase);
+        __syncwarp();
+      }
     }
 #else
     uint4 in[4];

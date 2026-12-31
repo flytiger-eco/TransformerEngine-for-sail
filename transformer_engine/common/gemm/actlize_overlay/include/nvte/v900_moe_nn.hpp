@@ -64,6 +64,17 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       __ppu_setmaxnreg_inc(regs);
     }
   }
+  // Only a standalone dH can keep the helper quota to the end of
+  // the kernel. The combined launch goes on to compute dW2 and dX.
+  if constexpr (Back && !Scatter && NVTE_MOE_SPLIT_BACKWARD && NVTE_MOE_ALL_K48 &&
+                H == 5120) {
+    constexpr int regs = 192;
+    if constexpr (Producer) {
+      __ppu_setmaxnreg_dec(3 * 168 - 2 * regs);
+    } else {
+      __ppu_setmaxnreg_inc(regs);
+    }
+  }
   constexpr bool redistribute = NVTE_MOE_DX_ONLY && Back && Scatter;
   static_assert(!Finish || redistribute);
   // The 288-thread suffix has no helper warps to donate registers.
