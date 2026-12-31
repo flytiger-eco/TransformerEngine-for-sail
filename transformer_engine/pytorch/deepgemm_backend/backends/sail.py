@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """DeepGEMM-for-sail (PPU fork, t-head/DeepGEMM-for-sail).
 
