@@ -216,6 +216,7 @@ struct QuantizedPair {
   uint2 bytes[2];
   unsigned exponents;
 };
+template <bool Adjacent = false>
 __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
   // max.bf16x2 ignores a lone NaN. Clear any all-NaN half before
   // comparing positive BF16 bit patterns as unsigned integers.
@@ -229,10 +230,19 @@ __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
     return mx(mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask)), 0u);
   };
   const unsigned x = reduce(a), y = reduce(b);
-  // Collapse even and odd lanes locally, then shuffle both groups together.
-  unsigned u = amax2((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
-  u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
-  u = amax2(u, __shfl_xor_sync(0xffffffff, u, 2));
+  unsigned u;
+  if constexpr (Adjacent) {
+    // Two adjacent lanes cover one K32 group. Replicate its maximum
+    // in both halves for the packed E8M0 conversion and BF16 multiply.
+    u = amax2(x, y);
+    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = amax2(u, __byte_perm(u, u, 0x1032));
+  } else {
+    // Four lanes cover two independent K32 groups.
+    u = amax2((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
+    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = amax2(u, __shfl_xor_sync(0xffffffff, u, 2));
+  }
   const unsigned e = scale_pair(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000));
   // Neither exponent exceeds 254 after maxNum and satfinite. Subtracting
   // both at once therefore cannot borrow from the high byte.
@@ -243,6 +253,7 @@ __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
     return make_uint2(convert_pair(v.x, f) | (convert_pair(v.y, f) << 16),
                       convert_pair(v.z, f) | (convert_pair(v.w, f) << 16));
   };
+  if constexpr (Adjacent) return {{quant(a, pair), quant(b, pair)}, e};
   return {{quant(a, __byte_perm(pair, pair, 0x1010)), quant(b, __byte_perm(pair, pair, 0x3232))},
           e};
 }

@@ -229,7 +229,8 @@ constexpr bool long_k3 = H == 3584 && NVTE_MOE_DX_ONLY && !NVTE_MOE_SPLIT_BACKWA
 constexpr int ds_bwd_batch = NVTE_MOE_ALL_K48 ? 15 : 18;
 constexpr int bwd_batch = H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? 20 : ds_bwd_batch);
 // A smaller first pull shortens the wait before DeepSeek's FC1 can start.
-constexpr int fwd_batch = H == 5120 ? 12 : (H == 8192 ? 20 : 33);
+constexpr int qwen_fwd_batch = NVTE_MOE_ALL_K48 ? 14 : 20;
+constexpr int fwd_batch = H == 5120 ? 12 : (H == 8192 ? qwen_fwd_batch : 33);
 constexpr int batch_panels = NVTE_MOE_BACKWARD ? bwd_batch : fwd_batch;
 // The pull CTAs join the first projection at its dynamic tail. With
 // 512 threads in FC1, K3 and DeepSeek benefit from more static work.
@@ -362,21 +363,46 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
       if (prev >= 0 && prev < 32) {
         const auto* current = tile + prev * pitch;
         const int out_row = y + prev;
-        const int first = int(moe_swiglu::panel_offset_a(out_row, x + lane * 8, int(a.rows)));
-        const int first_scale = moe_swiglu::panel_scale_offset_a(out_row, x + lane * 8, H);
+        constexpr bool wide = NVTE_MOE_ALL_K48 && (!NVTE_MOE_BACKWARD || H == 8192);
+        constexpr int width = wide ? 16 : 8;
+        const int first = int(moe_swiglu::panel_offset_a(out_row, x + lane * width, int(a.rows)));
+        const int first_scale = moe_swiglu::panel_scale_offset_a(out_row, x + lane * width, H);
+        // On Qwen, both lanes know the K32 scale. Each lane writes
+        // two of the four stripes after the data stores.
+        constexpr bool paired_scale = wide && H == 8192;
+        unsigned pending = 0;
 #pragma unroll 1
         for (int pair = 0; pair < stride / 512; ++pair) {
-          const auto* base = current + pair * 512 + lane * 8;
+          const auto* base = current + pair * 512 + lane * width;
           const uint4 left = *reinterpret_cast<const uint4*>(base);
-          const uint4 right = *reinterpret_cast<const uint4*>(base + 256);
-          const auto data = moe_swiglu::quantize_pair(left, right);
+          const uint4 right = *reinterpret_cast<const uint4*>(base + (wide ? 8 : 256));
+          const auto data = moe_swiglu::quantize_pair<wide>(left, right);
+          if constexpr (wide) {
+            // A 16-byte vector never crosses a SW128 permutation unit.
+            const int dst = first + pair * 512 * int(a.rows);
+            *reinterpret_cast<uint4*>(bytes + dst) =
+                make_uint4(data.bytes[0].x, data.bytes[0].y, data.bytes[1].x, data.bytes[1].y);
+            if constexpr (paired_scale) {
+              static_assert(!paired_scale || stride == 2048);
+              if (pair == (lane & 1)) pending = data.exponents & 0xffu;
+              if (pair == (lane & 1) + 2) pending |= data.exponents << 8;
+            } else if (!(lane & 1)) {
+              scales[first_scale + pair * 4096] = data.exponents;
+            }
+          } else {
 #pragma unroll
-          for (int q = 0; q < 2; ++q) {
-            const int index = pair * 2 + q;
-            const int dst = first + index * 256 * int(a.rows);
-            *reinterpret_cast<uint2*>(bytes + dst) = data.bytes[q];
-            if (!(lane & 3)) scales[first_scale + index * 2048] = data.exponents >> (8 * q);
+            for (int q = 0; q < 2; ++q) {
+              const int index = pair * 2 + q;
+              const int dst = first + index * 256 * int(a.rows);
+              *reinterpret_cast<uint2*>(bytes + dst) = data.bytes[q];
+              if (!(lane & 3)) scales[first_scale + index * 2048] = data.exponents >> (8 * q);
+            }
           }
+        }
+        if constexpr (paired_scale) {
+          auto* dst = scales + first_scale + (lane & 1) * 4096;
+          dst[0] = pending;
+          dst[8192] = pending >> 8;
         }
       }
 #endif

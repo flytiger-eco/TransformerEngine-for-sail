@@ -288,7 +288,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   to overlap subsequent pulls with FC1 in batches of 12 panels of 256 rows.
   Its FC2 producer follows the consumer ring across tiles because K=2304 uses
   18 stages. Qwen4-Max uses four 2048-column stripes and 20 panels per
-  batch. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
+  batch by default. With `NVTE_V900_MOE_ALL_K48=1` it uses 14 panels for X
+  and keeps 20 for dY. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
   Starting with the second batch, Qwen rotates the first task among those
   workers so the same CTAs do not always take the extra stripes.
   Only DeepSeek applies the hard clamp and its derivatives.
@@ -309,6 +310,10 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   dynamic work is 6% on K3 with at least 56 local experts, 12% on other
   K3 shapes, 8% on DeepSeek and 17% on Qwen. The static portion rounds
   down to whole waves of compute CTAs.
+  With `NVTE_V900_MOE_ALL_K48=1`, two neighboring lanes quantize each
+  group of 32 X values and each writes 16 adjacent bytes to the SW128
+  panel. Qwen splits the four scale stores between the two lanes for
+  both X and dY.
   Each column still has 32 elements per scale. The stream then launches
   the 384-thread `nvte_mega_moe_fwd_fc2` to write
   the original BF16 return slots. After the peer barrier each source
