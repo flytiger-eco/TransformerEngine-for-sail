@@ -27,6 +27,10 @@ class CommOverlapP2P;
 
 namespace transformer_engine::pytorch {
 
+std::tuple<at::Tensor, at::Tensor> mhc_projection_backward(
+    const at::Tensor &x, const at::Tensor &w, const at::Tensor &g, const at::Tensor &a,
+    const at::Tensor &residual, const at::Tensor &aggregate);
+
 /***************************************************************************************************
  * Router fusion
  **************************************************************************************************/
