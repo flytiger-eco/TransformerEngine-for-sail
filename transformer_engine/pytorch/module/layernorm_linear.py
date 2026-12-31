@@ -25,6 +25,8 @@ from .base import (
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
+    can_transpose_mxfp8,
+    quantize_gemm_input,
     TransformerEngineBaseModule,
     get_dummy_wgrad,
     _2X_ACC_FPROP,
@@ -152,6 +154,21 @@ class _LayerNormLinear(torch.autograd.Function):
             debug,
             is_fsdp2,
         ) = non_tensor_args
+        allow_transpose = (
+            fp8
+            and output_quantizer is None
+            and grad_input_quantizer is None
+            and can_transpose_mxfp8(
+                grad_output_quantizer,
+                bias is not None,
+                ub_overlap_ag_fprop
+                or ub_overlap_rs_fprop
+                or ub_overlap_ag_dgrad
+                or ub_overlap_rs_dgrad
+                or ub_bulk_dgrad
+                or ub_bulk_wgrad,
+            )
+        )
         if fp8:
             backward_override = FP8GlobalStateManager.get_fp8_recipe().backward_override
         else:
@@ -239,7 +256,8 @@ class _LayerNormLinear(torch.autograd.Function):
             and not custom  # TODO(negvet): and not FP8GlobalStateManager.get_fp8_recipe().custom()
         )
 
-        # Apply normalization
+        # Preserve fused normalization and its rounding. For its native MXFP8
+        # result the SS adapter transposes existing column bytes at Wgrad.
         nvtx_range_push(f"{nvtx_label}.norm")
         ln_out, mu, rsigma = apply_normalization(
             inputmat,
@@ -300,7 +318,9 @@ class _LayerNormLinear(torch.autograd.Function):
                     )
         else:
             if (fp8 or debug) and not with_quantized_norm:
-                ln_out = input_quantizer(ln_out)
+                ln_out = quantize_gemm_input(
+                    ln_out, input_quantizer, allow_transpose=allow_transpose
+                )
             ln_out_total = ln_out
         nvtx_range_pop(f"{nvtx_label}.gemm_input_cast_comm")
         # ------------------------------------------------------
@@ -335,6 +355,7 @@ class _LayerNormLinear(torch.autograd.Function):
             weightmat, new_weight_workspace = quantize_weight(
                 tensor=weight,
                 quantizer=weight_quantizer,
+                allow_transpose=allow_transpose,
                 workspace=weight_workspace,
                 update_workspace=update_ws,
                 skip_update_flag=skip_fp8_weight_update,
@@ -535,6 +556,7 @@ class _LayerNormLinear(torch.autograd.Function):
             ctx.grad_input_quantizer = grad_input_quantizer
             ctx.grad_weight_quantizer = grad_weight_quantizer
             ctx.grad_output_quantizer = grad_output_quantizer
+            ctx.allow_transpose = allow_transpose
             ctx.input_quantizer = input_quantizer
             ctx.owns_input = inputmat is not inp
             ctx.weight = weight
@@ -722,6 +744,7 @@ class _LayerNormLinear(torch.autograd.Function):
                 grad_outputs[0],
                 ctx.parallel_mode == "row",
                 ctx.grad_output_quantizer,
+                allow_transpose=ctx.allow_transpose,
             )
             nvtx_range_pop(f"{nvtx_label}.grad_output_preprocess")
 
@@ -967,14 +990,20 @@ class _LayerNormLinear(torch.autograd.Function):
                         ln_out_total.update_usage(columnwise_usage=True)
                     else:
                         ctx.input_quantizer.set_usage(rowwise=False, columnwise=True)
-                        ln_out_total = ctx.input_quantizer(ln_out_total)
+                        ln_out_total = quantize_gemm_input(
+                            ln_out_total, ctx.input_quantizer, allow_transpose=ctx.allow_transpose
+                        )
 
                 if ctx.fp8 or ctx.debug:
                     if isinstance(grad_output, QuantizedTensorStorage):
                         grad_output.update_usage(columnwise_usage=True)
                     else:
                         ctx.grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-                        grad_output = ctx.grad_output_quantizer(grad_output)
+                        grad_output = quantize_gemm_input(
+                            grad_output,
+                            ctx.grad_output_quantizer,
+                            allow_transpose=ctx.allow_transpose,
+                        )
 
                 # Figure out whether to use split accumulator
                 use_split_accumulator = _2X_ACC_WGRAD

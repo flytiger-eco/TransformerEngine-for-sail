@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional DeepGEMM backend for TransformerEngine dense GEMMs.
 
-Enabled per-process via ``NVTE_DEEPGEMM_BACKEND=1``. Any call that does not
-match the supported contract (dtype/layout/epilogue/arch) transparently falls
-back to the native TE path, so enabling the backend is always safe.
+Enabled per-process via ``NVTE_DEEPGEMM_BACKEND=1``. Unsupported calls normally
+fall back to native TE. V900 MXFP8 uses SS by default where supported.
+Strict mode and calls with private transposed buffers reject unsafe fallback.
 """
 
 from .dispatch import try_gemm

@@ -5,7 +5,7 @@
 Two distributions are supported behind the same interface:
 
 * ``upstream``: deepseek-ai/DeepGEMM (NVIDIA SM10x; BF16 + MXFP8 dense)
-* ``sail``: t-head/DeepGEMM-for-sail (PPU; BF16 dense NT)
+* ``sail``: DeepGEMM-for-sail (PPU BF16 NT and optional V900 MXFP8 NT)
 
 The fork is recognized by its ``acblaslt_gemm_nt`` binding. Set
 ``NVTE_DEEPGEMM_VENDOR`` to ``nvidia`` or ``ppu`` to skip auto-detection.

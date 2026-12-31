@@ -51,7 +51,8 @@ from ..cpp_extensions import (
     general_grouped_gemm,
     general_grouped_gemm_for_grouped_tensor,
 )
-from ..constants import GemmParallelModes, dist_group_type
+from ..constants import DType, GemmParallelModes, dist_group_type
+from ..deepgemm_backend import transpose as _ss
 from ..jit import no_torch_dynamo
 from ..cpu_offload import is_cpu_offload_enabled, mark_not_offload, start_offload
 from ..triton.grouped_dbias_dscales import compute_grouped_dbias
@@ -121,6 +122,7 @@ class _GroupedLinear(torch.autograd.Function):
         and be incompatible with CUDA Graphs.
 
         Supported Compute Capability (CC) and precisions:
+        * V900: DeepGEMM MXFP8 defaults to SS with BF16 activations in eager mode.
         * PPU (CC 8.9): packed BF16 weights with 16-byte aligned feature strides,
           outside graph capture.
         * Hopper (CC 9.0): BF16/FP16, FP8 per-tensor current scaling, and FP8
@@ -264,6 +266,33 @@ class _GroupedLinear(torch.autograd.Function):
             )
 
         update_ws = is_first_microbatch is None or is_first_microbatch
+        if (
+            columnwise_usage
+            and skip_fp8_weight_update is None
+            and activation_dtype == torch.bfloat16
+            and isinstance(weight_quantizers[0], MXFP8Quantizer)
+            and _ss.enabled(grouped=True)
+            and all(
+                type(w) in (torch.Tensor, torch.nn.Parameter) and w.dtype == torch.bfloat16
+                for w in weights
+            )
+            and all(q.dtype == DType.kFloat8E4M3 for q in weight_quantizers)
+        ):
+            if (
+                not update_ws
+                and weight_workspaces
+                and all(
+                    isinstance(ws, QuantizedTensorStorage)
+                    and getattr(ws, "_fp8_dtype", None) == DType.kFloat8E4M3
+                    and ws._columnwise_data is not None
+                    and ws._rowwise_data is not None
+                    for ws in weight_workspaces
+                )
+            ):
+                return weight_workspaces, new_workspaces
+            packed = _ss.batch_weights(weights, weight_quantizers, cache_weight)
+            return packed, packed if cache_weight else new_workspaces
+
         for idx, weight in enumerate(weights):
             weight_quantizer = weight_quantizers[idx]
             weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
@@ -337,6 +366,7 @@ class _GroupedLinear(torch.autograd.Function):
         skip_fp8_weight_update: Optional[torch.Tensor],
         weights: Tuple[torch.Tensor, ...],
         biases: Tuple[torch.Tensor, ...],
+        ss_rows: Optional[Tuple[int, ...]] = None,
         out: Optional[torch.Tensor] = None,
         dgrad_out: Optional[torch.Tensor] = None,
         grouped_weight: Optional[GroupedTensor] = None,
@@ -348,7 +378,10 @@ class _GroupedLinear(torch.autograd.Function):
         out_features = weights[0].size(0)
         weight_requires_grad = weights[0].requires_grad
 
-        split_sizes = m_splits.to(device=device)
+        if ss_rows is not None:
+            split_sizes = torch.tensor(ss_rows, device=device, dtype=torch.int64)
+        else:
+            split_sizes = m_splits.to(device=device)
         base_split_offsets = tex.splits_to_offsets(split_sizes, 1)
 
         inp_view = inp.reshape(-1, in_features)
@@ -360,7 +393,12 @@ class _GroupedLinear(torch.autograd.Function):
                 columnwise=is_grad_enabled and weight_requires_grad,
             )
             input_quantizer.optimize_for_gemm = True
-            grouped_x = tex.group_quantize(x, input_quantizer, num_gemms, split_sizes)
+            if ss_rows is not None:
+                grouped_x = _ss.grouped_cast(
+                    x, input_quantizer, split_sizes, base_split_offsets, ss_rows
+                )
+            else:
+                grouped_x = tex.group_quantize(x, input_quantizer, num_gemms, split_sizes)
         else:
             grouped_x = _GroupedLinear._make_grouped_tensor(
                 x,
@@ -407,6 +445,9 @@ class _GroupedLinear(torch.autograd.Function):
             last_dim=out_features,
             dtype=activation_dtype,
         )
+
+        if ss_rows is not None:
+            grouped_out.tensor_shapes = [(r, out_features) for r in ss_rows]
 
         grouped_bias = None
         if use_bias:
@@ -455,6 +496,7 @@ class _GroupedLinear(torch.autograd.Function):
             ctx.save_for_backward(*tensors_to_save)
             ctx.tensor_objects = tensor_objects
 
+            ctx.ss_rows = ss_rows
             ctx.use_grouped_tensor_path = True
             ctx.weight_quantizers = weight_quantizers
             ctx.weights_shape_0 = out_features
@@ -604,7 +646,7 @@ class _GroupedLinear(torch.autograd.Function):
                 f"weight tensor (shape={tuple(weights[0].size())})"
             )
 
-        if _GroupedLinear._is_grouped_tensor_path_supported(
+        use_grouped = _GroupedLinear._is_grouped_tensor_path_supported(
             fp8=fp8,
             fp8_calibration=fp8_calibration,
             debug=debug,
@@ -617,11 +659,50 @@ class _GroupedLinear(torch.autograd.Function):
             aligned_packed_weights=(
                 grouped_weight is not None and in_features % 8 == 0 and weights[0].size(-2) % 8 == 0
             ),
-        ):
+        )
+        ss_rows = None
+        if fp8 and isinstance(input_quantizers[0], MXFP8Quantizer) and _ss.enabled(grouped=True):
+            # Decide before allocating private buffers. The legacy path can
+            # still serve configurations outside the SS training contract.
+            if not use_grouped:
+                _ss.unavailable("the DeepGEMM grouped-tensor path")
+            elif (
+                use_bias
+                or input_quantizers[0].dtype != DType.kFloat8E4M3
+                or (
+                    is_grad_enabled
+                    and any(
+                        q is not None and q.dtype != DType.kFloat8E4M3
+                        for q in grad_output_quantizers
+                    )
+                )
+            ):
+                use_grouped = _ss.unavailable("bias-free MXFP8 E4M3")
+            elif skip_fp8_weight_update is not None:
+                use_grouped = _ss.unavailable("host-controlled weight updates")
+            elif (
+                is_grad_enabled
+                and weight_requires_grad
+                and (
+                    not fuse_wgrad_accumulation
+                    or not _ss.valid_main_grads(
+                        (grouped_weight,) if grouped_weight is not None else weights
+                    )
+                )
+            ):
+                use_grouped = _ss.unavailable("FP32 main gradients for grouped Wgrad")
+            else:
+                # K grouping needs host lengths. Freeze one vector even if the
+                # caller reuses the device routing buffer before backward.
+                ss_rows = tuple(m_splits.tolist())
+                if not _ss.valid_splits(ss_rows):
+                    use_grouped = _ss.unavailable("nonempty, 128-aligned expert splits")
+        if use_grouped:
             return _GroupedLinear._forward_grouped_tensor(
                 ctx,
                 inp=inp,
                 m_splits=m_splits,
+                ss_rows=ss_rows,
                 use_bias=use_bias,
                 is_first_microbatch=is_first_microbatch,
                 fp8=fp8,
@@ -645,7 +726,7 @@ class _GroupedLinear(torch.autograd.Function):
             )
 
         # Convert splits to list of ints for compatibility with split functions
-        m_splits = m_splits.tolist()
+        m_splits = list(ss_rows) if ss_rows is not None else m_splits.tolist()
 
         inp_view = inp.reshape(-1, in_features)
         use_flat_input = False
@@ -903,7 +984,13 @@ class _GroupedLinear(torch.autograd.Function):
             fuse_bgrad = isinstance(grad_output_quantizer, MXFP8Quantizer) or (
                 isinstance(grad_output_quantizer, Float8BlockQuantizer) and ctx.requires_dgrad
             )
-            if ctx.use_bias and fuse_bgrad:
+            if ctx.ss_rows is not None:
+                if grad_output_quantizer.dtype != DType.kFloat8E4M3:
+                    raise ValueError("V900 SS requires E4M3 output gradients")
+                grouped_dy = _ss.grouped_cast(
+                    dy_2d, grad_output_quantizer, split_sizes, base_split_offsets, ctx.ss_rows
+                )
+            elif ctx.use_bias and fuse_bgrad:
                 grouped_dy, dbias_packed = tex.bgrad_group_quantize(
                     dy_2d,
                     grad_output_quantizer,
@@ -958,6 +1045,8 @@ class _GroupedLinear(torch.autograd.Function):
                 last_dim=ctx.weights_shape_1,
                 dtype=ctx.activation_dtype,
             )
+            if ctx.ss_rows is not None:
+                grouped_dgrad.tensor_shapes = [(r, ctx.weights_shape_1) for r in ctx.ss_rows]
             general_grouped_gemm_for_grouped_tensor(
                 weights[0] if ctx.packed_weight_for_dgrad else weights,
                 grouped_dy,
@@ -997,7 +1086,17 @@ class _GroupedLinear(torch.autograd.Function):
                 else False
             )
 
+            delayed = ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute()
+
             def grouped_gemm_wgrad(inputmats, grad_output_mats, grad_weights):
+                if delayed and getattr(inputmats, "_global_mxfp8_transpose", False):
+                    # Delayed Wgrad may run on a different stream. Its caller
+                    # orders execution, the allocator must also see these reads.
+                    stream = torch.cuda.current_stream(inputmats.columnwise_data.device)
+                    for operand in (inputmats, grad_output_mats):
+                        operand.columnwise_data.record_stream(stream)
+                        operand.columnwise_scale_inv.record_stream(stream)
+                        operand.first_dims.record_stream(stream)
                 general_grouped_gemm_for_grouped_tensor(
                     inputmats,
                     grad_output_mats,
@@ -1008,7 +1107,7 @@ class _GroupedLinear(torch.autograd.Function):
                 )
                 return None, [None] * N, None
 
-            if ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute():
+            if delayed:
                 ctx.wgrad_store.put([grouped_x, grouped_dy, wgrad_list], grouped_gemm_wgrad)
             else:
                 grouped_gemm_wgrad(grouped_x, grouped_dy, wgrad_list)

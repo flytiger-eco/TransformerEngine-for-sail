@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Environment switches for the DeepGEMM backend.
 
-All switches default to off except the per-dtype gates, which only take effect
-when ``NVTE_DEEPGEMM_BACKEND`` is enabled.
+DeepGEMM is opt-in. Its dtype and grouped gates default to enabled, with
+automatic SS selection for supported V900 MXFP8 calls.
 """
 
 import os
@@ -60,3 +60,11 @@ def vendor() -> str:
 def prepacked_scales() -> str:
     """Whether MXFP8 scales are pre-packed for DeepGEMM (``auto`` detects the PPU build)."""
     return os.getenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "auto").strip().lower()
+
+
+def transpose_ss(*, explicit: bool = False) -> bool:
+    """Prefer SS by default. Only an explicit request requires SS support."""
+    if not enabled() or not mxfp8_enabled():
+        return False
+    mode = os.getenv("NVTE_DEEPGEMM_TRANSPOSE_SS", "auto")
+    return mode in _TRUE or (mode == "auto" and not explicit)

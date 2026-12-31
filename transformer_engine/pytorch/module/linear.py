@@ -25,6 +25,8 @@ from .base import (
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
+    can_transpose_mxfp8,
+    quantize_gemm_input,
     TransformerEngineBaseModule,
     _2X_ACC_FPROP,
     _2X_ACC_DGRAD,
@@ -281,6 +283,21 @@ def _linear_forward_impl(
     ub_overlap_rs_fprop = args.ub_overlap_rs_fprop
     ub_overlap_ag_fprop = args.ub_overlap_ag_fprop
     ub_name = args.ub_name
+    allow_transpose = (
+        fp8
+        and output_quantizer is None
+        and args.grad_input_quantizer is None
+        and can_transpose_mxfp8(
+            args.grad_output_quantizer,
+            bias is not None,
+            ub_overlap_ag_fprop
+            or ub_overlap_rs_fprop
+            or args.ub_overlap_ag_dgrad
+            or args.ub_overlap_rs_dgrad
+            or args.ub_bulk_dgrad
+            or args.ub_bulk_wgrad,
+        )
+    )
     fsdp_group = args.fsdp_group
     symmetric_ar_type = args.symmetric_ar_type
     save_original_input = args.save_original_input
@@ -397,7 +414,9 @@ def _linear_forward_impl(
                         and backward_override is None
                     ),
                 )
-                inputmat = input_quantizer(inputmat)
+                inputmat = quantize_gemm_input(
+                    inputmat, input_quantizer, allow_transpose=allow_transpose
+                )
                 own_quantized_input = True
         else:
             inputmat = cast_if_needed(inp, activation_dtype)  # Cast for AMP
@@ -436,6 +455,7 @@ def _linear_forward_impl(
         weightmat, new_weight_workspace = quantize_weight(
             tensor=weight,
             quantizer=weight_quantizer,
+            allow_transpose=allow_transpose,
             workspace=args.weight_workspace,
             update_workspace=update_ws,
             skip_update_flag=args.skip_fp8_weight_update,
@@ -758,6 +778,18 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
     grad_input_quantizer = args.grad_input_quantizer
     grad_weight_quantizer = args.grad_weight_quantizer
     grad_output_quantizer = args.grad_output_quantizer
+    allow_transpose = (
+        args.fp8
+        and grad_input_quantizer is None
+        and can_transpose_mxfp8(
+            grad_output_quantizer,
+            args.use_bias,
+            args.ub_overlap_ag
+            or args.ub_overlap_rs_dgrad
+            or args.ub_bulk_dgrad
+            or args.ub_bulk_wgrad,
+        )
+    )
 
     # Amax reduction groups (sequence parallel): input for column-parallel, grad output for row-parallel
     set_quantizer_amax_reduction_group(
@@ -888,6 +920,7 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
             grad_output,
             bwd_args.parallel_mode == "row",
             grad_output_quantizer,
+            allow_transpose=allow_transpose,
         )
         nvtx_range_pop(f"{nvtx_label}.grad_output_preprocess")
 
@@ -922,7 +955,9 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                         )
                     else:
                         quantizer.set_usage(rowwise=False, columnwise=True)
-                    inputmat = quantizer(inputmat)
+                    inputmat = quantize_gemm_input(
+                        inputmat, quantizer, allow_transpose=allow_transpose
+                    )
             else:
                 if isinstance(inputmat, QuantizedTensorStorage):
                     inputmat = inputmat.dequantize(dtype=bwd_args.activation_dtype)
@@ -1118,7 +1153,9 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                     inputmat_total.update_usage(columnwise_usage=True)
                 else:
                     input_quantizer.set_usage(rowwise=False, columnwise=True)
-                    inputmat_total = input_quantizer(inputmat_total)
+                    inputmat_total = quantize_gemm_input(
+                        inputmat_total, input_quantizer, allow_transpose=allow_transpose
+                    )
 
             # Prepare grad output tensor
             # Note: Synchronize tensor-parallel communication and
@@ -1160,7 +1197,9 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                     grad_output.update_usage(columnwise_usage=True)
                 else:
                     grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-                    grad_output = grad_output_quantizer(grad_output)
+                    grad_output = quantize_gemm_input(
+                        grad_output, grad_output_quantizer, allow_transpose=allow_transpose
+                    )
 
             # Figure out whether to use split accumulator
             use_split_accumulator = bwd_args.wgrad_use_split_accumulator

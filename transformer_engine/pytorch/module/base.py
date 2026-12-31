@@ -45,7 +45,8 @@ from ..distributed import (
     in_fp8_activation_recompute_phase,
     _fsdp_gather_tensors,
 )
-from ..constants import dist_group_type
+from ..constants import DType, dist_group_type
+from ..deepgemm_backend import transpose as _ss
 from ..cpp_extensions.gemm import _NUM_MAX_UB_STREAMS
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 from ..tensor.float8_tensor import Float8Quantizer, Float8CurrentScalingQuantizer
@@ -757,6 +758,37 @@ def _is_weight_workspace_valid(
     return True
 
 
+def can_transpose_mxfp8(grad_output_quantizer, use_bias, uses_ub):
+    """Avoid private column buffers if backward uses E5M2 or a fused epilogue."""
+    return (
+        not use_bias
+        and not uses_ub
+        and (
+            grad_output_quantizer is None
+            or (
+                isinstance(grad_output_quantizer, MXFP8Quantizer)
+                and grad_output_quantizer.dtype == DType.kFloat8E4M3
+            )
+        )
+    )
+
+
+def quantize_gemm_input(tensor, quantizer, *, allow_transpose):
+    """Use dual cast only for private MXFP8 inputs that need a column copy."""
+    if (
+        allow_transpose
+        and isinstance(quantizer, MXFP8Quantizer)
+        and quantizer.dtype == DType.kFloat8E4M3
+        and quantizer.columnwise_usage
+        and quantizer.internal
+        and type(tensor) is torch.Tensor
+        and tensor.dtype == torch.bfloat16
+        and _ss.enabled()
+    ):
+        return _ss.quantize(tensor, quantizer)
+    return quantizer(tensor)
+
+
 def quantize_weight(
     *,
     tensor: Optional[torch.Tensor] = None,
@@ -767,6 +799,7 @@ def quantize_weight(
     fsdp_group: Optional["dist_group_type"] = None,
     workspace_dtype: Optional[torch.dtype] = None,
     cache: bool = False,
+    allow_transpose: bool = False,
 ) -> Tuple[QuantizedTensorStorage, Optional[QuantizedTensorStorage]]:
     """Quantize a weight tensor, optionally reusing a cached workspace.
 
@@ -790,6 +823,8 @@ def quantize_weight(
     cache: bool, default = False
         If ``True`` and a new workspace is created, it will be returned
         as the second element so the caller can store it.
+    allow_transpose: bool, default = False
+        Whether the caller can consume a private K-major MXFP8 workspace.
 
     Returns
     -------
@@ -815,6 +850,29 @@ def quantize_weight(
     # Validate workspace
     if workspace is not None and quantizer is not None:
         if not _is_weight_workspace_valid(workspace, quantizer):
+            workspace = None
+
+    if (
+        allow_transpose
+        and isinstance(quantizer, MXFP8Quantizer)
+        and quantizer.dtype == DType.kFloat8E4M3
+        and quantizer.columnwise_usage
+        and type(tensor) in (torch.Tensor, torch.nn.Parameter)
+        and tensor.dtype == workspace_dtype == torch.bfloat16
+        and fsdp_group is None
+        and _ss.enabled()
+        and (skip_update_flag is None or _ss.unavailable("host-controlled weight updates"))
+    ):
+        if workspace is not None and not update_workspace:
+            return workspace, None
+        # Replace, never update a strided column buffer with a native cast.
+        out = _ss.quantize(tensor, quantizer, cache=cache)
+        return out, out if cache else None
+
+    if isinstance(workspace, MXFP8TensorStorage) and workspace._columnwise_data is not None:
+        if not workspace._columnwise_data.is_contiguous():
+            if skip_update_flag is not None:
+                raise ValueError("Cannot update a transposed workspace with a device flag")
             workspace = None
 
     # FSDP gather on cached workspace
@@ -1624,6 +1682,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         grad_output: torch.Tensor,
         row_parallel_mode: bool,
         quantizer: Optional[Quantizer],
+        *,
+        allow_transpose: bool = False,
     ) -> Tuple[Union[torch.Tensor, None], ...]:
         """Utility function for backward.
         Returns tuple in order (all optional/None based on training precion/recipe):
@@ -1715,7 +1775,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 else:
                     grad_bias, grad_output = tex.bgrad_quantize(grad_output, quantizer)
         if not isinstance(grad_output, QuantizedTensorStorage):
-            grad_output = quantizer(grad_output)
+            grad_output = quantize_gemm_input(
+                grad_output, quantizer, allow_transpose=allow_transpose
+            )
         return grad_output, grad_bias
 
     def register_parameter(self, name, param, **kwargs):

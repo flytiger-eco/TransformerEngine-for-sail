@@ -40,7 +40,7 @@ import os
 
 import torch
 
-from . import env
+from . import env, transpose
 from .availability import backend
 from .scale_layout import (
     MXFP8_BLOCK,
@@ -92,17 +92,26 @@ def _is_mxfp8(x) -> bool:
     return hasattr(x, "_rowwise_data") and hasattr(x, "_rowwise_scale_inv")
 
 
+def _e4m3(x):
+    from ..tensor.mxfp8_tensor import MXFP8TensorStorage
+    from ..constants import DType
+
+    return isinstance(x, MXFP8TensorStorage) and x._fp8_dtype == DType.kFloat8E4M3
+
+
 def _shape(x):
     shape = getattr(x, "shape", None)
     if shape is None and _is_mxfp8(x):
-        shape = x._rowwise_data.shape
+        data = x._rowwise_data if x._rowwise_data is not None else x._columnwise_data
+        shape = data.shape if data is not None else None
     return tuple(shape) if shape is not None else None
 
 
 def _device(x):
     device = getattr(x, "device", None)
     if device is None and _is_mxfp8(x):
-        device = x._rowwise_data.device
+        data = x._rowwise_data if x._rowwise_data is not None else x._columnwise_data
+        device = data.device if data is not None else None
     return device
 
 
@@ -130,7 +139,7 @@ def _mxfp8_swizzled(x) -> bool:
     return False
 
 
-def _mxfp8_operand(x, usage: str, prepack: bool = False):
+def _mxfp8_operand(x, usage: str, prepack: bool = False, *, k_major=False):
     """Return DeepGEMM ``(data, packed_scale)`` for an MXFP8 storage operand.
 
     ``rowwise`` serves the tensor as-is (``[rows, cols]``); ``columnwise``
@@ -168,6 +177,16 @@ def _mxfp8_operand(x, usage: str, prepack: bool = False):
         scale_inv = x._columnwise_scale_inv
         if data is None or scale_inv is None:
             raise ValueError("missing MXFP8 columnwise data or scales")
+        if k_major:
+            # Native MXFP8 parameters are in logical order (including after
+            # optimizer writes). Transpose those bytes once, without requantizing.
+            # Dual-cast workspaces already have these physical strides.
+            if not prepack or data.dtype != torch.uint8:
+                raise ValueError("Expected prepacked MXFP8 columnwise data")
+            scale = dense_columnwise_prepacked(scale_inv, rows, cols, swizzled)
+            if scale is None:
+                raise ValueError("Invalid MXFP8 columnwise scale panels")
+            return data.view(rows, cols).t().contiguous().view(_MXFP8_DTYPE), scale
         if data.dtype != torch.uint8 or not data.is_contiguous():
             raise ValueError("MXFP8 columnwise data must be contiguous uint8")
         data_2d = _flat2d(data, tuple(data.shape)).view(_MXFP8_DTYPE)
@@ -348,8 +367,13 @@ def try_gemm(
             usage_a = "rowwise" if transa else "columnwise"
             usage_b = "columnwise" if transb else "rowwise"
             prepack = bool(getattr(bk, "prepacked_te_scales", lambda: False)())
-            a_data, a_scale = _mxfp8_operand(B, usage_b, prepack)
-            b_data, b_scale = _mxfp8_operand(A, usage_a, prepack)
+            k_major = bk.name == "sail" and transpose.enabled()
+            if bk.name == "sail" and not k_major:
+                return _reject("V900 MXFP8 SS unavailable", sig)
+            if k_major and not all(_e4m3(t) for t in (A, B)):
+                return _reject("V900 SS requires MXFP8 E4M3", sig)
+            a_data, a_scale = _mxfp8_operand(B, usage_b, prepack, k_major=k_major)
+            b_data, b_scale = _mxfp8_operand(A, usage_a, prepack, k_major=k_major)
             bk.gemm(
                 op=op,
                 dtype=dtype_name,
@@ -359,6 +383,8 @@ def try_gemm(
                 accumulate=accumulate,
             )
     except Exception as exc:  # fall back on any shape/layout/kernel mismatch
+        if is_mxfp8 and bk.name == "sail" and env.transpose_ss():
+            raise
         return _reject(f"{type(exc).__name__}: {exc}", sig)
 
     STATS[dtype_name] += 1
