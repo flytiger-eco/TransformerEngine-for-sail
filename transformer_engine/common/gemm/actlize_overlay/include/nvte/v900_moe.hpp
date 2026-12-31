@@ -260,7 +260,9 @@ __device__ __forceinline__ int static_tiles(int count, int compute, int tail_pct
 // Share only whole panels with dH and dX. On Qwen, move more of the
 // activation backward pass off the dW2 critical path when dX is split.
 constexpr bool qwen_dx = H == 8192 && NVTE_MOE_DX_ONLY;
-constexpr int prefix_percent = qwen_dx ? 32 : 25;
+// With the 15-panel DeepSeek pull, let dW2 take four more percent
+// of the activation tiles to keep the dH helpers off the critical path.
+constexpr int prefix_percent = qwen_dx ? 32 : (NVTE_MOE_ALL_K48 && H == 5120 ? 21 : 25);
 constexpr int suffix_percent = qwen_dx ? 47 : 39;
 static_assert(prefix_percent + suffix_percent <= 100);
 

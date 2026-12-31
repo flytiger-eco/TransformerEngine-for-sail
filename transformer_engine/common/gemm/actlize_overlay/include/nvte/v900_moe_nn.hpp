@@ -80,10 +80,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   constexpr int group = paired ? 2 : 1;
   constexpr int cols = N / (group * 128);
   constexpr int epilogue = PG::SharedStorageSize + 4 * 16;
+  constexpr bool prefetch = NVTE_MOE_ALL_K48 && Back && !Scatter && H == 8192;
   constexpr int ticket_offset = 230400;
+  constexpr int extra_pair = prefetch ? ticket_offset - 2 * PG::ScaleBytes : 0;
   constexpr int activation = epilogue + 8 * moe_swiglu::ForwardWarpBytes;
   static_assert(activation + 7 * moe_swiglu::HalfPanelBytes <= ticket_offset);
   static_assert(ticket_offset + sizeof(int) <= 231424);
+  static_assert(!prefetch || activation + 3 * 32 * 32 * sizeof(B) <= extra_pair);
+  static_assert(!prefetch || (steps % 2 == 0 && extra_pair % 128 == 0));
   auto* next = reinterpret_cast<int*>(smem + ticket_offset);
   // Pull workers join the shared tail after publishing the last batch.
   // The remaining CTAs stride over a static prefix. grid_sync already
@@ -226,7 +230,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             if (cursor >= 4) empty[s].wait(((cursor / 4) & 1) ^ 1);
             char* stage = smem + s * PG::StageBytes;
             auto* bar = reinterpret_cast<uint64_t*>(full + s);
-            full[s].arrive_and_expect_tx(PG::StageBytes + (q % 2 ? 0 : 3072));
+            // On odd Qwen dH steps, load the next scale pair one step
+            // early. The wait for t-4 protects the slot used at t-5 and
+            // t-4. Consumers wait on full[t] before using the pair at t+1.
+            // Prime each tile at q=0 and never fetch past its last step.
+            const int ahead = prefetch && (q & 1);
+            const int p = q + ahead;
+            const bool load_scales = prefetch ? (q == 0 || (ahead && p < steps)) : q % 2 == 0;
+            full[s].arrive_and_expect_tx(PG::StageBytes + (load_scales ? 3072 : 0));
             // The pack already contains the SW128 permutation. Address a
             // flat sequence of 128-byte rows without a second swizzle.
             moe_panel::load_b(weights, bar, stage + 32768, 0, (g * steps + q) * N + n);
@@ -239,12 +250,15 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             if constexpr (!Back) {
               load_a();
             }
-            if (q % 2 == 0) {
+            if (load_scales) {
               auto* sc = smem + 4 * PG::StageBytes + s * PG::ScaleBytes;
+              if constexpr (prefetch) {
+                sc = smem + PG::prefetched_scale_offset<extra_pair>(cursor + ahead);
+              }
               static_assert(K % 256 == 0);
-              const auto* src = sa + (U(m / 128) * steps + 2 * q) * 512;
+              const auto* src = sa + (U(m / 128) * steps + 2 * p) * 512;
               cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
-              cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + q) * 512, bar,
+              cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + p) * 512, bar,
                                              sc + 2048, 1024);
             }
             if constexpr (Back) {
@@ -252,8 +266,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             }
           }
         } else {
-          ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true>(
-              e, m, n, smem, cursor);
+          ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true, false, false,
+                                                         extra_pair>(e, m, n, smem, cursor);
         }
       }
     }

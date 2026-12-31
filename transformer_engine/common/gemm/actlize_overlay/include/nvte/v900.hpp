@@ -1142,10 +1142,19 @@ struct Gemm {
     }
   }
 
+  // Each pair contains two K128 steps. An optional third pair lives
+  // after the projection helper scratch, outside the four data stages.
+  template <int ExtraPair>
+  __device__ static __forceinline__ int prefetched_scale_offset(unsigned cursor) {
+    static_assert(Stages == 4 && ScaleBytes == 1536 && ExtraPair != 0);
+    const int pair = (cursor / 2) % 3;
+    return pair == 2 ? ExtraPair : Stages * StageBytes + pair * 2 * ScaleBytes;
+  }
+
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
-            bool PadStage = false, bool SecondWeight = false>
+            bool PadStage = false, bool SecondWeight = false, int ExtraPair = 0>
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
     static_assert(DualM && Mode >= 2);
     constexpr bool release = NVTE_MOE_DW_RELEASE && FP32 && LaneOrderedB && !SplitCommit;
@@ -1172,8 +1181,12 @@ struct Gemm {
       full[s].wait((cursor / Stages) & 1);
       zero_tail<ClipK>(e, stage, k);
       cute::warpgroup_arrive();
+      static_assert(ExtraPair == 0 || (PairScales && LaneOrderedB));
       const int first = s / factor * factor;
       auto* sc = reinterpret_cast<unsigned*>(smem + Stages * StageBytes + first * ScaleBytes);
+      if constexpr (ExtraPair != 0) {
+        sc = reinterpret_cast<unsigned*>(smem + prefetched_scale_offset<ExtraPair>(cursor));
+      }
       dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
 #if defined(NVTE_GG_DIRECT_MX) && NVTE_GG_COMMON_K <= 1024
       // Keep paired issues. For four to eight panels retire this batch

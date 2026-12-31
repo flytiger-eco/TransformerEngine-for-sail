@@ -341,8 +341,13 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   the first part of dX while three helper warps finish activation gradients.
   The 288-thread `nvte_mega_moe_bwd_dx` then processes the last
   `floor(0.47 * panels)` panels on Qwen and `floor(0.39 * panels)`
-  elsewhere. The dH helpers take up to 32% of the panels on Qwen
-  and 25% elsewhere, provided the static schedule covers that prefix.
+  elsewhere. If the static schedule covers the prefix, the dH helpers take
+  up to 32% of the panels on Qwen and 25% elsewhere. With
+  `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix and
+  leaves the extra activation work to dW2. Qwen dH loads the next
+  pair of K128 scales one step early. Its third scale buffer occupies
+  3072 bytes of unused shared memory before the work counter. The four
+  data stages and the total shared memory allocation stay unchanged.
   Both dX launches use the same stream and the original tensor strides
   with separate work counters. In dX-only mixed K mode, each dX launch
   reserves a 4% dynamic tail on Qwen and DeepSeek. K3 uses 24% for the
