@@ -1196,6 +1196,13 @@ struct Gemm {
     const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + index * 4;
 #endif
     float accum[2][1][64]{};
+    uint4 prior[4];
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && \
+    NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
+    constexpr bool stagger = FP32 && LaneOrderedB && !SecondWeight && (NVTE_MOE_BULK_DW & 1);
+#else
+    constexpr bool stagger = false;
+#endif
     auto issue = [&](int k) {
       const int s = cursor % Stages;
       char* stage = smem + s * StageBytes;
@@ -1245,6 +1252,22 @@ struct Gemm {
       if (threadIdx.x % 128 == 0 && (release ? k != 0 : cursor != 0))
         empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
 #endif
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && \
+    NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
+      // Issue two dW1 main_grad reads per K128. A single real panel
+      // must load all four rows before the terminal dummy arrival.
+      if constexpr (stagger) {
+        if (k < 2 && e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
+          const int row = m + wg * 64 + 16 * (threadIdx.x / 32);
+          auto* dst = reinterpret_cast<float*>(e.d) + int64_t(row) * e.n + n;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            if (k == (blocks == 1 ? 0 : i % 2))
+              prior[i] = __ppu_global_ldcg_bulk_b32x4(dst + int64_t(i) * e.n);
+          }
+        }
+      }
+#endif
       ++cursor;
     };
     int k = 0;
@@ -1256,14 +1279,14 @@ struct Gemm {
     // Start the first rows of main_grad while the last MMA group
     // drains. The odd K128 case waits inside the dummy-stage handoff.
     constexpr bool bulk = LaneOrderedB && (NVTE_MOE_BULK_DW & (SecondWeight ? 2 : 1));
-    uint4 prior[4];
 #if NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && NVTE_MOE_SPLIT_BACKWARD
-    // K3 dW1 regresses with extra live registers. The early-release
-    // schedule keeps its original retirement and writeback sequence.
-    constexpr int ahead =
-        FP32 && bulk && (!NVTE_MOE_KIMI || SecondWeight) && !NVTE_MOE_DW_RELEASE ? 4 : 0;
+    // Keep dW2 and legacy dW1 loads at the drain. Hoisting this lambda
+    // above the issue loop changes scheduling even for dW2.
+    constexpr bool late =
+        FP32 && bulk && (!NVTE_MOE_KIMI || SecondWeight) && !NVTE_MOE_DW_RELEASE;
+    constexpr int ahead = stagger || late ? 4 : 0;
     auto prefetch = [&]() {
-      if constexpr (ahead) {
+      if constexpr (ahead && !stagger) {
         if (e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
           const int row = m + wg * 64 + 16 * (threadIdx.x / 32);
           auto* dst = reinterpret_cast<float*>(e.d) + int64_t(row) * e.n + n;

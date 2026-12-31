@@ -871,6 +871,14 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
     monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
     all_k48, actual_y = run(True)
+    if accumulate and not (qwen24 or qwen48 or kimi56):
+        # Keep K48 throughout. Only disable the dW1 bulk reads so the
+        # sparse 1/2/3-panel cases see identical upstream rounding.
+        with patch.object(rtc, "_bulk_dw_mask", return_value=2):
+            without_bulk, _ = run(True, 2)
+        for got, expected in zip(all_k48, without_bulk, strict=True):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        del without_bulk, got
     if h == 8192:
         # Widening each store must preserve the slot and BF16 rounding.
         torch.testing.assert_close(actual_y, expected_y, rtol=0, atol=0)

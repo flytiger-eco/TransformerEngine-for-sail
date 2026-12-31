@@ -269,8 +269,12 @@ __device__ __forceinline__ int static_tiles(int count, int compute, int tail_pct
 constexpr bool qwen_dx = H == 8192 && NVTE_MOE_DX_ONLY;
 // With the 15-panel DeepSeek pull, let dW2 take four more percent
 // of the activation tiles to keep the dH helpers off the critical path.
-constexpr int prefix_percent = qwen_dx ? 32 : (NVTE_MOE_ALL_K48 && H == 5120 ? 21 : 25);
-constexpr int suffix_percent = qwen_dx ? 47 : 39;
+// In split all-K48 backward the dH and dX helpers can cover more
+// activation panels while the standalone dW2 workers update gradients.
+constexpr bool split_qwen = qwen_dx && NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD;
+constexpr int qwen_prefix = split_qwen ? 35 : 32;
+constexpr int prefix_percent = qwen_dx ? qwen_prefix : (NVTE_MOE_ALL_K48 && H == 5120 ? 21 : 25);
+constexpr int suffix_percent = split_qwen ? 56 : (qwen_dx ? 47 : 39);
 static_assert(prefix_percent + suffix_percent <= 100);
 
 // Publish whole 256-row panels only. Every compute CTA must have at
@@ -800,10 +804,14 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_bwd_wgrad(
     const __grid_constant__ Args a, const __grid_constant__ Maps maps) {
   extern __shared__ __align__(1024) char smem[];
   WeightGemm<false>::start_tma(smem);
-  // Eight live FP32 rows need 32 registers. The 208/88 split also helps
-  // K3 with a mapped dW1. Leave the register split in dW2 independent.
+  // Reserve more consumer registers for split DeepSeek dW1 with
+  // staggered main_grad reads. Keep the dW2 register split independent.
   constexpr bool wide = (NVTE_MOE_BULK_DW & 1) || (NVTE_MOE_KIMI && NVTE_MOE_BULK_DW);
-  constexpr int consumer_regs = wide ? 208 : (NVTE_MOE_ACCUMULATE && H == 8192 ? 176 : 192);
+  constexpr bool ds_prefetch = H == 5120 && NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD &&
+                               NVTE_MOE_ACCUMULATE && (NVTE_MOE_BULK_DW & 1) &&
+                               !NVTE_MOE_DW_RELEASE;
+  constexpr int bulk_regs = ds_prefetch ? 224 : 208;
+  constexpr int consumer_regs = wide ? bulk_regs : (NVTE_MOE_ACCUMULATE && H == 8192 ? 176 : 192);
   if (threadIdx.x >= 256) {
     __ppu_setmaxnreg_dec(3 * 168 - 2 * consumer_regs);
     wgrad_tiles<true, false>(a, maps, smem);

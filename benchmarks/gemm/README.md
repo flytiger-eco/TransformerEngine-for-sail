@@ -317,11 +317,11 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   Each column still has 32 elements per scale. The stream then launches
   the 384-thread `nvte_mega_moe_fwd_fc2` to write
   the original BF16 return slots. In all-K48 mode Qwen uses M128 x N256
-  tickets for FC2, with a 48% dynamic tail at 96 local experts and 12%
-  otherwise. Two adjacent W2 panels share the same A panel. Each warp
-  writes a single 512-byte stripe per row and skips entirely padded M128
-  halves. Warp 8 refills the same
-  four stages, sharing a 288-thread ticket barrier with warps 0-7.
+  tickets for FC2, with an 8% dynamic tail for 1-48 local experts, 48%
+  at 96 local experts and 12% otherwise. Two adjacent W2 panels share
+  the same A panel. Each warp writes a single 512-byte stripe per row
+  and skips entirely padded M128 halves. Warp 8 refills the same four
+  stages, sharing a 288-thread ticket barrier with warps 0-7.
   Other FC2 shapes retain M256 x N128. After the peer barrier each source
   sums those slots in Top-K order with FP32 accumulators. On these NN
   shapes the local sum assigns each warp a 512-byte BF16 stripe, using
@@ -352,13 +352,14 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   the first part of dX while three helper warps finish activation gradients.
   The 288-thread `nvte_mega_moe_bwd_dx` then processes the last
   `floor(0.47 * panels)` panels on Qwen and `floor(0.39 * panels)`
-  elsewhere. If the static schedule covers the prefix, the dH helpers take
-  up to 32% of the panels on Qwen and 25% elsewhere. With
-  `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix and
-  leaves the extra activation work to dW2. Qwen dH loads the next
-  pair of K128 scales one step early. Its third scale buffer occupies
-  3072 bytes of unused shared memory before the work counter. The four
-  data stages and the total shared memory allocation stay unchanged.
+  elsewhere by default. If the static schedule covers the prefix, the dH
+  helpers take up to 32% of the panels on Qwen and 25% elsewhere. With
+  `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix.
+  Split Qwen in this mode uses a 35% dH prefix and a 56% dX suffix.
+  Qwen dH loads the next pair of K128 scales one step early. Its third
+  scale buffer occupies 3072 bytes of unused shared memory before the
+  work counter. The four data stages and the total shared memory
+  allocation stay unchanged.
   Both dX launches use the same stream and the original tensor strides
   with separate work counters. In dX-only mixed K mode, each dX launch
   reserves a 4% dynamic tail on Qwen and DeepSeek. K3 uses 24% for the
@@ -458,6 +459,12 @@ Other modes keep the 32-panel threshold.
 For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
 readiness once per pair of K128 panels. It retains a separate release
 per panel and targets an 8% dynamic tail.
+
+In split all-K48 FP32 backward, dW1 prefetches four rows of aligned
+in-place main_grad during the first two K128 issues when bulk loads are
+enabled and early release is off. A single real K128 loads all four
+rows before the dummy arrival. DeepSeek uses a 224/56 register split
+for this dW1 schedule.
 
 In all-K48 NN backward, Qwen processes 15 panels per pull batch.
 DeepSeek and Qwen prefetch the first wave of the next 32-row dY stripe
