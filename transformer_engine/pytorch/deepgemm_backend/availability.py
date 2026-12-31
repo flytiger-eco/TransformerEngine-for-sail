@@ -4,10 +4,10 @@
 Two distributions are supported behind the same interface:
 
 * ``upstream``: deepseek-ai/DeepGEMM (NVIDIA SM10x; BF16 + MXFP8 dense)
-* ``sail``: t-head/DeepGEMM-for-sail (PPU; BF16 dense NT)
+* ``sail``: DeepGEMM-for-sail (PPU BF16 NT and optional V900 MXFP8 NT)
 
-The fork is recognized by its ``acblaslt_gemm_nt`` binding. Set
-``NVTE_DEEPGEMM_VENDOR`` to ``nvidia`` or ``ppu`` to skip auto-detection.
+``NVTE_DEEPGEMM_VENDOR`` defaults to ``sail``. Set it to ``upstream``
+before the first backend lookup to use the NVIDIA adapter.
 """
 
 import threading
@@ -22,30 +22,15 @@ _backend = None
 _checked = False
 
 
-def detect_vendor(module) -> str:
-    return "sail" if hasattr(module, "acblaslt_gemm_nt") else "upstream"
-
-
 def _load():
+    vendor = env.vendor()
+    if vendor == "upstream":
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+            return None
+
     try:
         import deep_gemm  # pylint: disable=import-outside-toplevel
     except Exception:  # pragma: no cover - optional dependency
-        return None
-
-    detected = detect_vendor(deep_gemm)
-    vendor = env.vendor()
-    if vendor in ("", "auto"):
-        vendor = "ppu" if detected == "sail" else "nvidia"
-    if vendor == "ppu":
-        if detected != "sail":
-            return None
-    elif vendor == "nvidia":
-        if detected != "upstream" or not torch.cuda.is_available():
-            return None
-        major, _ = torch.cuda.get_device_capability()
-        if major != 10:
-            return None
-    else:
         return None
 
     try:
@@ -54,7 +39,7 @@ def _load():
             deep_gemm.use_deterministic_algorithms(True)
     except Exception:  # pragma: no cover
         return None
-    return select(detected, deep_gemm)
+    return select(vendor, deep_gemm)
 
 
 def backend():
@@ -69,8 +54,8 @@ def backend():
             return _backend
         if _checked:
             return None
-        _checked = True
         _backend = _load()
+        _checked = True
         return _backend
 
 

@@ -13,6 +13,9 @@ from ..constants import TE_DType, DType
 from ..utils import get_sm_count, _empty_tensor
 
 from ..quantized_tensor import Quantizer
+from ..deepgemm_backend import transpose as _ss
+from ..deepgemm_backend.grouped import _is_mxfp8_operand
+from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..deepgemm_backend import try_gemm as _deepgemm_try_gemm
 from ..deepgemm_backend import try_grouped_gemm as _deepgemm_try_grouped_gemm
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
@@ -161,6 +164,22 @@ def general_gemm(
     )
     if deepgemm_out is not None:
         return deepgemm_out
+
+    # A transposed column buffer cannot be consumed by a native TE kernel.
+    # Row-only calls can retain the ordinary fallback in automatic mode.
+    for operand, columnwise in ((A, not transa), (B, transb)):
+        if not isinstance(operand, MXFP8TensorStorage):
+            continue
+        col = operand._columnwise_data
+        if _ss.required() or (
+            columnwise
+            and col is not None
+            and (
+                getattr(operand, "_v900_ss_column", False)
+                or (not col.is_contiguous() and _ss.enabled())
+            )
+        ):
+            raise RuntimeError(f"V900 SS cannot fall back to native MXFP8 GEMM ({layout})")
 
     alpha = validate_gemm_scale(alpha, True)
     beta = validate_gemm_scale(beta, accumulate)
@@ -537,6 +556,10 @@ def general_grouped_gemm_for_grouped_tensor(
     )
     if deepgemm_grouped_out is not None:
         return deepgemm_grouped_out
+    if any(getattr(t, "_global_mxfp8_transpose", False) for t in (A, B)) or (
+        (_is_mxfp8_operand(A) or _is_mxfp8_operand(B)) and _ss.required(grouped=True)
+    ):
+        raise RuntimeError(f"V900 SS cannot fall back to native grouped MXFP8 GEMM ({layout})")
     transa = layout[0] == "T"
     transb = layout[1] == "T"
     is_discrete_out = isinstance(out, list)

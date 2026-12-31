@@ -13,6 +13,9 @@ Layout mapping (TE layout -> DeepGEMM grouped kernel):
 * ``NN`` (dgrad): ``m_grouped_*_gemm_nn_contiguous``
 * ``NT`` (wgrad): ``k_grouped_*_gemm_tn_contiguous`` (supports accumulate)
 
+With V900 transpose quantization all three layouts instead use NT kernels.
+Fprop and dgrad receive per-token expert IDs. Wgrad receives K lengths.
+
 MXFP8 weights are accepted from both per-expert MXFP8 tensors (discrete
 weights) and grouped MXFP8 storages. On DeepGEMM-for-sail (PPU), TE's swizzled
 E8M0 uint8 scales are passed directly as prepacked UE8M0 int32; compact scales
@@ -25,7 +28,7 @@ import atexit
 import torch
 
 from . import dispatch as _dispatch
-from . import env
+from . import env, transpose
 from .availability import backend
 from .scale_layout import (
     MXFP8_BLOCK,
@@ -68,18 +71,21 @@ class _Rejected(Exception):
 def grouped_path_supported(recipe, dtype) -> bool:
     """Whether DeepGEMM can replace TE's native grouped-tensor GEMM path.
 
-    TE's own gate requires cuBLASLt 13.3+ for grouped GEMM. When DeepGEMM
-    serves all three layouts, the caller may opt in with
-    ``NVTE_DEEPGEMM_GROUPED_FORCE_PATH=1``.
+    V900 MXFP8 SS selects the grouped path automatically when all three
+    layouts are available. Other paths require NVTE_DEEPGEMM_GROUPED_FORCE_PATH.
     """
-    if not (env.enabled() and env.grouped_enabled() and env.grouped_force_path()):
+    if not (env.enabled() and env.grouped_enabled()):
         return False
-    if dtype != torch.bfloat16:
+    if dtype != torch.bfloat16 or (recipe is not None and not recipe.mxfp8()):
         return False
-    if recipe is not None and not recipe.mxfp8():
+    if not env.grouped_force_path() and (recipe is None or not env.transpose_ss()):
         return False
     bk = backend()
     if bk is None:
+        return False
+    if recipe is not None and bk.name == "sail":
+        return transpose.enabled(grouped=True)
+    if not env.grouped_force_path():
         return False
     dtype_name = "mxfp8" if recipe is not None else "bf16"
     return all(
@@ -570,13 +576,84 @@ def _extract_activation_columnwise(x, dtype: str, sig, prepack: bool = False):
     return rows, last, data, scales
 
 
+def _e4m3(x):
+    if _is_seq(x):
+        return all(_dispatch._e4m3(t) for t in x)
+    from ..constants import DType
+
+    return getattr(x.quantizer, "dtype", None) == DType.kFloat8E4M3
+
+
+def _global_column(x, sig):
+    """Read global K-major data and panels without a per-expert permutation."""
+    if not getattr(x, "_global_mxfp8_transpose", False) or not _swizzled(x):
+        _reject("SS Wgrad requires two globally transposed activations", sig)
+    _, rows, width = _grouped_rows(x, sig)
+    data = x.columnwise_data
+    scales = dense_columnwise_prepacked(x.columnwise_scale_inv, sum(rows), width, True)
+    if (
+        data is None
+        or not data.is_contiguous()
+        or data.dtype != torch.uint8
+        or data.numel() != sum(rows) * width
+        or scales is None
+    ):
+        _reject("Invalid global MXFP8 transpose or scale panels", sig)
+    return rows, width, data.view(width, sum(rows)).view(torch.float8_e4m3fn), scales
+
+
 def _weight_group_dims(x, sig):
     if _is_seq(x):
         return _seq_rows(x, sig)
     return _grouped_rows(x, sig)
 
 
-def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
+def _stack(parts, *, copy=True):
+    """Reuse adjacent views of one allocation from a batched cast or packed main_grad."""
+    first = parts[0]
+    step = first.numel()
+    if all(
+        t.is_contiguous()
+        and t.dtype == first.dtype
+        and t.shape == first.shape
+        and t.device == first.device
+        and t.untyped_storage() is first.untyped_storage()
+        and t.storage_offset() == first.storage_offset() + i * step
+        for i, t in enumerate(parts)
+    ):
+        return first.as_strided((len(parts), *first.shape), (step, *first.stride()))
+    if copy:
+        return torch.stack(parts)
+    return first.new_empty((len(parts), *first.shape))
+
+
+def _ss_weights(weights, rows, last, columnwise, sig):
+    """Stack first so native MXFP8 parameters need only one scale permutation."""
+    parts, scales = [], []
+    swizzled = _swizzled(weights[0])
+    for weight in weights:
+        data = _row_data(weight, columnwise)
+        scale = _scale_attr(weight, columnwise)
+        if (
+            data is None
+            or data.dtype != torch.uint8
+            or scale is None
+            or scale.dtype != torch.uint8
+            or _swizzled(weight) != swizzled
+            or data.device != scale.device
+        ):
+            _reject("Invalid or mixed MXFP8 expert layouts", sig)
+        matrix = data.view(rows[0], last)
+        parts.append(matrix.t() if columnwise else matrix)
+        scales.append(scale)
+    pack = grouped_weights_columnwise_prepacked if columnwise else grouped_weights_rowwise_prepacked
+    sf = pack(_stack(scales).view(-1), rows, last, swizzled)
+    if sf is None:
+        _reject("Invalid MXFP8 expert scale panels", sig)
+    return rows, last, _stack(parts).view(torch.float8_e4m3fn), sf
+
+
+def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False, *, k_major=False):
     """Stacked weights [G, rows, last] with rowwise data/scales (TN)."""
     g, rows, last = _weight_group_dims(x, sig)
     if rows is None:
@@ -595,6 +672,8 @@ def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
             data = d.reshape(-1).view(g, rows[0], last)
         return rows, last, data, None
     if _is_seq(x):
+        if k_major:
+            return _ss_weights(x, rows, last, False, sig)
         parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=False)
@@ -631,11 +710,12 @@ def _extract_weights_rowwise(x, dtype: str, sig, prepack: bool = False):
     return rows, last, data, scales.view(g, rows[0], -1)
 
 
-def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
+def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False, *, k_major=False):
     """Stacked weights [G, K, N] with columnwise data/scales (NN).
 
     TE stores weight shape [K, N]; DeepGEMM ``m_grouped_nn`` consumes that
-    shape directly and transposes internally. Columnwise scale is
+    shape directly and transposes internally. SS instead supplies the physical
+    transpose [G, N, K] to an NT kernel. Columnwise scale is
     ``[G, K/32, N]`` FP32 (or prepacked int32 on PPU DeepGEMM).
     """
     g, rows, last = _weight_group_dims(x, sig)
@@ -657,6 +737,8 @@ def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
             data = d.reshape(-1).view(g, rows[0], last)
         return rows, last, data, None
     if _is_seq(x):
+        if k_major:
+            return _ss_weights(x, rows, last, True, sig)
         parts = []
         for i, t in enumerate(x):
             d = _row_data(t, columnwise=True)
@@ -676,6 +758,8 @@ def _extract_weights_columnwise(x, dtype: str, sig, prepack: bool = False):
         _reject("grouped weights missing contiguous uint8 columnwise data", sig)
         return None
     data = d.reshape(-1).view(g, rows[0], last).view(torch.float8_e4m3fn)
+    if k_major:
+        data = data.transpose(1, 2).contiguous()
     sf = _scale_attr(x, columnwise=True)
     if sf is None:
         _reject("grouped weights missing columnwise scales", sig)
@@ -717,7 +801,7 @@ def _out_grouped_2d(out, rows: list, last: int, sig):
     return d.reshape(-1).view(sum(rows), last)
 
 
-def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig):
+def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig, *, ss=False, accumulate=False):
     """Return (d3d [G, m, n], writeback list or None)."""
     if _is_seq(out):
         if len(out) != g:
@@ -730,6 +814,13 @@ def _prepare_k_grouped_out(out, g: int, m: int, n: int, sig):
         if any(t.dtype not in (torch.bfloat16, torch.float32) or not t.is_contiguous() for t in out):
             _reject("output list tensors must be contiguous bf16/fp32", sig)
             return None
+        if ss:
+            if any(t.dtype != torch.float32 or t.device != out[0].device for t in out):
+                _reject("V900 SS requires FP32 main gradients on one device", sig)
+            packed = _stack(out, copy=accumulate)
+            if packed.untyped_storage() is out[0].untyped_storage():
+                return packed, None
+            return packed, out
         numel = m * n
         base = out[0]
         elem = base.element_size()
@@ -813,7 +904,11 @@ def try_grouped_gemm(
         )
     except _Rejected:
         return None
+    except env.InvalidVendorError:
+        raise
     except Exception as exc:  # fall back on any layout/shape/kernel mismatch
+        if _is_mxfp8_operand(A) and transpose.enabled(grouped=True):
+            raise
         if isinstance(exc, RuntimeError) and "[NVTE deepgemm][strict]" in str(exc):
             raise
         _dispatch._reject(f"grouped: {type(exc).__name__}: {exc}", sig)
@@ -871,12 +966,33 @@ def _try_grouped_gemm_impl(
         _reject(f"{bk.name} does not support grouped layout={layout} dtype={dtype}", sig)
     prepack = dtype == "mxfp8" and getattr(bk, "prepacked_te_scales", lambda: False)()
 
+    ss = dtype == "mxfp8" and bk.name == "sail" and transpose.enabled(grouped=True)
+    if dtype == "mxfp8" and bk.name == "sail" and not ss:
+        _reject("V900 grouped MXFP8 SS unavailable", sig)
+
+    if ss and not (_e4m3(A) and _e4m3(B)):
+        _reject("V900 SS requires MXFP8 E4M3", sig)
+
+    def group_layout(rows):
+        if not ss:
+            return _psum_layout(rows, device)
+        counts = B.first_dims if getattr(B, "_global_mxfp8_transpose", False) else None
+        if counts is None:
+            counts = torch.tensor(rows, dtype=torch.int32, device=device)
+        elif (
+            counts.device != device
+            or counts.shape != (g,)
+            or counts.dtype not in (torch.int32, torch.int64)
+        ):
+            _reject("Invalid expert lengths", sig)
+        return rows, counts
+
     if layout == "TN":
         rows, k, act_data, act_scales = _extract_activation_rowwise(
             B, dtype, sig, prepack
         )
         a_rows, a_last, w_data, w_scales = _extract_weights_rowwise(
-            A, dtype, sig, prepack
+            A, dtype, sig, prepack, k_major=ss
         )
         if a_last != k:
             _reject(f"TN K mismatch: weights last={a_last} vs activation last={k}", sig)
@@ -889,14 +1005,13 @@ def _try_grouped_gemm_impl(
         _check_alignment(bk, rows, sig)
         a_arg = act_data if dtype == "bf16" else (act_data, act_scales)
         b_arg = w_data if dtype == "bf16" else (w_data, w_scales)
-        psum = _psum_layout(rows, device)
         bk.grouped_gemm(
             layout="TN",
             dtype=dtype,
             a=a_arg,
             b=b_arg,
             out=d,
-            grouped_layout=psum,
+            grouped_layout=group_layout(rows),
             accumulate=False,
         )
     elif layout == "NN":
@@ -904,7 +1019,7 @@ def _try_grouped_gemm_impl(
             B, dtype, sig, prepack
         )
         a_rows, m_out, w_data, w_scales = _extract_weights_columnwise(
-            A, dtype, sig, prepack
+            A, dtype, sig, prepack, k_major=ss
         )
         if a_rows[0] != k:
             _reject(f"NN K mismatch: weights rows={a_rows[0]} vs grad_out last={k}", sig)
@@ -916,42 +1031,44 @@ def _try_grouped_gemm_impl(
         _check_alignment(bk, rows, sig)
         a_arg = dy_data if dtype == "bf16" else (dy_data, dy_scales)
         b_arg = w_data if dtype == "bf16" else (w_data, w_scales)
-        psum = _psum_layout(rows, device)
         bk.grouped_gemm(
             layout="NN",
             dtype=dtype,
             a=a_arg,
             b=b_arg,
             out=d,
-            grouped_layout=psum,
+            grouped_layout=group_layout(rows),
             accumulate=False,
         )
     else:  # NT (wgrad)
-        a_rows, n_in, x_data, x_scales = _extract_activation_columnwise(
-            A, dtype, sig, prepack
-        )
-        b_rows, m_out, dy_data, dy_scales = _extract_activation_columnwise(
-            B, dtype, sig, prepack
-        )
+        if ss:
+            a_rows, n_in, x_data, x_scales = _global_column(A, sig)
+            b_rows, m_out, dy_data, dy_scales = _global_column(B, sig)
+        else:
+            a_rows, n_in, x_data, x_scales = _extract_activation_columnwise(A, dtype, sig, prepack)
+            b_rows, m_out, dy_data, dy_scales = _extract_activation_columnwise(
+                B, dtype, sig, prepack
+            )
         if a_rows != b_rows:
             _reject(f"NT token split mismatch: A={a_rows} B={b_rows}", sig)
         rows = a_rows
         if dtype == "mxfp8" and (m_out % MXFP8_BLOCK != 0 or n_in % MXFP8_BLOCK != 0):
             _reject(f"MXFP8 NT requires 32-aligned dims, got out={m_out} in={n_in}", sig)
-        d, writeback = _prepare_k_grouped_out(out, g, m_out, n_in, sig)
+        d, writeback = _prepare_k_grouped_out(
+            out, g, m_out, n_in, sig, ss=ss, accumulate=accumulate
+        )
         if d is None:
             return None
         _check_alignment(bk, rows, sig)
         a_arg = dy_data if dtype == "bf16" else (dy_data, dy_scales)
         b_arg = x_data if dtype == "bf16" else (x_data, x_scales)
-        psum = _psum_layout(rows, device)
         bk.grouped_gemm(
             layout="NT",
             dtype=dtype,
             a=a_arg,
             b=b_arg,
             out=d,
-            grouped_layout=psum,
+            grouped_layout=group_layout(rows),
             accumulate=accumulate,
         )
         if writeback is not None:

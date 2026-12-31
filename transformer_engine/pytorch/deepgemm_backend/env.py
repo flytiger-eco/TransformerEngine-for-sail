@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Environment switches for the DeepGEMM backend.
 
-All switches default to off except the per-dtype gates, which only take effect
-when ``NVTE_DEEPGEMM_BACKEND`` is enabled.
+DeepGEMM is opt-in. Its dtype and grouped gates default to enabled, with
+automatic SS selection for supported V900 MXFP8 calls.
 """
 
 import os
@@ -52,10 +52,28 @@ def missing_report_path() -> str:
     return os.getenv("NVTE_DEEPGEMM_MISSING_REPORT", "")
 
 
+class InvalidVendorError(ValueError):
+    """A configuration error that must propagate through optional GEMM dispatch."""
+
+
 def vendor() -> str:
-    return os.getenv("NVTE_DEEPGEMM_VENDOR", "auto").lower()
+    """Use Sail by default and reject unknown adapter names before dispatch."""
+    value = os.getenv("NVTE_DEEPGEMM_VENDOR", "sail")
+    if value not in ("sail", "upstream"):
+        raise InvalidVendorError(
+            f"NVTE_DEEPGEMM_VENDOR must be 'sail' or 'upstream', got {value!r}"
+        )
+    return value
 
 
 def prepacked_scales() -> str:
-    """Whether MXFP8 scales are pre-packed for DeepGEMM (``auto`` detects the PPU build)."""
+    """Whether MXFP8 scales are pre-packed (``auto`` uses the selected adapter's default)."""
     return os.getenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "auto").strip().lower()
+
+
+def transpose_ss(*, explicit: bool = False) -> bool:
+    """Prefer SS by default. Only an explicit request requires SS support."""
+    if not enabled() or not mxfp8_enabled():
+        return False
+    mode = os.getenv("NVTE_DEEPGEMM_TRANSPOSE_SS", "auto")
+    return mode in _TRUE or (mode == "auto" and not explicit)

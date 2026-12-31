@@ -387,6 +387,44 @@ LayerNorm/RMSNorm SM Margins
 GEMM Configuration
 ^^^^^^^^^^^^^^^^^^
 
+.. envvar:: NVTE_DEEPGEMM_VENDOR
+
+   :Type: ``sail`` or ``upstream``
+   :Default: ``sail``
+   :Description: Select the DeepGEMM adapter before its first use. Enable
+      DeepGEMM separately with ``NVTE_DEEPGEMM_BACKEND=1``. The choice is
+      cached per process and does not depend on the installed library's
+      exported symbols. Use ``upstream`` for NVIDIA SM10x. Other values,
+      including an empty string, raise ``ValueError`` on lookup.
+      The selected adapter determines the default scale layout. An explicit
+      ``NVTE_DEEPGEMM_PREPACKED_SCALES`` setting takes precedence.
+
+.. envvar:: NVTE_DEEPGEMM_TRANSPOSE_SS
+
+   :Type: ``auto``, ``0`` or ``1``
+   :Default: ``auto``
+   :Description: With ``NVTE_DEEPGEMM_BACKEND=1``, V900 MXFP8 E4M3 uses
+      K-major operands for DeepGEMM-for-sail by default. The backend itself
+      stays disabled by default. Auto mode checks the native transpose casts,
+      PPU NT entry points and prepacked UE8M0 scales before changing layout.
+      If unavailable, TE keeps the existing path. Set ``0`` to disable SS
+      or ``1`` to require it for enabled Sail MXFP8 paths. The MXFP8 and
+      grouped gates take precedence. Set flags before creating modules.
+
+      This path targets bias-free eager training with BF16 activations and
+      complete 32-element blocks. It uses TE's dual cast for private buffers.
+      Primary MXFP8 parameters and fused normalization outputs keep their
+      native storage. Their column bytes are transposed when consumed.
+
+      GroupedLinear automatically uses the grouped-tensor path when grouped
+      DeepGEMM is enabled. Each expert needs a multiple of 128 token rows.
+      A nonempty batch may contain empty experts. Weight gradients require
+      ``fuse_wgrad_accumulation=True`` and FP32 ``main_grad`` buffers.
+      Device-side splits incur a host read for K grouping. CUDA graph capture
+      and device-controlled weight cache refresh are unsupported. After
+      creating private transposed buffers, an incompatible GEMM raises to
+      prevent native kernels from reading the wrong layout.
+
 .. envvar:: NVTE_EXT_MARGIN_SM
 
    :Type: ``int``

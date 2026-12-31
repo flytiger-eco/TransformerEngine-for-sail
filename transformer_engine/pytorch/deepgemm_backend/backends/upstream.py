@@ -23,8 +23,13 @@ class UpstreamBackend(DeepGEMMBackend):
             return
         if dtype == "mxfp8":
             (a_data, a_scale), (b_data, b_scale) = a, b
-            ppu_gemm_nt = getattr(self.module, "ppu0017_fp8_gemm_nt", None)
-            if self.prepacked_te_scales() and callable(ppu_gemm_nt):
+            # This compatibility path requires an explicit prepacked-scale override.
+            ppu_gemm_nt = (
+                getattr(self.module, "ppu0017_fp8_gemm_nt", None)
+                if self.prepacked_te_scales()
+                else None
+            )
+            if callable(ppu_gemm_nt):
                 a_is_transposed = (
                     not a_data.is_contiguous() and a_data.t().is_contiguous()
                 )
@@ -103,14 +108,6 @@ class UpstreamBackend(DeepGEMMBackend):
 
     def supports_grouped(self, *, layout: str, dtype: str) -> bool:
         return dtype in ("bf16", "mxfp8") and layout in ("TN", "NN", "NT")
-
-    def _supports_prepacked_te_scales(self) -> bool:
-        # DeepGEMM-for-sail (PPU) packs UE8M0 in TE's 128x4 swizzle layout;
-        # upstream NVIDIA DeepGEMM uses MN-major packed scales instead.
-        mod = self.module
-        if mod is None:
-            return False
-        return hasattr(mod, "ppu0017_fp8_gemm_nt") or hasattr(mod, "acblaslt_gemm_nt")
 
     def grouped_gemm(
         self, *, layout: str, dtype: str, a, b, out, grouped_layout, accumulate: bool
