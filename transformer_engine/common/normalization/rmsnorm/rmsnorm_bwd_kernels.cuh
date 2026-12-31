@@ -49,7 +49,8 @@ union dx_add_t<Ivec, Ovec, FusedAdd, false> {
   dx_t dx;
 };
 
-template <typename Ktraits, bool FusedAdd, bool MaskPartialStrip = false>
+template <typename Ktraits, bool FusedAdd, bool MaskPartialStrip = false,
+          bool StreamActivations = false>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_kernel(
     BackwardKernelParams params) {
   enum { ROWS_PER_CTA = Ktraits::ROWS_PER_CTA };
@@ -69,7 +70,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
   using Ovec = typename Ktraits::Ovec;
   using Wvec = typename Ktraits::Wvec;
   using Cvec = typename Ktraits::Cvec;
-  using Reducer = typename Ktraits::Reducer;
+  // RMSNorm only needs one dot product. A second accumulator is unused.
+  constexpr bool scalar = StreamActivations && COLS >= 3584;
+  using Reducer = transformer_engine::detail::conditional_t<
+      scalar, transformer_engine::Reducer<compute_t, CTAS_PER_ROW, WARPS_M, WARPS_N>,
+      typename Ktraits::Reducer>;
   using reduce_t = typename Reducer::Type;
 
   extern __shared__ char smem_[];
@@ -101,32 +106,72 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
 
   constexpr float rn = 1.f / static_cast<float>(COLS);
   Wvec gamma[LDGS];
+  compute_t weight[LDGS * NUM_ELTS];
+  // Keep the converted weight across rows. Even the 40-element tile fits
+  // together with prefetch buffers on V900.
+  constexpr bool convert_weight = StreamActivations && COLS >= 3584;
   index_t idx = c;
 #pragma unroll
   for (int it = 0; it < LDGS; it++) {
     gamma[it].load_from(params.gamma, idx);
+    if constexpr (convert_weight) {
+#pragma unroll
+      for (int jt = 0; jt < NUM_ELTS; ++jt)
+        weight[it * NUM_ELTS + jt] = compute_t(gamma[it].data.elt[jt]) +
+                                    (params.zero_centered_gamma ? 1.f : 0.f);
+    }
     idx += Ktraits::VEC_COLS_PER_LDG;
   }
-  const int strip_offset = MaskPartialStrip ? static_cast<int>(warp_m) : 0;
-#pragma unroll 1
-  for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
-    const bool row_valid = !MaskPartialStrip || row < params.rows;
-    const compute_t rs_r = row_valid ? static_cast<const compute_t *>(params.rs)[row] : 0.f;
-    Ivec x[LDGS];
-    Ovec dz[LDGS];
+  // In a multi-row tile each warp prefetches its own next grid-stride row.
+  constexpr bool preload = Ktraits::V900_RMSNORM && !FusedAdd && !MaskPartialStrip &&
+                           CTAS_PER_ROW == 1 && (COLS != 5120 || StreamActivations);
+  static_assert(!StreamActivations || preload);
+  Ivec x[LDGS];
+  Ovec dz[LDGS];
+  compute_t rs_buf;
+  auto load_row = [&](index_t row, bool valid) {
+    rs_buf = valid ? static_cast<const compute_t *>(params.rs)[row] : 0.f;
     index_t idx = row * Ktraits::VEC_COLS + c;
 #pragma unroll
     for (int it = 0; it < LDGS; it++) {
-      if (row_valid) {
-        dz[it].load_from(params.dz, idx);
-        x[it].load_from(params.x, idx);
+      if (valid) {
+        if constexpr (preload) {
+          const auto *grad = static_cast<const typename Ovec::Vec_type *>(params.dz) + idx;
+          const auto *in = static_cast<const typename Ivec::Vec_type *>(params.x) + idx;
+          dz[it].data.vec = StreamActivations ? __ldcv(grad) : __ldcg(grad);
+          x[it].data.vec = StreamActivations ? __ldcv(in) : __ldcg(in);
+        } else {
+          dz[it].load_from(params.dz, idx);
+          x[it].load_from(params.x, idx);
+        }
       } else {
         dz[it].clear();
         x[it].clear();
       }
       idx += Ktraits::VEC_COLS_PER_LDG;
     }
-
+  };
+  if constexpr (preload) {
+    if (r < static_cast<index_t>(params.rows)) load_row(r, true);
+  }
+  const int strip_offset = MaskPartialStrip ? static_cast<int>(warp_m) : 0;
+#pragma unroll 1
+  for (int row = r; row - strip_offset < params.rows; row += params.ctas_per_col * ROWS_PER_CTA) {
+    const bool row_valid = !MaskPartialStrip || row < params.rows;
+    if constexpr (!preload) load_row(row, row_valid);
+    const compute_t rs_r = rs_buf;
+    Ivec current_x[LDGS];
+    Ovec current_dz[LDGS];
+    if constexpr (preload) {
+#pragma unroll
+      for (int it = 0; it < LDGS; ++it) {
+        current_x[it] = x[it];
+        current_dz[it] = dz[it];
+      }
+      const index_t next =
+          static_cast<index_t>(row) + params.ctas_per_col * ROWS_PER_CTA;
+      if (next < static_cast<index_t>(params.rows)) load_row(next, true);
+    }
     compute_t dy[LDGS * NUM_ELTS];
     compute_t y[LDGS * NUM_ELTS];
 
@@ -135,12 +180,15 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
     for (int it = 0; it < LDGS; it++) {
 #pragma unroll
       for (int jt = 0; jt < NUM_ELTS; jt++) {
-        compute_t x_tmp = x[it].data.elt[jt];
+        const auto &x_vec = preload ? current_x[it] : x[it];
+        const auto &dz_vec = preload ? current_dz[it] : dz[it];
+        compute_t x_tmp = x_vec.data.elt[jt];
         compute_t y_tmp = rs_r * (x_tmp);
         const compute_t dy_tmp_shift = (params.zero_centered_gamma) ? 1.0f : 0.f;
-        compute_t dy_tmp = compute_t(gamma[it].data.elt[jt]) + dy_tmp_shift;
-        dy_tmp *= compute_t(dz[it].data.elt[jt]);
-        compute_t dz_tmp = dz[it].data.elt[jt];
+        compute_t dy_tmp = convert_weight ? weight[it * NUM_ELTS + jt]
+                                          : compute_t(gamma[it].data.elt[jt]) + dy_tmp_shift;
+        dy_tmp *= compute_t(dz_vec.data.elt[jt]);
+        compute_t dz_tmp = dz_vec.data.elt[jt];
 
         mdyy_local += dy_tmp * y_tmp;
 
@@ -151,6 +199,7 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
       }
     }
 
+    index_t idx;
     dx_add_t<Ivec, Ovec, FusedAdd> temp[LDGS];
     if constexpr (FusedAdd) {
       idx = row * Ktraits::VEC_COLS + c;
@@ -161,9 +210,13 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
       }
     }
 
-    reduce_t result = reducer.allreduce({0, row_valid ? mdyy_local : 0.f}, sum);
+    if constexpr (scalar) {
+      mdyy_local = reducer.allreduce(row_valid ? mdyy_local : 0.f, sum) * rn;
+    } else {
+      reduce_t result = reducer.allreduce({0, row_valid ? mdyy_local : 0.f}, sum);
+      mdyy_local = Get<1>::of<reduce_t, compute_t>(result) * rn;
+    }
     if (!row_valid) continue;
-    mdyy_local = Get<1>::of<reduce_t, compute_t>(result) * rn;
 
     idx = row * Ktraits::VEC_COLS + c;
 #pragma unroll
@@ -179,7 +232,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
         }
         temp[it].dx.data.elt[jt] = dx_tmp;
       }
-      temp[it].dx.store_to(params.dx, idx);
+      if constexpr (StreamActivations) {
+        __stwt(static_cast<typename Ivec::Vec_type *>(params.dx) + idx, temp[it].dx.data.vec);
+      } else {
+        temp[it].dx.store_to(params.dx, idx);
+      }
       idx += Ktraits::VEC_COLS_PER_LDG;
     }
   }  // end: grid stride loop
@@ -197,9 +254,11 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
     // Finalize reduction of part dgamma and dbeta for this CTA
     // by reducing over the rows held across the WARPS_M warps
 
-    // Assumption: blockSize divides hidden size.
-    enum { NUM_RES = COLS / Ktraits::THREADS_PER_CTA };
-    static_assert(NUM_RES * Ktraits::THREADS_PER_CTA == COLS, "");
+    // For narrow heads more warps can contribute rows than are needed to
+    // write a single partial. All warps participate in the barrier below.
+    constexpr int threads = Ktraits::THREADS_PER_CTA;
+    constexpr int NUM_RES = COLS < threads ? 1 : COLS / threads;
+    static_assert(COLS < threads || NUM_RES * threads == COLS);
 
     idx = warp_m * Ktraits::VEC_COLS + tid_r;
 #pragma unroll
@@ -208,6 +267,9 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
       idx += THREADS_PER_ROW;
     }
     __syncthreads();
+    if constexpr (COLS < threads) {
+      if (tidx >= COLS) return;
+    }
     compute_t cta_dzy_sum[NUM_RES];
     memset(cta_dzy_sum, 0, sizeof(compute_t) * NUM_RES);
     for (int it = 0; it < ROWS_PER_CTA; it++) {
@@ -221,6 +283,71 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void rmsnorm_bwd_tuned_ke
       *dgamma_part = cta_dzy_sum[jt];
       dgamma_part += Ktraits::THREADS_PER_CTA;
     }
+  }
+}
+
+// V900 BF16 only. Keep the same 32 strided FP32 sums per column and
+// pairwise addition order as the tuned finalize kernel. Warp zero can
+// combine the remaining groups and store BF16 with just one CTA barrier.
+template <typename K, int columns>
+__global__ __launch_bounds__(K::THREADS_PER_CTA) void rmsnorm_bwd_finalize_v900_kernel(
+    BackwardKernelParams params) {
+  using weight_t = typename K::weight_t;
+  static_assert(K::V900_RMSNORM && K::ELTS_PER_LDG == 1);
+  static_assert(columns == 8 || columns == 16 || columns == 32);
+  static_assert(K::COLS % columns == 0);
+  constexpr int warps = columns == 8 ? 8 : 16;
+  static_assert(K::THREADS_PER_CTA == warps * 32);
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int col = lane % columns;
+  const int index = blockIdx.x * columns + col;
+  const float *ptr = static_cast<const float *>(params.dgamma_part);
+  const uint32_t count = params.ctas_per_col;
+  __shared__ float tile[warps][columns];
+
+  if constexpr (columns < 32) {
+    // Each warp reads two or four adjacent partial rows.
+    uint32_t row = threadIdx.x / columns;
+    float sum = 0.f;
+#pragma unroll 8
+    for (; row < count; row += 32) sum += ptr[row * K::COLS + index];
+    if constexpr (columns == 8) sum += warp_shuffle_xor(sum, 8);
+    sum += warp_shuffle_xor(sum, 16);
+    if (lane < columns) tile[warp][col] = sum;
+  } else {
+    // Two independent sums per lane expose more outstanding loads while
+    // halving the number of warps needed for each 32-column block.
+    uint32_t row = warp * 2;
+    float a = 0.f, b = 0.f;
+    for (; row + 3 * 32 + 1 < count; row += 4 * 32) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        a += ptr[(row + j * 32) * K::COLS + index];
+        b += ptr[(row + j * 32 + 1) * K::COLS + index];
+      }
+    }
+    for (; row < count; row += 32) {
+      a += ptr[row * K::COLS + index];
+      if (row + 1 < count) b += ptr[(row + 1) * K::COLS + index];
+    }
+    tile[warp][col] = a + b;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    constexpr int groups = warps * columns / 32;
+    float v[groups];
+#pragma unroll
+    for (int i = 0; i < groups; ++i) v[i] = tile[(lane / columns) * groups + i][col];
+#pragma unroll
+    for (int d = 1; d < groups; d *= 2) {
+#pragma unroll
+      for (int i = 0; i < groups; i += 2 * d) v[i] += v[i + d];
+    }
+#pragma unroll
+    for (int d = columns; d < 32; d *= 2) v[0] += warp_shuffle_xor(v[0], d);
+    if (lane < columns) static_cast<weight_t *>(params.dgamma)[index] = weight_t(v[0]);
   }
 }
 
@@ -254,9 +381,9 @@ __global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_fi
   for (uint32_t col = c, col_out = c_out; col < Kernel_traits::COLS;
        col += COL_STRIDE, col_out += COL_STRIDE / 2) {
     // Each thread sums over NUM_ELT columns.
-    Vec<compute_t, NUM_ELT> dbeta_local, dgamma_local;
+    Vec<compute_t, NUM_ELT> dgamma_local;
     memset(&dgamma_local, 0, sizeof(dgamma_local));
-    for (uint32_t row = warp; row < params.ctas_per_col; row += Kernel_traits::ROWS_PER_CTA) {
+    auto accumulate = [&](uint32_t row) {
       index_t idx = row * Kernel_traits::COLS + col;
 
       Vec<compute_t, NUM_ELT> dgamma_part;
@@ -265,6 +392,18 @@ __global__ __launch_bounds__(Kernel_traits::THREADS_PER_CTA) void rmsnorm_bwd_fi
       for (int it = 0; it < NUM_ELT; it++) {
         dgamma_local.data.elt[it] += dgamma_part.data.elt[it];
       }
+    };
+    // Overlap partial-gradient loads without changing each lane's FP32 addition order.
+    constexpr int stride = Kernel_traits::ROWS_PER_CTA;
+    if constexpr (Kernel_traits::V900_RMSNORM) {
+      if (params.ctas_per_col <= stride) {
+        if (warp < params.ctas_per_col) accumulate(warp);
+      } else {
+#pragma unroll 8
+        for (uint32_t row = warp; row < params.ctas_per_col; row += stride) accumulate(row);
+      }
+    } else {
+      for (uint32_t row = warp; row < params.ctas_per_col; row += stride) accumulate(row);
     }
 
     void *smem_gamma = smem_;

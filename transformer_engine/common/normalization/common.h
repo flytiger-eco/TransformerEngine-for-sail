@@ -23,6 +23,7 @@
 
 #include "../common.h"
 #include "../cudnn_utils.h"
+#include "../util/cuda_runtime.h"
 #include "../util/system.h"
 #include "kernel_params.h"
 
@@ -54,6 +55,7 @@ struct LaunchParams {
 
 enum class NVTE_Norm_Backend { Te, Cudnn };
 enum class NVTE_Norm_Stage { Forward, Backward, BackwardAdd };
+enum class NormKernelTarget { Default, V900 };
 
 using TupleKeyType = std::tuple<uint64_t, uint64_t, uint64_t, bool>;
 struct TupleHash {
@@ -84,7 +86,9 @@ class TeNormalizationRegistry {
     Function launch;
     size_t required_row_multiple;
   };
-  std::unordered_map<TupleKeyType, TunedLauncher, TupleHash> tuned_function_map;
+  using TunedMap = std::unordered_map<TupleKeyType, TunedLauncher, TupleHash>;
+  TunedMap tuned_function_map;
+  TunedMap v900_function_map;
   std::unordered_map<uint64_t, std::map<uint64_t, Function>> general_function_map;
 
   TeNormalizationRegistry() = default;
@@ -100,12 +104,15 @@ class TeNormalizationRegistry {
     return registerFunction(key, Function(func));
   }
 
-  static int registerFunction(TupleKeyType key, Function func, size_t required_row_multiple = 4) {
+  static int registerFunction(TupleKeyType key, Function func, size_t required_row_multiple = 4,
+                              NormKernelTarget target = NormKernelTarget::Default) {
     auto [general_key, batch_size, hidden_size, is_tuned] = key;
     if (is_tuned) {
       NVTE_CHECK(required_row_multiple > 0, "Invalid tuned normalization row multiple.");
-      getInstance().tuned_function_map.emplace(
-          key, TunedLauncher{std::move(func), required_row_multiple});
+      auto& registry = getInstance();
+      auto& entries = target == NormKernelTarget::V900 ? registry.v900_function_map
+                                                       : registry.tuned_function_map;
+      entries.emplace(key, TunedLauncher{std::move(func), required_row_multiple});
     } else {
       getInstance().general_function_map[general_key].emplace(hidden_size, std::move(func));
     }
@@ -116,6 +123,14 @@ class TeNormalizationRegistry {
     auto& instance = getInstance();
     auto [general_key, batch_size, hidden_size, is_tuned] = key;
     if (is_tuned) {
+      // Select on the active device when constructing a plan. Registration runs
+      // during library loading, before a CUDA context necessarily exists.
+      auto v900 = instance.v900_function_map.find(key);
+      if (v900 != instance.v900_function_map.end() &&
+          rows % v900->second.required_row_multiple == 0 && cuda::sm_arch() == 90 &&
+          is_ppu_device()) {
+        return v900->second.launch;
+      }
       auto it = instance.tuned_function_map.find(key);
       if (it != instance.tuned_function_map.end() && rows % it->second.required_row_multiple == 0) {
         return it->second.launch;
@@ -243,8 +258,8 @@ class NormalizationPlanRegistry {
   NormalizationPlanRegistry(const NormalizationPlanRegistry&) = delete;
   NormalizationPlanRegistry& operator=(const NormalizationPlanRegistry&) = delete;
 
-  std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>
-      normalizationPlanMap;
+  using PlanMap = std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>;
+  std::unordered_map<int, PlanMap> device_plans_;
 };
 
 using byte = uint8_t;

@@ -518,6 +518,8 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
       get_key(NormBackend, NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size,
               zero_centered_gamma, is_aligned, mode, training, gamma_in_weight_dtype);
 
+  // A thread can switch devices. A cached plan owns a device-specific launcher and grid.
+  auto& normalizationPlanMap = device_plans_[cuda::current_device()];
   auto it = normalizationPlanMap.find(key);
   if (it != normalizationPlanMap.end()) {
     return it->second.get();

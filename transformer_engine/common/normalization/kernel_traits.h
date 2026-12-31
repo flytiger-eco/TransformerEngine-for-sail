@@ -39,9 +39,17 @@ struct Kernel_traits_base {
   using compute_t = compute_t_;
   using index_t = index_t_;
 
+  static constexpr bool V900_RMSNORM = false;
   enum { HIDDEN_SIZE = HIDDEN_SIZE_ };
   enum { THREADS_PER_CTA = THREADS_PER_CTA_ };
   enum { THREADS_PER_WARP = 32 };
+};
+
+// The wrapper is only used by explicitly registered V900 BF16 launchers.
+// It also gives the RTC and static instantiations distinct kernel symbols.
+template <typename Traits>
+struct V900RMSNormTraits : Traits {
+  static constexpr bool V900_RMSNORM = true;
 };
 
 template <uint32_t HIDDEN_SIZE_, typename weight_t_, typename input_t_, typename output_t_,
