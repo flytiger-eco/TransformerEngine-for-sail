@@ -11,6 +11,7 @@
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <transformer_engine/mhc.h>
 
 #include <memory>
 #include <optional>
@@ -640,6 +641,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Convert a tensor from THD to BSHD", py::call_guard<py::gil_scoped_release>());
   m.def("convert_bshd_to_thd", &transformer_engine::pytorch::convert_bshd_to_thd,
         "Convert a tesnor from BSHD to THD", py::call_guard<py::gil_scoped_release>());
+
+  m.def("is_mhc_projection_backward_available",
+        []() { return nvte_mhc_projection_backward_check_support() == cudaSuccess; },
+        "Check if the current device supports fused mHC projection backward");
+  m.def("mhc_projection_backward", &transformer_engine::pytorch::mhc_projection_backward,
+        "Four-stream mHC projection and ordered input gradient", py::call_guard<py::gil_scoped_release>());
 
   // fused apply rope
   m.def("fused_rope_forward", &transformer_engine::pytorch::fused_rope_forward,

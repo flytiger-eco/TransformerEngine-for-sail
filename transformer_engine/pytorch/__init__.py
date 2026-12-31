@@ -156,6 +156,31 @@ except AttributeError:
 # needs to be allow-listed below.
 import transformer_engine_torch as tex  # pylint: disable=wrong-import-order
 
+
+def is_mhc_projection_backward_available() -> bool:
+    """Check fused mHC backward support without compiling. Requires NVRTC to be enabled."""
+    return tex.is_mhc_projection_backward_available()
+
+
+def mhc_projection_backward(x, weight, grad, rms_grad, residual_grad, aggregate_grad):
+    """Return the ordered BF16 input gradient and FP32 weight gradient for four-stream mHC.
+
+    TE compiles the kernel on first use and reuses it across token counts in the
+    same process. Warm up on the target device before capturing a CUDA graph.
+    Setting NVTE_DISABLE_NVRTC=1 disables this operator.
+
+    Pass contiguous, 16-byte aligned tensors on one device. The BF16
+    input and both branch gradients have shape (..., 20480). The flattened token
+    count N must be a positive multiple of 64. The weight is FP32 (24, 20480).
+    After RMS backward, grad is the FP32 scaled projection gradient (..., 24)
+    and rms_grad is the FP32 per-token multiplier (N,) for x.
+
+    Returns the BF16 sum of the residual and aggregate gradients, rounded before
+    adding the BF16 projection gradient, and the FP32 gradient of weight.
+    """
+    return tex.mhc_projection_backward(x, weight, grad, rms_grad, residual_grad, aggregate_grad)
+
+
 torch.serialization.add_safe_globals(
     [
         # Storage mixins (used during pickling of internal-only tensors)
