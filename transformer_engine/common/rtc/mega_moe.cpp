@@ -106,6 +106,12 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
   // pipeline offsets. The kernel checks each device-side count before using
   // this candidate, so the same launch accepts an arbitrary CSR partition.
   const int mean = p.rows / p.groups;
+  // Long, zero-padded training reductions favor the established static-stride
+  // mainloop. Keep the live-K/dense schedules for short expert batches.
+  const bool static_wgrad = wgrad && !fp16 && !fp32_out && !p.accumulate && !p.reduction_rows &&
+                            p.groups > 1 && mean >= 2560 && n >= 256 && n % 256 == 0 &&
+                            p.output_width % 256 == 0;
+  const bool dw_pipeline = static_wgrad && p.output_width >= n;
   const bool fixed_wgrad = wgrad && !p.accumulate && !fp32_out && p.groups > 1 && n >= 2048 &&
                            n % 256 == 0 && p.output_width % 256 == 0 && p.rows % p.groups == 0 &&
                            mean >= 512 && mean <= 1536 && mean % 256 == 0;
@@ -115,53 +121,116 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
       wgrad && p.reduction_rows && !p.accumulate && !fp32_out && n >= 1024 && n % 256 == 0 &&
       p.output_width % 256 == 0 &&
       int64_t(p.output_width / 256) * (n / 1024) * p.groups >= 2 * cuda::sm_count();
-  // In these full pointer windows the two Qwen gradient shapes have a fixed
-  // number of tasks per expert. Index their tiles directly for the observed
-  // 1024..1280 padded rows per expert, while reading each expert's live K.
-  const bool qwen_tiles =
-      wgrad && !fp16 && !fp32_out && !p.accumulate && !p.reserve_sms && p.reduction_rows &&
-      p.groups == p.kMaxExperts && mean >= 1024 && mean <= 1280 &&
-      ((p.output_width == 1024 && n == 2048) || (p.output_width == 2048 && n == 512));
-  const int common_n = fixed || fixed_wgrad || ragged_columns || qwen_tiles ? n : 0;
-  const int common_k =
-      fixed_wgrad ? mean : (fixed ? (recompute ? p.input_width : p.output_width) : 0);
-  const int weight_rows = fixed_wgrad || ragged_columns || qwen_tiles ? p.output_width : 0;
-  const bool four_columns =
-      fixed_wgrad && mean == 512 && n % 1024 == 0 &&
-      int64_t(p.output_width / 256) * (n / 1024) * p.groups >= cuda::sm_count() * 2;
+  const int m = p.output_width;
+  const bool live_dw = wgrad && p.reduction_rows && !p.reserve_sms;
+  const bool qwen122 = (m == 2048 && n == 3072) || (m == 3072 && n == 1024);
+  const bool wide_projection = (m == 4096 && n == 8192) || (m == 8192 && n == 2048);
+  // Longer reductions run first. With fewer experts, schedule independent
+  // tiles so the last wave still has enough parallel work.
+  bool direct_tiles = live_dw && !fp16 && !fp32_out && (p.groups == 16 || p.groups == 32) &&
+                      ((m == 1024 && n == 2048) || (m == 2048 && n == 512));
+  const int common_k = fixed_wgrad ? mean : (fixed ? (recompute ? p.input_width : m) : 0);
+  const bool four_columns = fixed_wgrad && mean == 512 && n % 1024 == 0 &&
+                            int64_t(m / 256) * (n / 1024) * p.groups >= cuda::sm_count() * 2;
   // For 16 experts with a 1024x2048 weight gradient, long reductions run faster
   // with the regular ragged tiles. Keep the fixed-K case at mean == 1536.
-  const bool prefer_ragged = p.groups == 16 && p.output_width == 1024 && n == 2048 && mean > 1536;
-  bool dense = ragged_columns && !fp16 && mean >= 1536 && !prefer_ragged;
-  bool compact_wgrad =
-      ragged_columns && !fp16 && !p.reserve_sms && n >= 2048 && p.output_width >= 2048 &&
-      int64_t(p.rows) <= int64_t(1024) * p.groups &&
-      int64_t(p.output_width / 128) * (n / 256) * p.groups <= std::numeric_limits<int>::max();
-  if (dense || compact_wgrad) {
-    const bool aligned =
-        ((reinterpret_cast<uintptr_t>(p.a) | reinterpret_cast<uintptr_t>(p.b)) % 16 == 0) &&
-        std::all_of(p.expert, p.expert + p.groups,
-                    [](const void *ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; });
-    dense = dense && aligned;
-    compact_wgrad = compact_wgrad && aligned;
+  const bool prefer_ragged = p.groups == 16 && m == 1024 && n == 2048 && mean > 1536;
+  const bool medium_qwen_dw1 = p.groups == 32 && m == 2048 && n == 3072 && mean >= 768;
+  const bool medium_dw2 = p.groups == 32 && m == 3072 && n == 1024 && mean >= 1024 && mean <= 2304;
+  const bool latent_dw = (m == 6144 && n == 3584) || (m == 3584 && n == 3072);
+  // The same live-K path can write or accumulate FP32 expert gradients
+  // directly for the 28 local experts of the latent EP32 configuration.
+  const bool latent_grad = live_dw && latent_dw && p.groups == 28;
+  const bool wide_grad = live_dw && !fp32_out && p.accumulate && mean >= 8192 && wide_projection;
+  // Caller-owned FP32 gradients can drain directly from registers while
+  // the next tile is prefetched. Keep accumulation on its existing path.
+  const bool fp32_overwrite = live_dw && fp32_out && !fp16 && !p.accumulate && p.groups >= 16 &&
+                              (!latent_dw || p.groups != 28) && m % 256 == 0 && n % 256 == 0;
+  bool dense =
+      fp32_overwrite || ((ragged_columns || latent_grad || wide_grad) && !fp16 &&
+                         (mean >= 1536 || medium_qwen_dw1 || medium_dw2) && !prefer_ragged);
+  bool compact_wgrad = !dense && ragged_columns && !fp16 && !p.reserve_sms && n >= 2048 &&
+                       m >= 2048 && int64_t(p.rows) <= int64_t(1024) * p.groups &&
+                       int64_t(m / 128) * (n / 256) * p.groups <= std::numeric_limits<int>::max();
+  auto aligned_operands = [&] {
+    return ((reinterpret_cast<uintptr_t>(p.a) | reinterpret_cast<uintptr_t>(p.b)) % 16 == 0) &&
+           std::all_of(p.expert, p.expert + p.groups,
+                       [](const void *ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; });
+  };
+  if ((direct_tiles || dense || compact_wgrad) && !aligned_operands()) {
+    direct_tiles = dense = compact_wgrad = false;
   }
-  // The prefetch handoff keeps the input ring live across a register-only store.
-  // Use the dense path's alignment checks for both K3 projections.
-  const bool k3_tiles =
-      dense && !p.reserve_sms &&
-      ((weight_rows == 6144 && n == 3584) || (weight_rows == 3584 && n == 3072)) &&
-      transformer_engine::getenv<bool>("NVTE_MOE_K3_STREAM_WGRAD", true);
-  const bool direct_tiles = qwen_tiles || k3_tiles;
+  // Preserve main's streaming handoff for complete expert windows. The final K3
+  // window can be short. Accumulation and FP32 stores use their own epilogues.
+  // A 16-expert narrow layer has few independent weights but long, skewed
+  // reductions. Stream them in decreasing K order, alternating wave direction.
+  const bool sorted_stream = direct_tiles && p.groups == 16 && !p.accumulate && mean >= 2048;
+  const bool stream_wgrad =
+      !p.accumulate && !fp32_out && !p.reserve_sms &&
+      (sorted_stream ||
+       (dense && latent_dw && p.groups != 28 &&
+        transformer_engine::getenv<bool>("NVTE_MOE_K3_STREAM_WGRAD", true)) ||
+       (dense && p.groups == 32 && mean == 1024 && (medium_qwen_dw1 || medium_dw2)) ||
+       (direct_tiles && p.groups == p.kMaxExperts && mean >= 1024 && mean <= 1280));
+  direct_tiles = direct_tiles && !stream_wgrad;
+  const int direct_columns = direct_tiles ? (p.groups == 16 ? 1 : (n == 2048 ? 4 : 2)) : 0;
+  // Prefetch keeps a fourth 64 KiB stage resident while draining the current tile.
+  constexpr int kPrefetchBytes = 256 * 1024;
+  const bool prefetch_dw = !stream_wgrad && dense && (latent_dw || wide_grad || fp32_overwrite) &&
+                           cuda::max_shared_memory_per_block_optin() >= kPrefetchBytes;
+  // The three-stage dense epilogue only overwrites BF16. The generic grouped
+  // kernel supports both FP32 destinations and accumulation on smaller devices.
+  if (!prefetch_dw && (fp32_out || p.accumulate)) dense = false;
+  const bool add_dw = (dense || direct_tiles) && p.accumulate;
+  // Compile the medium four-column ring separately from the independent-tile
+  // mainloop so the two schedules do not share register allocation.
+  // A 64-expert input retains its full row count in both 32-pointer windows.
+  // Keep the 4096-wide ring for the larger packed batches as well.
+  const bool wide_dw1 =
+      m == 4096 && n == 8192 && mean >= 1536 && mean <= 3072 && (p.groups == 16 || p.groups == 32);
+  const bool ring_wgrad =
+      dense && !prefetch_dw &&
+      (medium_dw2 || wide_dw1 ||
+       (m == 2048 && ((n == 3072 && mean <= 1536) || (n == 4096 && mean <= 6144))));
   // Give the 32-expert long ring its own RTC cache key. Smaller groups keep mode 2.
   const bool long_w1_columns =
-      ragged_columns && !fp16 && !dense && p.groups == 32 && p.output_width == 1024 && n == 2048;
+      ragged_columns && !fp16 && !dense && p.groups == 32 && m == 1024 && n == 2048;
   const int column_mode =
       long_w1_columns ? 3 : (ragged_columns ? 2 : static_cast<int>(four_columns));
+  const bool short_qwen122 = p.reduction_rows && mean >= 128 && qwen122;
+  const bool accumulated = wgrad && p.accumulate && !fp16 && !fp32_out && !p.reserve_sms &&
+                           mean <= 4096 &&
+                           ((p.groups == 32 && (mean >= 512 || short_qwen122)) ||
+                            ((p.groups == 8 || p.groups == 16) && mean >= 1024));
+  const bool aligned_gradient = accumulated && !direct_tiles && aligned_operands();
+  const bool narrow_gradient = p.reduction_rows && mean <= 2048;
+  // Use shorter strips for smaller expert groups to keep enough independent
+  // CTAs for the last wave. The live K still comes from each expert's bounds.
+  const int accumulate_columns = [&] {
+    if (!aligned_gradient) return 0;
+    if (qwen122 || (m == 2048 && n == 4096) || (m == 4096 && n == 1024))
+      return p.groups == 32 ? 4 : 2;
+    if (mean <= 1536 && wide_projection) return p.groups == 32 ? 8 : (m == 4096 ? 2 : 4);
+    if (p.groups == 32 && narrow_gradient && m == 1280 && n == 2560) return 5;
+    if (p.groups == 32 && narrow_gradient && m == 2560 && n == 640) return 2;
+    return 0;
+  }();
+  const bool specialize = stream_wgrad || fixed_wgrad || ragged_columns || direct_tiles ||
+                          static_wgrad || dense || accumulate_columns;
+  const int common_n = fixed || specialize ? n : 0;
+  const int weight_rows = specialize ? p.output_width : 0;
   const int threads = compact_wgrad ? 256 : 512;
-  const int smem = compact_wgrad ? 98304 : 196608;
-  const auto label = concat_strings(name, "_", fp16, "_", fp32_out, "_", common_n, "_", common_k,
-                                    "_", weight_rows, "_", column_mode, "_", dense,
-                                    compact_wgrad ? "_m128" : "", direct_tiles ? "_direct" : "");
+  const int smem = compact_wgrad ? 98304 : (prefetch_dw ? kPrefetchBytes : 196608);
+  const auto label = concat_strings(
+      name, "_", fp16, "_", fp32_out, "_", common_n, "_", common_k, "_", weight_rows, "_",
+      column_mode, "_", dense, compact_wgrad ? "_m128" : "", prefetch_dw ? "_prefetch" : "",
+      sorted_stream  ? "_sorted"
+      : stream_wgrad ? "_stream"
+                     : "",
+      add_dw ? "_add" : "", ring_wgrad ? "_ring4" : "",
+      direct_tiles ? concat_strings("_direct", direct_columns) : "",
+      accumulate_columns ? concat_strings("_beta", accumulate_columns) : "", "_static",
+      static_wgrad, "_pipe", dw_pipeline);
   // Function attributes belong to a device even if its architecture shares a compiled image.
   static std::mutex mutex;
   static std::map<std::pair<int, std::string>, int> residency;
@@ -171,21 +240,30 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     auto key = std::make_pair(cuda::current_device(), label);
     auto it = residency.find(key);
     if (it == residency.end()) {
-      auto options = grouped_gemm_rtc::actlize_compiler_options();
+      auto options = grouped_gemm_rtc::mega_moe_compiler_options();
       options.insert(options.end(),
-                     {"-DNVTE_GG_ARCH=89", "-DNVTE_GG_N_EXPAND=0",
+                     {"-DNVTE_GG_ARCH=89",
+                      "-DNVTE_GG_N_EXPAND=0",
                       concat_strings("-DNVTE_GG_TRANS_A=", int(wgrad)),
                       concat_strings("-DNVTE_GG_TRANS_B=", int(recompute)),
                       concat_strings("-DNVTE_GG_OUT_FP32=", int(fp32_out)),
                       concat_strings("-DNVTE_MOE_FP16=", int(fp16)),
                       concat_strings("-DNVTE_GG_COMMON_K=", recompute ? 0 : common_k),
                       concat_strings("-DNVTE_MOE_WEIGHT_ROWS=", weight_rows),
+                      concat_strings("-DNVTE_MOE_STATIC_WGRAD=", static_cast<int>(static_wgrad)),
+                      concat_strings("-DNVTE_MOE_DW_PIPELINE=", static_cast<int>(dw_pipeline)),
                       concat_strings("-DNVTE_MOE_FOUR_COLUMNS=", column_mode),
                       concat_strings("-DNVTE_MOE_DENSE_WGRAD=", static_cast<int>(dense)),
+                      concat_strings("-DNVTE_MOE_DW_RING=", static_cast<int>(ring_wgrad)),
                       concat_strings("-DNVTE_MOE_WGRAD_M128=", static_cast<int>(compact_wgrad)),
                       concat_strings("-DNVTE_MOE_COMMON_N=", common_n),
-                      concat_strings("-DNVTE_MOE_COMMON_K=", common_k)});
-      if (direct_tiles) options.emplace_back("-DNVTE_MOE_DIRECT_WGRAD=1");
+                      concat_strings("-DNVTE_MOE_COMMON_K=", common_k),
+                      concat_strings("-DNVTE_MOE_STREAM_WGRAD=", int(stream_wgrad)),
+                      concat_strings("-DNVTE_MOE_SORTED_WGRAD=", int(sorted_stream)),
+                      concat_strings("-DNVTE_MOE_DW_ADD=", int(add_dw)),
+                      concat_strings("-DNVTE_MOE_DW_PREFETCH=", int(prefetch_dw)),
+                      concat_strings("-DNVTE_MOE_ACCUMULATE_COLUMNS=", accumulate_columns),
+                      concat_strings("-DNVTE_MOE_DIRECT_WGRAD=", direct_columns)});
       manager.compile(label, name, string_code_mega_moe_backward_gemm_cu,
                       "mega_moe_backward_gemm.cu", options,
                       {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"},
@@ -198,13 +276,17 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
     }
     blocks_per_sm = it->second;
   }
-  // Compact weight gradients can run two CTAs per CU.
+  // Compact weight gradients can run two persistent CTAs per CU.
   const int sm = cuda::sm_count();
   int blocks = sm;
   if (wgrad) {
     const int64_t count = tiles(p.output_width, 256) * tiles(p.input_width, 256) * p.groups;
     // Leave the requested CUs available for the concurrent source-gradient return.
-    blocks = int(std::min<int64_t>(std::max(1, sm - p.reserve_sms), count));
+    const bool ragged_qwen122 = accumulate_columns == 4 && qwen122 && p.reduction_rows &&
+                                mean >= 1024 && mean <= 1536 && mean % 256;
+    // Extra CTAs redistribute uneven expert reductions as each CU finishes its tiles.
+    const int grid = ragged_qwen122 ? 4 * sm : std::max(1, sm - p.reserve_sms);
+    blocks = direct_tiles ? int(count / direct_columns) : int(std::min<int64_t>(grid, count));
   }
   // Give the scheduler one CTA per run of adjacent columns. The compact
   // path has no reserved SMs, and experts can have different K lengths.

@@ -49,7 +49,7 @@ struct NvteNativeGrouped {
     return stride;
   }
 
-  template <bool ShortReduction = false>
+  template <bool ShortReduction = false, bool StageOutput = false>
   CUTLASS_DEVICE static void run_nexpand(NativeExpert e, int mi, int ni, char* smem,
                                          int columns = 4) {
     using namespace cute;
@@ -77,14 +77,24 @@ struct NvteNativeGrouped {
                            make_coord(_, _));
     Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
     // Consecutive columns share one ring. The last column drains it.
-    mainloop.template compute_nexpand<ShortReduction>(
+    mainloop.template compute_nexpand<ShortReduction, StageOutput>(
         acc, ga, gb, size<2>(ga), tid, smem,
-        [&](int column) {
+        [&](int column, auto... stages) {
           auto coordinate = make_coord(mi, ni + column, _, 0);
-          Epilogue::store_full_tile(
-              dst, e.m, e.n, TileShape{}, coordinate, acc, mma, tid);
+          if constexpr (StageOutput) {
+            static_assert(BM == 256 && BN == 256 && BK == 64 && sizeof(ElementD) == 2);
+            auto buffers = cute::make_tuple(stages...);
+            const int phase = get<0>(buffers);
+            Epilogue::accumulate_bf16_quarters(dst, e.m, e.n, mi, ni + column, acc, mma, tid, phase,
+                                               get<1>(buffers), get<2>(buffers), get<3>(buffers),
+                                               get<4>(buffers));
+            if (phase != 2) return;
+          } else {
+            Epilogue::store_full_tile(dst, e.m, e.n, TileShape{}, coordinate, acc, mma, tid);
+          }
           clear(acc);
-        }, ni, columns);
+        },
+        ni, columns);
     cp_async_wait<0>();
     __syncthreads();
   }
@@ -103,6 +113,28 @@ struct NvteNativeGrouped {
     int k = CommonK;
   };
 
+  // Both the ordinary stream and the delayed gradient epilogue consume these tiles.
+  template <int M, int N>
+  CUTLASS_DEVICE static auto stream_operands(OutputTile t) {
+    using namespace cute;
+    const int k = CommonK ? CommonK : t.k;
+    auto da = packed_stride<typename Mainloop::InternalStrideA>(M, k);
+    auto db = packed_stride<typename Mainloop::InternalStrideB>(N, k);
+    auto a =
+        make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(t.a)), make_shape(M, k), da);
+    auto b =
+        make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(t.b)), make_shape(N, k), db);
+    auto pos = make_coord(t.mi, t.ni, _);
+    auto ga = local_tile(make_mix_tensor_like(a), TileShape{}, pos, Step<_1, Underscore, _1>{});
+    auto gb = local_tile(make_mix_tensor_like(b), TileShape{}, pos, Step<Underscore, _1, _1>{});
+    struct Inputs {
+      Mainloop loop;
+      decltype(ga) a;
+      decltype(gb) b;
+    };
+    return Inputs{Mainloop(make_shape(M, N, k), da, db), ga, gb};
+  }
+
   template <int M, int N, class Fetch>
   CUTLASS_DEVICE static void run_stream(int id, int stride, int work, Fetch fetch, char* smem) {
     using namespace cute;
@@ -110,24 +142,6 @@ struct NvteNativeGrouped {
     static_assert(M % BM == 0 && N % BN == 0);
     if (id >= work) return;
     const int tid = static_cast<int>(threadIdx.x);
-    auto operands = [&](OutputTile t) {
-      const int k = CommonK ? CommonK : t.k;
-      auto da = packed_stride<typename Mainloop::InternalStrideA>(M, k);
-      auto db = packed_stride<typename Mainloop::InternalStrideB>(N, k);
-      auto a =
-          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(t.a)), make_shape(M, k), da);
-      auto b =
-          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(t.b)), make_shape(N, k), db);
-      auto pos = make_coord(t.mi, t.ni, _);
-      auto ga = local_tile(make_mix_tensor_like(a), TileShape{}, pos, Step<_1, Underscore, _1>{});
-      auto gb = local_tile(make_mix_tensor_like(b), TileShape{}, pos, Step<Underscore, _1, _1>{});
-      struct Inputs {
-        Mainloop loop;
-        decltype(ga) a;
-        decltype(gb) b;
-      };
-      return Inputs{Mainloop(make_shape(M, N, k), da, db), ga, gb};
-    };
     auto can_prefetch = [](int k) { return k >= 3 * BK && k % BK == 0; };
     TiledMma mma;
     int read = 0;
@@ -140,8 +154,8 @@ struct NvteNativeGrouped {
       const int k = CommonK ? CommonK : cur.k;
       if (can_prefetch(k)) {
         const bool link = more && can_prefetch(CommonK ? CommonK : after.k);
-        auto data = operands(cur);
-        auto next = operands(link ? after : cur);
+        auto data = stream_operands<M, N>(cur);
+        auto next = stream_operands<M, N>(link ? after : cur);
         auto acc = partition_fragment_C(mma, take<0, 2>(TileShape{}));
         clear(acc);
         data.loop.template operator()<0, true>(
@@ -235,7 +249,8 @@ struct NvteNativeGrouped {
                                TileShape{}, coordinate, acc, mma, tid, e.alpha, e.beta, aligned,
                                smem, Int<SharedStorageSize>{});
     }
-    __syncthreads();
+    // Full tiles store directly from registers. Only the general epilogue can reuse smem.
+    if constexpr (!FullOutput) __syncthreads();
   }
 
   CUTLASS_DEVICE void operator()(Params const& p, char* smem) {

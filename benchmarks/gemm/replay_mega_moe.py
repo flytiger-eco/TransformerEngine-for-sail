@@ -169,6 +169,8 @@ def replay(args, device):
     dy = torch.randn_like(x)
     grad_enabled = shard["grad_enabled"]
 
+    # Older tags and wheels use grad mode alone to select the forward path.
+    options = {"training": True} if shard.get("training_forward") else {}
     training = grad_enabled and bool(params)
     modes = [None] * world
     dist.all_gather_object(modes, training)
@@ -182,7 +184,7 @@ def replay(args, device):
 
     def megamoe_forward():
         with torch.set_grad_enabled(grad_enabled):
-            return op(x, ids, probs, weights[:e], weights[e:], ep_group=group)
+            return op(x, ids, probs, weights[:e], weights[e:], ep_group=group, **options)
 
     def backward(y):
         return torch.autograd.grad(y, params, dy) if grad_enabled and params else ()
