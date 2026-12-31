@@ -449,7 +449,13 @@ The V900 NN path uses the PPU 1.7 AIU tensor load with cache policy 2 for
 the B operand of all six GEMMs. Projection weights use an unswizzled map
 over the prepacked 128-byte rows. DeepSeek and Qwen save X and the
 activation as contiguous SW128 panels during columnwise quantization.
-This layout is independent of the K48 switches. K3 uses strided dW
+During FC1, each NN activation helper reuses the expert bounds for its
+256-row panel and reads four aligned FP32 routing probabilities at once.
+For K3 with all-K48, FC2 interleaves eight stripes within each expert
+when there are at least 16 padded panels per local expert on average.
+Other modes keep the 32-panel threshold.
+
+The saved activation layout is independent of the K48 switches. K3 uses strided dW
 input maps with hardware SW128. Two consecutive CTAs work on adjacent 256-row tiles
 sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.
 Qwen dW2 also pairs rows in dX-only mixed K mode for both BF16 and FP32.

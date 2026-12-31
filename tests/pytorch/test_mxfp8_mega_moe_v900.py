@@ -556,12 +556,13 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         torch.nn.Parameter(rand(14, m, n, std=n**-0.5)) for m, n in [(6144, 3584), (3584, 3072)]
     ]
     # Cover the old 18/21/27 and current 15/33 pull boundaries. Even CTAs
-    # without a row must publish the last one-panel batch. At 448 panels
-    # FC2 interleaves stripes. K3 first publishes a dH prefix at nine
+    # without a row must publish the last one-panel batch. For 14 local
+    # experts, K3 FC2 starts interleaving at 448 panels by default and
+    # 224 with all-K48. K3 first publishes a dH prefix at nine
     # panels with 100 compute CTAs and 24 columns per panel.
     if case not in ("random", "direct"):
         panels = {
-            "scatter": (447, 448, 449, 4, 5, 6, 7, 0),
+            "scatter": (447, 448, 449, 223, 224, 225, 7, 0),
             "pull": (20, 21, 22, 26, 27, 28, 1, 0),
             "split": (17, 18, 19, 32, 33, 34, 8, 0),
             "padding": (29, 30, 31, 44, 45, 46, 13, 0),
@@ -676,6 +677,14 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         for got, expected in zip(mixed[3:], result[3:], strict=True):
             denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
             assert torch.linalg.vector_norm(got.float() - expected.float()) <= 1e-3 * denom
+
+    if case == "scatter":
+        # The new stripe order must write the same local and peer slots.
+        # FWD already uses K48, so every output bit must match.
+        del ref
+        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+        monkeypatch.setenv("NVTE_V900_MOE_EARLY_ROUTE", "0")
+        torch.testing.assert_close(step(True)[0], result[0], rtol=0, atol=0)
 
     if case == "dx_only":
         # Reuse both W packs and switch dH and FP32 dW2 without changing

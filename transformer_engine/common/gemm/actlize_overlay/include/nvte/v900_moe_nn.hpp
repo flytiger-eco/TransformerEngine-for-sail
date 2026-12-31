@@ -176,10 +176,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
     if (j < count && (separate ? !Producer || threadIdx.x == 256 : threadIdx.x <= 256)) {
       int panel = j / cols + (Finish ? mid : 0);
       if constexpr (overlap && Scatter && !Back) {
-        // Spread simultaneous FC2 stores across destination ranks. Below
-        // four panels per expert per peer, contiguous traversal is faster.
+        // Spread simultaneous FC2 stores across destination ranks. K3
+        // with all-K48 benefits from striping at two panels per peer.
         constexpr int peers = 8;
-        if (e.m >= 4 * 256 * peers * int(a.experts)) {
+        // Use the active panel count on this path. A guarded launch
+        // reserves more rows than the actual route may contain.
+        constexpr bool k3 = NVTE_MOE_ALL_K48 && H == 3584;
+        const int panels = k3 ? mid : e.m / 256;
+        if (panels >= (k3 ? 2 : 4) * peers * int(a.experts)) {
           const int g = reinterpret_cast<const int*>(a.tiles)[panel];
           const auto* offsets = reinterpret_cast<const int*>(a.offsets);
           const int lo = offsets[g] / 256, hi = offsets[g + 1] / 256;

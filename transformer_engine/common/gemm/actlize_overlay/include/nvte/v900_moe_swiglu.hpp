@@ -408,31 +408,30 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
                                         int end, int stride) {
   const int lane = threadIdx.x % 32;
   constexpr int tiles = Width / 32;
+#if NVTE_MOE_NN
+  // Each FC1 helper stays within one aligned M256 panel. Its 32-row
+  // squares share the same expert, scale base and column stride.
+  static_assert(Width == 128);
+  const int expert = reinterpret_cast<const int*>(args.tiles)[m / 256];
+  const auto* offsets = reinterpret_cast<const int*>(args.offsets);
+  const int first = offsets[expert], height = offsets[expert + 1] - first;
+  auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32 - 9) * HalfPanelBytes);
+  auto* row = reinterpret_cast<Byte*>(args.act);
+  auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+  auto* col = reinterpret_cast<Byte*>(args.act_col);
+  auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
+#endif
   for (int j = begin; j < end; j += stride) {
     int x0 = n + j % tiles * 32, y0 = m + j / tiles * 32;
     const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
 #if NVTE_MOE_NN
-    // Packed routing probabilities start at an aligned allocation. Each
-    // DeepSeek lane uses four consecutive rows starting at a multiple of 4.
-    float weights[4];
-    if constexpr (H == 5120) {
-      const float4 p = *reinterpret_cast<const float4*>(probs + y);
-      weights[0] = p.x;
-      weights[1] = p.y;
-      weights[2] = p.z;
-      weights[3] = p.w;
-    }
+    // Packed probabilities are aligned and each lane starts at a
+    // multiple of four rows, including in the last padded panel.
+    const float4 p = *reinterpret_cast<const float4*>(probs + y);
+    const float weights[4] = {p.x, p.y, p.z, p.w};
     // Keep the rounded BF16 values until both column halves are encoded.
-    const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
-    const auto* offsets = reinterpret_cast<const int*>(args.offsets);
-    const int first = offsets[expert], height = offsets[expert + 1] - first;
-    auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32 - 9) * HalfPanelBytes);
-    auto* row = reinterpret_cast<Byte*>(args.act);
-    auto* sr = reinterpret_cast<Byte*>(args.act_sf);
-    auto* col = reinterpret_cast<Byte*>(args.act_col);
-    auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
     Byte scale = 0;
     uint4 saved[4];
 #pragma unroll
@@ -441,8 +440,7 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
-        const float p = H == 5120 ? weights[i] : probs[y + i];
-        v[q] = activation(gate + U(y + i) * (2 * I) + x, p);
+        v[q] = activation(gate + U(y + i) * (2 * I) + x, weights[i]);
         saved[i] = v[q];
       }
       const auto data = quantize_pair(v[0], v[1]);
