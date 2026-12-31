@@ -520,3 +520,60 @@ def fp16_mega_moe(
         torch.float16,
         _fp16_forward,
     )
+
+
+def zero_cta_mega_moe(
+    x: Tensor,
+    expert_ids: Tensor,
+    routing_weights: Tensor,
+    fc1_weights: Sequence[Tensor],
+    fc2_weights: Sequence[Tensor],
+    *,
+    ep_group: torch.distributed.ProcessGroup,
+    capacity: int,
+    schedule=None,
+    weight_gate=None,
+) -> Tensor:
+    """Compute routed SwiGLU experts with two chunks and FP32 main-gradient accumulation.
+
+    The caller supplies BF16 tokens [T,H], group-global int64 expert IDs [T,K],
+    FP32 route weights [T,K] and local expert matrices [2I,H] and [H,I] in
+    group-rank order. Capacity is the two-chunk route budget per peer. The
+    optional schedule and weight gate connect caller-owned overlap streams.
+    Every rank must use the same precision, transport and packet sizes.
+    """
+    from ._mega_moe_ppu.direct_pipelined import DirectPipelinedExperts, expert_weight_gate
+
+    if os.environ.get("MEGA_MOE_PCCL_ZERO_CTA") != "1":
+        raise ValueError("Zero-CTA requires the registered PCCL training transport")
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
+        raise ValueError("Expected a BF16 token matrix on the PPU")
+    if (
+        expert_ids.ndim != 2
+        or expert_ids.shape != routing_weights.shape
+        or expert_ids.size(0) != x.size(0)
+        or not expert_ids.size(1)
+    ):
+        raise ValueError("Expert IDs and routing weights must both have shape [tokens, top_k]")
+    if expert_ids.dtype != torch.int64 or routing_weights.dtype != torch.float32:
+        raise ValueError("Expected int64 expert IDs and FP32 routing weights")
+    if expert_ids.device != x.device or routing_weights.device != x.device:
+        raise ValueError("Routing data and tokens must be on the same device")
+    if ep_group is None or capacity <= 0 or capacity % 2:
+        raise ValueError("An EP group and a positive even peer capacity are required")
+    if len(fc1_weights) == 0 or len(fc1_weights) != len(fc2_weights):
+        raise ValueError("Expected one FC1 and FC2 matrix per local expert")
+    weights = (*fc1_weights, *fc2_weights)
+    if weight_gate is None:
+        weight_gate = expert_weight_gate(weights)
+    return DirectPipelinedExperts.apply(
+        x, expert_ids, routing_weights, ep_group, capacity, 2, len(fc1_weights),
+        schedule, weight_gate, *weights,
+    )
+
+
+def close_zero_cta_workspaces():
+    """Collectively release native training windows before group destruction."""
+    from ._mega_moe_ppu.pccl_zero_cta import close_workspaces
+
+    close_workspaces()

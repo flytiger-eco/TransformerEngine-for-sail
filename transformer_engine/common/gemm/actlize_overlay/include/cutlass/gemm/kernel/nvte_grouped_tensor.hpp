@@ -101,21 +101,27 @@ struct NvteNativeGrouped {
     int ni;
     int mi = 0;
     int k = CommonK;
+    int valid_rows = BM;
   };
 
-  template <int M, int N, class Fetch>
-  CUTLASS_DEVICE static void run_stream(int id, int stride, int work, Fetch fetch, char* smem) {
+  template <int M, int N, class Fetch, class Store = decltype(nullptr)>
+  CUTLASS_DEVICE static void run_stream(int id, int stride, int work, Fetch fetch, char* smem,
+                                        Store store = nullptr) {
+    constexpr bool PackedRows = !cute::is_same_v<Store, decltype(nullptr)>;
     using namespace cute;
-    static_assert(BM == 256 && BN == 256 && BK == 64 && Mainloop::DispatchPolicy::Stages == 3);
+    constexpr int stages = Mainloop::DispatchPolicy::Stages;
+    static_assert(BM == 256 && BK == 64 &&
+                  ((BN == 256 && stages == 3) || (BN == 128 && stages == 2)));
     static_assert(M % BM == 0 && N % BN == 0);
     if (id >= work) return;
     const int tid = static_cast<int>(threadIdx.x);
     auto operands = [&](OutputTile t) {
       const int k = CommonK ? CommonK : t.k;
-      auto da = packed_stride<typename Mainloop::InternalStrideA>(M, k);
+      const int rows = PackedRows ? t.valid_rows : M;
+      auto da = packed_stride<typename Mainloop::InternalStrideA>(rows, k);
       auto db = packed_stride<typename Mainloop::InternalStrideB>(N, k);
       auto a =
-          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(t.a)), make_shape(M, k), da);
+          make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(t.a)), make_shape(rows, k), da);
       auto b =
           make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(t.b)), make_shape(N, k), db);
       auto pos = make_coord(t.mi, t.ni, _);
@@ -126,7 +132,7 @@ struct NvteNativeGrouped {
         decltype(ga) a;
         decltype(gb) b;
       };
-      return Inputs{Mainloop(make_shape(M, N, k), da, db), ga, gb};
+      return Inputs{Mainloop(make_shape(rows, N, k), da, db), ga, gb};
     };
     auto can_prefetch = [](int k) { return k >= 3 * BK && k % BK == 0; };
     TiledMma mma;
@@ -144,12 +150,16 @@ struct NvteNativeGrouped {
         auto next = operands(link ? after : cur);
         auto acc = partition_fragment_C(mma, take<0, 2>(TileShape{}));
         clear(acc);
-        data.loop.template operator()<0, true>(
+        data.loop.template operator()<0, stages == 3, false, PackedRows && stages == 3>(
             acc, data.a, data.b, acc, make_coord_iterator(shape<2>(data.a)), k / BK,
             make_coord(BM, BN, 0), tid, smem, next, &read, loaded, link);
         // Only the register-to-global store can run over a live input ring.
-        Epilogue::store_full_tile(reinterpret_cast<ElementD*>(cur.d), M, N, TileShape{},
-                                  make_coord(cur.mi, cur.ni, _, 0), acc, mma, tid);
+        if constexpr (PackedRows) {
+          store(cur, acc, mma, tid);
+        } else {
+          Epilogue::store_full_tile(reinterpret_cast<ElementD*>(cur.d), M, N, TileShape{},
+                                    make_coord(cur.mi, cur.ni, _, 0), acc, mma, tid);
+        }
         loaded = link;
         if (!link) {
           cp_async_wait<0>();
@@ -172,6 +182,42 @@ struct NvteNativeGrouped {
       if (!more) break;
       cur = after;
     }
+  }
+
+  // Keep the register fragment live across disjoint K segments or a fused epilogue.
+  template <bool IssueEarly = false, bool Segmented = false, class Fragment>
+  CUTLASS_DEVICE static void accumulate_tile(const NativeExpert& e, int mi, int ni,
+                                             char* smem, Fragment& acc) {
+    using namespace cute;
+    const int tid = int(threadIdx.x);
+    const auto coordinate = make_coord(mi, ni, _, 0);
+    const int rows = e.m - BM * mi, cols = e.n - BN * ni;
+    if (e.k > 0) {
+      auto da = packed_stride<typename Mainloop::InternalStrideA>(e.m, e.k);
+      auto db = packed_stride<typename Mainloop::InternalStrideB>(e.n, e.k);
+      auto a = make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(e.a)),
+                           make_shape(e.m, e.k), da);
+      auto b = make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(e.b)),
+                           make_shape(e.n, e.k), db);
+      auto ga = local_tile(make_mix_tensor_like(a), TileShape{}, take<0,3>(coordinate),
+                           Step<_1, Underscore, _1>{});
+      auto gb = local_tile(make_mix_tensor_like(b), TileShape{}, take<0,3>(coordinate),
+                           Step<Underscore, _1, _1>{});
+      Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
+      int k_tiles = size<2>(ga);
+      auto residue = make_coord(rows, cols, e.k - int64_t(k_tiles) * BK);
+      if constexpr (IssueEarly) {
+        mainloop.template operator()<0, true>(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)),
+                                              k_tiles, residue, tid, smem);
+      } else if constexpr (Segmented) {
+        mainloop.template operator()<0, false, true, true>(
+            acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), k_tiles, residue, tid, smem);
+      } else {
+        mainloop(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), k_tiles, residue, tid, smem);
+      }
+    }
+    cp_async_wait<0>();
+    __syncthreads();
   }
 
   template <bool FullOutput = false, bool IssueEarly = false>
@@ -198,29 +244,7 @@ struct NvteNativeGrouped {
     TiledMma mma;
     auto acc = partition_fragment_C(mma, take<0, 2>(TileShape{}));
     clear(acc);
-    if (e.k > 0) {
-      auto da = packed_stride<typename Mainloop::InternalStrideA>(e.m, e.k);
-      auto db = packed_stride<typename Mainloop::InternalStrideB>(e.n, e.k);
-      auto a = make_tensor(make_gmem_ptr(reinterpret_cast<const ElementA*>(e.a)),
-                           make_shape(e.m, e.k), da);
-      auto b = make_tensor(make_gmem_ptr(reinterpret_cast<const ElementB*>(e.b)),
-                           make_shape(e.n, e.k), db);
-      auto ga = local_tile(make_mix_tensor_like(a), TileShape{}, take<0,3>(coordinate),
-                           Step<_1, Underscore, _1>{});
-      auto gb = local_tile(make_mix_tensor_like(b), TileShape{}, take<0,3>(coordinate),
-                           Step<Underscore, _1, _1>{});
-      Mainloop mainloop(make_shape(e.m, e.n, e.k), da, db);
-      int k_tiles = size<2>(ga);
-      auto residue = make_coord(rows, cols, e.k - int64_t(k_tiles) * BK);
-      if constexpr (IssueEarly) {
-        mainloop.template operator()<0, true>(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)),
-                                              k_tiles, residue, tid, smem);
-      } else {
-        mainloop(acc, ga, gb, acc, make_coord_iterator(shape<2>(ga)), k_tiles, residue, tid, smem);
-      }
-    }
-    cp_async_wait<0>();
-    __syncthreads();
+    accumulate_tile<IssueEarly>(e, mi, ni, smem, acc);
     auto* dst = reinterpret_cast<ElementD*>(e.d);
     bool aligned = e.d % 16 == 0 && (uint64_t(e.n) * sizeof(ElementD)) % 16 == 0;
     if constexpr (FullOutput) {

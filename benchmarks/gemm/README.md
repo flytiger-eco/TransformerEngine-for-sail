@@ -556,3 +556,36 @@ I=3072 and eight source tags. To add a model case, place its `.tags` under
 call key and a unique model/call label to `qa/L0_pytorch_mega_moe_rtc/cases.txt`. Numerical failures
 block the job. Manual and perf/refactor runs also enforce a 5% total latency
 regression threshold.
+
+### Routed expert training with Zero-CTA on PPU
+
+The caller owns the router, auxiliary loss and shared expert. Pass the router's
+global expert IDs and probabilities for 1–8 routes per token. The EP8 setup
+uses BF16 tokens [T, 2048] and contiguous, trainable BF16 expert weights
+FC1 [1024, 2048] and FC2 [2048, 512] with FP32 main gradient buffers.
+Use the same two-chunk capacity and precision schedule on all ranks.
+
+```python
+from transformer_engine.pytorch.mega_moe import zero_cta_mega_moe, close_zero_cta_workspaces
+
+routed = zero_cta_mega_moe(
+    x, expert_ids.long(), probabilities.float(), fc1_weights, fc2_weights,
+    ep_group=ep_group, capacity=routes_per_peer,
+)
+output = routed + shared_output
+output.backward(dy)
+# After the final backward on all healthy ranks, before group destruction:
+close_zero_cta_workspaces()
+```
+
+Install TurboX and point `MEGA_MOE_PCCL_ZERO_CTA_LIB` to the external
+PCCL bridge exporting `zero_cta_*`. Live dispatch also needs
+`MEGA_MOE_LIVE_DISPATCH_LIB` pointing to the `live_dispatch_*` bridge.
+Set `MEGA_MOE_PCCL_ZERO_CTA=1`, `MEGA_MOE_FUSED_RETURN=1` and a positive
+`MEGA_MOE_COMPACT_TOKEN_CAPACITY` per peer per chunk on all ranks.
+BF16 uses TE's grouped RTC overlay. FP8 (`MEGA_MOE_FP8_BLOCK_SIZE=128`
+and `MEGA_MOE_SEGMENTED_WGRAD=1`) uses Actlize
+with independent scales per token and 128 channels, and 128×128 weight
+blocks. Set `MEGA_MOE_FP8_TOKEN_SCALE_FORMAT` to `ue8m0` or `bf16` with
+the fused packet encoders. The EP8 training replay uses FP8 FC1 and BF16
+FC2 weight gradients. Shared activation scales are unsupported.

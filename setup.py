@@ -14,6 +14,7 @@ from typing import List, Tuple
 
 import setuptools
 from wheel.bdist_wheel import bdist_wheel
+from setuptools.command.build_py import build_py
 
 from build_tools.build_ext import CMakeExtension, get_build_ext
 from build_tools.te_version import te_version
@@ -47,6 +48,22 @@ elif "jax" in frameworks:
 
 CMakeBuildExtension = get_build_ext(BuildExtension)
 archs = cuda_archs()
+
+
+class BuildPy(build_py):
+    """Ship the PPU kernel headers used by the Zero-CTA runtime compiler."""
+
+    def run(self):
+        super().run()
+        package = Path(self.build_lib) / "transformer_engine/pytorch/_mega_moe_ppu"
+        source = Path(__file__).parent / "3rdparty/actlize"
+        if (package / "grouped_gemm.py").is_file() and (source / "include").is_dir():
+            target = package / "csrc/include/actlize"
+            for relative in ("include", "tools/util/include"):
+                shutil.copytree(source / relative, target / relative, dirs_exist_ok=True)
+            shutil.copy2(source / "LICENSE.txt", target)
+            overlay = Path(__file__).parent / "transformer_engine/common/gemm/actlize_overlay/include"
+            shutil.copytree(overlay, target.parent / "rtc", dirs_exist_ok=True)
 
 
 class TimedBdist(bdist_wheel):
@@ -447,7 +464,7 @@ if __name__ == "__main__":
         long_description=long_description,
         long_description_content_type="text/x-rst",
         ext_modules=ext_modules,
-        cmdclass={"build_ext": CMakeBuildExtension, "bdist_wheel": TimedBdist},
+        cmdclass={"build_py": BuildPy, "build_ext": CMakeBuildExtension, "bdist_wheel": TimedBdist},
         python_requires=f">={min_python_version_str()}",
         classifiers=["Programming Language :: Python :: 3"],
         install_requires=install_requires,

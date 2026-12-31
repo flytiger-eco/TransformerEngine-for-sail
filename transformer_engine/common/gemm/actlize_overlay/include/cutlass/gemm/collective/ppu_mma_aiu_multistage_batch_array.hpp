@@ -213,7 +213,7 @@ struct CollectiveMma<
   // A split CTA may reserve some warps for the previous tile's epilogue.
   // A zero count retains the CTA-wide barriers of a regular collective.
   template <int MmaThreads = 0, bool IssueEarly = false, bool SingleIssuer = false,
-            class FrgTensorD, class TensorA, class TensorB, class FrgTensorC, class KTileIterator,
+            bool SeparateTail = false, class FrgTensorD, class TensorA, class TensorB, class FrgTensorC, class KTileIterator,
             class ResidueMNK, class Next = NoPrefetch>
   CUTLASS_DEVICE void operator()(FrgTensorD& accum, TensorA gA, TensorB gB,
                                  FrgTensorC const& src_accum, KTileIterator k_tile_iter,
@@ -286,7 +286,7 @@ struct CollectiveMma<
     constexpr int prefill = early_issue ? DispatchPolicy::Stages - 1 : DispatchPolicy::Stages;
     // A linked CTA inherits a rotated ring. Its previous tile already
     // issued the prologue and waited for the first stage at the last MMA.
-    static_assert(!linked || (early_issue && DispatchPolicy::Stages == 3));
+    static_assert(!linked || prefill == 2);
     const int base = linked ? *ring : 0;
     if (linked && preloaded) {
       k_tile = prefill;
@@ -371,8 +371,8 @@ struct CollectiveMma<
     // (K_BLOCK_MAX - 2 would never match and the loop would never advance).
     constexpr int K_ISSUE_BLOCK = (K_BLOCK_MAX == 1) ? 0 : K_BLOCK_MAX - 2;
 
-    auto issue_next = [&]() {
-      if (k_tile_count > 0) {
+    auto issue_next = [&](auto steady) {
+      if (steady || k_tile_count > 0) {
         copy_aiu<SplitAIU>(
           gmem_tiled_copy_A, tAgA(_,_,_,k_tile), tAsA(_,_,_,smem_pipe_write),
           gmem_tiled_copy_B, tBgB(_,_,_,k_tile), tBsB(_,_,_,smem_pipe_write),
@@ -391,9 +391,9 @@ struct CollectiveMma<
       cp_async_fence();
     };
 
-    auto process_kblock_iterations = [&](auto k_block) {
+    auto process_kblock_iterations = [&](auto k_block, auto steady, auto final_tile) {
       if constexpr (early_issue) {
-        if (k_block == 0) issue_next();
+        if (k_block == 0) issue_next(steady);
       }
       // At the last k_block of this tile the next register block (0) belongs to
       // the next smem tile: re-slice the read view before the next prefetch.
@@ -405,7 +405,7 @@ struct CollectiveMma<
 
       // Skip the smem->regs prefetch of the last k_block of the last k-tile:
       // no consumer is left for it.
-      bool is_last_k_block = (k_block == K_BLOCK_MAX - 1) && (k_tile_count == -prefill);
+      bool is_last_k_block = (k_block == K_BLOCK_MAX - 1) && (final_tile || (!steady && k_tile_count == -prefill));
       if (!is_last_k_block) {
         if constexpr (K_BLOCK_MAX == 1) {
           // Single k_block per tile: the tile about to be prefetched was
@@ -431,12 +431,20 @@ struct CollectiveMma<
 
       // Make the next read stage visible before any warp fetches from it.
       // All warps have finished reading the old stage when this barrier retires.
-      if (k_block == K_ISSUE_BLOCK) {
+      if (!final_tile && k_block == K_ISSUE_BLOCK) {
         // Commit the smem for smem_pipe_read
-        cp_async_wait<DispatchPolicy::Stages-2>();
-        sync_mma();
-
-        if constexpr (!early_issue) issue_next();
+        if constexpr (linked && DispatchPolicy::Stages == 2) {
+          // Finish reading this slot before reusing it. Only the older
+          // of the two committed groups feeds the next register load.
+          sync_mma();
+          issue_next(steady);
+          cp_async_wait<1>();
+          sync_mma();
+        } else {
+          cp_async_wait<DispatchPolicy::Stages-2>();
+          sync_mma();
+          if constexpr (!early_issue) issue_next(steady);
+        }
         // Advance the tile
         --k_tile_count;
         ++k_tile;
@@ -453,8 +461,36 @@ struct CollectiveMma<
     //
     // Split out the first loop iteration to facilitate the use of mm instructions
     for_each(make_int_sequence<K_BLOCK_MAX >{}, [&] (auto k_block) {
-      process_kblock_iterations(k_block);
+      process_kblock_iterations(k_block, false_type{}, false_type{});
     }); // for_each
+
+    // Before the drain, every load targets the current tile.
+    // Keep the successor and final-fragment predicates out of this loop.
+    if constexpr (SeparateTail) {
+      CUTLASS_PRAGMA_NO_UNROLL
+      while (k_tile_count > 0) {
+        for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
+          process_kblock_iterations(k_block, true_type{}, false_type{});
+        });
+      }
+    }
+
+    // For a detached reduction, the caller already drains and synchronizes
+    // before reusing the operands. The final MMA has no successor load.
+    if constexpr (SeparateTail && !linked) {
+      CUTLASS_PRAGMA_NO_UNROLL
+      while (k_tile_count > 1 - prefill) {
+        for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto block) {
+          process_kblock_iterations(block, false_type{}, false_type{});
+        });
+      }
+      if (k_tile_count == 1 - prefill) {
+        for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto block) {
+          process_kblock_iterations(block, false_type{}, true_type{});
+        });
+      }
+      return;
+    }
 
     // With a common compile-time reduction length, one complete three-stage
     // rotation exposes fixed shared-memory offsets to the compiler.
@@ -468,7 +504,7 @@ struct CollectiveMma<
       //
       // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block) {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, false_type{}, false_type{});
       }); // for_each
     }
 
