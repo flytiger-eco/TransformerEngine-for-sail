@@ -800,8 +800,8 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     cache = {}
 
     def run(split, mask=None):
-        # dH uses the same K32 reduction in both cases. Switching only dX
-        # to mixed K also selects the split launch on these shapes.
+        # With ALL_K48 off, switching dX to mixed K selects the split
+        # launch on these shapes without changing the K32 dH reduction.
         monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(split)))
         x.grad = p.grad = None
         for index, w in enumerate((*a, *b)):
@@ -839,26 +839,27 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     trimmed = run(True)
     for got, expected in zip(trimmed, full, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
-    if h == 3584 and not accumulate:
-        # Exercise K3's linear tile traversal. dW2 has identical inputs.
-        # dW1 consumes the activation gradient, which now also uses K48.
-        del trimmed
-        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
-        linear = run(True)
-        for index, (got, expected) in enumerate(zip(linear, full, strict=True)):
-            if index >= len(counts):
-                torch.testing.assert_close(got, expected, rtol=0, atol=0)
-            else:
-                denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
-                assert torch.linalg.vector_norm(got.float() - expected.float()) <= 0.01 * denom
+    del trimmed, got
     if e == 96 and accumulate:
-        del trimmed, got
         for mask in (1, 2):
             with patch.object(rtc, "_bulk_dw_mask", return_value=mask):
                 isolated = run(True, mask)
             for got, expected in zip(isolated, full, strict=True):
                 torch.testing.assert_close(got, expected, rtol=0, atol=0)
             del isolated, got
+
+    # Replay every sparse route after checking the legacy masks. dW1 sees
+    # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
+    monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+    all_k48 = run(True)
+    for index, (got, expected) in enumerate(zip(all_k48, full, strict=True)):
+        dw2 = index >= len(counts)
+        if dw2 and not accumulate:
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        else:
+            denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
+            tolerance = 1e-4 if dw2 else 0.01
+            assert torch.linalg.vector_norm(got.float() - expected.float()) <= tolerance * denom
 
 
 def test_v900_all_k48_rtc_key(monkeypatch):
