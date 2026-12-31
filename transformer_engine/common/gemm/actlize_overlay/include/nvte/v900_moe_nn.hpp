@@ -54,8 +54,15 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   constexpr bool separate = separate_roles<Scatter, Back>;
   // Wide FC2 assigns eight warps to the MMA and one to the TMA ring.
   // The other three warps rejoin at the final CTA barrier before flush.
-  if constexpr (wide && Producer) {
-    if (threadIdx.x >= 288) return;
+  if constexpr (wide) {
+    // All four producer warps must give up registers before helpers exit.
+    constexpr int regs = 208;
+    if constexpr (Producer) {
+      __ppu_setmaxnreg_dec(3 * 168 - 2 * regs);
+      if (threadIdx.x >= 288) return;
+    } else {
+      __ppu_setmaxnreg_inc(regs);
+    }
   }
   constexpr bool redistribute = NVTE_MOE_DX_ONLY && Back && Scatter;
   static_assert(!Finish || redistribute);

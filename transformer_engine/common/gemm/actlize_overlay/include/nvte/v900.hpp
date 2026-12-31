@@ -1158,6 +1158,68 @@ struct Gemm {
     }
   }
 
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && \
+    NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
+  // Each warp updates two 16x128 strips of dW2. Read the next 8x64
+  // half-tile of main_grad while transposing the current one. Each
+  // aligned 256-byte half-row has a single writer.
+  __device__ static __forceinline__ void add_dw2_f32(
+      NativeExpert e, int m, int n, char* smem, const float (&acc)[2][1][64],
+      const uint4 (&prior)[4]) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    auto* tile = reinterpret_cast<float*>(smem + SharedStorageSize + Stages * 16) + warp * 544;
+    auto* base = reinterpret_cast<float*>(e.d) + int64_t(m + warp * 16) * e.n + n;
+    auto line = [&](int strip, int side, int i) {
+      return base + int64_t(strip / 2 * 64 + strip % 2 * 8 + i) * e.n + side * 64;
+    };
+    auto add = [](unsigned x, unsigned y) {
+      return __float_as_uint(__uint_as_float(x) + __uint_as_float(y));
+    };
+    uint2 next[8];
+#pragma unroll
+    for (int strip = 0; strip < 4; ++strip) {
+#pragma unroll
+      for (int side = 0; side < 2; ++side) {
+        uint2 old[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (strip == 0 && i < 4) {
+            // The drain prefetched both halves of these four rows.
+            const auto v = prior[i];
+            old[i] = side ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
+          } else if (strip || side) {
+            old[i] = next[i];
+          } else {
+            old[i] = __ppu_global_ldcg_bulk_b32x2(line(strip, side, i));
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int row = lane / 4, col = j * 8 + lane % 4 * 2;
+          const int k = (side * 8 + j) * 4 + (strip % 2) * 2;
+          const auto* a = acc[strip / 2][0] + k;
+          *reinterpret_cast<float2*>(tile + row * 68 + col) = make_float2(a[0], a[1]);
+        }
+        if (strip < 3 || side == 0) {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            if (strip || side || i >= 4)
+              next[i] = __ppu_global_ldcg_bulk_b32x2(line(strip + side, 1 - side, i));
+          }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const auto v = __ppu_shared_load_bulk_b32x2(tile + i * 68);
+          const auto sum = make_uint2(add(old[i].x, v.x), add(old[i].y, v.y));
+          __ppu_global_store_bulk_volatile_b32x2(line(strip, side, i), sum);
+        }
+        __syncwarp();
+      }
+    }
+  }
+#endif
+
   // Each pair contains two K128 steps. An optional third pair lives
   // after the projection helper scratch, outside the four data stages.
   template <int ExtraPair>
@@ -1348,6 +1410,15 @@ struct Gemm {
     }
     if constexpr (FP32) {
       if (e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && \
+    NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
+        if constexpr (SecondWeight && bulk && ahead == 4) {
+          static_assert(PairScales && LaneOrderedB && !AcrossN && !SplitCommit &&
+                        Mode == 3 && BN == 128 && Stages == 4);
+          add_dw2_f32(e, m + wg * 64, n, smem, accum, prior);
+          return;
+        }
+#endif
         // Each projection selects whole-row updates independently of padding.
         add_f32<bulk, SecondWeight, ahead>(e, m + wg * 64, n, smem, accum[0], prior);
         add_f32<bulk, SecondWeight>(e, m + wg * 64 + 64, n, smem, accum[1]);

@@ -289,7 +289,7 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   Its FC2 producer follows the consumer ring across tiles because K=2304 uses
   18 stages. Qwen4-Max uses four 2048-column stripes and 20 panels per
   batch by default. With `NVTE_V900_MOE_ALL_K48=1` it uses 14 panels for X
-  and keeps 20 for dY. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
+  and 15 for dY. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
   Starting with the second batch, Qwen rotates the first task among those
   workers so the same CTAs do not always take the extra stripes.
   Only DeepSeek applies the hard clamp and its derivatives.
@@ -321,7 +321,9 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   at 96 local experts and 12% otherwise. Two adjacent W2 panels share
   the same A panel. Each warp writes a single 512-byte stripe per row
   and skips entirely padded M128 halves. Warp 8 refills the same four
-  stages, sharing a 288-thread ticket barrier with warps 0-7.
+  stages, sharing a 288-thread ticket barrier with warps 0-7. The two
+  consumer groups use 208 registers per thread. The producer group
+  drops to 88 before the three helper warps leave the loop.
   Other FC2 shapes retain M256 x N128. After the peer barrier each source
   sums those slots in Top-K order with FP32 accumulators. On these NN
   shapes the local sum assigns each warp a 512-byte BF16 stripe, using
@@ -390,13 +392,18 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   and dW2 on every call. For disjoint, 512-byte aligned rows a warp can
   read eight rows of the old gradient, transpose two 8-by-64 halves in
   its existing 544-word scratch, then update each full row once.
-  In split backward, the last matrix batch can overlap the first four
-  row loads per warp. K3 with 112 experts does this only for dW2.
-  Qwen with 96 experts and DeepSeek with 48 or 24 do it for both
-  projections. The early-release schedule and atomic fallback are unchanged.
+  In split backward without early release, dW2 loads its first four rows
+  per warp while the last MMA batch drains. In all-K48 mode, eligible
+  FP32 dW2 updates then prefetch the next 8 x 64 half-tile during the
+  transpose and write each 256-byte half-row with a volatile bulk store.
+  Eligible all-K48 dW1 calls load the first four rows over the first
+  two K128 issues. A single real K128 loads all four rows before the
+  dummy arrival. With all-K48 disabled, dW1 uses the late loads on
+  Qwen and DeepSeek only.
   With whole-row dW1 or either whole-row K3 projection, the split
   dW1 kernel grants its two consumer groups 208 registers per thread
-  and its producer group 88. The dW2 kernel keeps the original split
+  and its producer group 88, except for all-K48 DeepSeek with early
+  release off, which uses 224 and 56. The dW2 kernel keeps the original split
   to preserve overlap with the activation gradient. BF16 dW1 uses
   192 registers per consumer and 120 per producer for all three shapes.
   Both projections use this path for K3 with 112 or 14 local experts,
@@ -460,15 +467,9 @@ For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
 readiness once per pair of K128 panels. It retains a separate release
 per panel and targets an 8% dynamic tail.
 
-In split all-K48 FP32 backward, dW1 prefetches four rows of aligned
-in-place main_grad during the first two K128 issues when bulk loads are
-enabled and early release is off. A single real K128 loads all four
-rows before the dummy arrival. DeepSeek uses a 224/56 register split
-for this dW1 schedule.
-
-In all-K48 NN backward, Qwen processes 15 panels per pull batch.
-DeepSeek and Qwen prefetch the first wave of the next 32-row dY stripe
-during the current row drain. Only registers span the column pass.
+In all-K48 NN backward, DeepSeek and Qwen prefetch the first wave
+of the next 32-row dY stripe during the current row drain. Only
+registers span the column pass.
 The shared tile is reused after the CTA barrier.
 Their packed BF16 reductions use maxNum through the final shuffle, then
 clear any all-NaN halves before converting scales to E8M0.
