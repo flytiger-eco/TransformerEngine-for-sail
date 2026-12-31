@@ -330,7 +330,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
 * In the NN backward pass, `nvte_mega_moe_bwd` pulls dY, then distributes
   activation gradient work across dH, dW2 and dX. K3 uses 40 pull CTAs
   for batches of 15 panels, or 20 panels on the combined EP32/64
-  dX-only mixed K path. DeepSeek uses 60 for batches of 18 panels.
+  dX-only mixed K path. DeepSeek uses 60 pull CTAs and batches of
+  15 panels with `NVTE_V900_MOE_ALL_K48=1`, or 18 panels otherwise.
   dH uses separate TMA and consumer code paths on K3 and DeepSeek
   and on Qwen when dH runs in a separate launch. The first nine warps
   synchronize on a named barrier while three warps work on the activation.
@@ -427,15 +428,16 @@ For six groups, average K at least 12,288 and output shapes 4608 × 5120 or
 
 The V900 NN path uses the PPU 1.7 AIU tensor load with cache policy 2 for
 the B operand of all six GEMMs. Projection weights use an unswizzled map
-over the prepacked 128-byte rows. Qwen packs both dW inputs during
-columnwise quantization. For K3 and DeepSeek the dW input maps apply SW128
-to strided rows. Two consecutive CTAs work on adjacent 256-row tiles
+over the prepacked 128-byte rows. DeepSeek and Qwen save X and the
+activation as contiguous SW128 panels during columnwise quantization.
+This layout is independent of the K48 switches. K3 uses strided dW
+input maps with hardware SW128. Two consecutive CTAs work on adjacent 256-row tiles
 sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.
 Qwen dW2 also pairs rows in dX-only mixed K mode for both BF16 and FP32.
 With `NVTE_V900_MOE_ALL_K48=1`, both K3 weight gradients and Qwen dW2
-traverse consecutive N panels of a single 256-row A tile.
-Qwen FP32 dW2 retains paired rows for
-short reductions (48 or 96 local experts). This scheduling choice
+traverse consecutive N panels of a single 256-row A tile. Qwen FP32 dW2
+retains paired rows for short reductions (48 or 96 local experts).
+This scheduling choice
 preserves the reduction order within each output tile.
 The Python launcher and RTC header must agree on these maps.
 

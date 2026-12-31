@@ -224,7 +224,10 @@ constexpr int bwd_pull_ctas = H == 3584 ? 40 : (H == 8192 ? 61 : 60);
 constexpr int pull_ctas = NVTE_MOE_BACKWARD ? bwd_pull_ctas : fwd_pull_ctas;
 // K3's longer fused reductions use four complete 40-CTA pull rounds.
 constexpr bool long_k3 = H == 3584 && NVTE_MOE_DX_ONLY && !NVTE_MOE_SPLIT_BACKWARD;
-constexpr int bwd_batch = H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? 20 : 18);
+// DeepSeek has 16 stripes per panel. A batch of 15 gives each of the
+// 60 pull workers four stripes before handing off to all-K48 dH.
+constexpr int ds_bwd_batch = NVTE_MOE_ALL_K48 ? 15 : 18;
+constexpr int bwd_batch = H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? 20 : ds_bwd_batch);
 // A smaller first pull shortens the wait before DeepSeek's FC1 can start.
 constexpr int fwd_batch = H == 5120 ? 12 : (H == 8192 ? 20 : 33);
 constexpr int batch_panels = NVTE_MOE_BACKWARD ? bwd_batch : fwd_batch;
@@ -271,6 +274,10 @@ __device__ __forceinline__ int early_panels(int rows) {
   const int early = panels * prefix_percent / 100;
   return early * cols <= static_tiles(panels * cols, compute, tail_percent) ? early : 0;
 }
+
+// The saved activations outlive the forward launch. Match the tensor maps
+// in _mega_moe_mx_rtc.py independently of the instruction mode.
+constexpr bool pack_saved = NVTE_MOE_NN && !NVTE_MOE_KIMI;
 
 constexpr int late_helpers = 3, suffix_queue = 1;
 // Fewer than three panels never defer any rows.
@@ -578,10 +585,10 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
         auto* stage = smem + s * WG::StageBytes;
         auto* bar = reinterpret_cast<uint64_t*>(full + s);
         full[s].arrive_and_expect_tx(WG::StageBytes + (q % 2 ? 0 : 3072));
-        // Qwen has pre-swizzled both saved operands while quantizing
-        // columns. The other models use a strided map with hardware SW128.
-        const int x = NVTE_MOE_QWEN ? 0 : base + q * 128;
-        const int y = NVTE_MOE_QWEN ? (base / 128 + q) * N + n : n;
+        // K3 uses a strided map with hardware SW128. DeepSeek and Qwen
+        // store contiguous SW128 panels when quantizing the columns.
+        const int x = moe_schedule::pack_saved ? 0 : base + q * 128;
+        const int y = moe_schedule::pack_saved ? (base / 128 + q) * N + n : n;
         moe_panel::load_b(maps.map[Second ? 7 : 5], bar, stage + 32768, x, y);
         if (q % 2 == 0) {
           auto* sc = smem + 4 * WG::StageBytes + s * WG::ScaleBytes;

@@ -275,9 +275,9 @@ __device__ __forceinline__ void encode_columns(const uint4* panel, Byte* col, By
       const int i = k + q;
       const int c = x0 + i * 8 + lane / 4;
       const int y = y0 + (lane & 3) * 8;
-      // Qwen also saves X and the activation in SW128 panels. That turns
-      // both later dW reads into contiguous copies, even with a padded pitch.
-      constexpr bool packed = NVTE_MOE_BACKWARD || NVTE_MOE_QWEN;
+      // dY and dZ always use SW128 panels. Saved X and H must match
+      // the dW1 and dW2 maps selected by the launcher.
+      constexpr bool packed = NVTE_MOE_BACKWARD || moe_schedule::pack_saved;
       const U dst = packed ? panel_offset_a(c, y, Cols) : c * column_stride(rows) + y;
       *reinterpret_cast<uint2*>(col + dst) = data.bytes[q];
       if ((lane & 3) == i) scale = data.exponents >> (q * 8);
@@ -403,6 +403,16 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
 #if NVTE_MOE_NN
+    // Packed routing probabilities start at an aligned allocation. Each
+    // DeepSeek lane uses four consecutive rows starting at a multiple of 4.
+    float weights[4];
+    if constexpr (H == 5120) {
+      const float4 p = *reinterpret_cast<const float4*>(probs + y);
+      weights[0] = p.x;
+      weights[1] = p.y;
+      weights[2] = p.z;
+      weights[3] = p.w;
+    }
     // Keep the rounded BF16 values until both column halves are encoded.
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
     const auto* offsets = reinterpret_cast<const int*>(args.offsets);
@@ -420,7 +430,8 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
-        v[q] = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
+        const float p = H == 5120 ? weights[i] : probs[y + i];
+        v[q] = activation(gate + U(y + i) * (2 * I) + x, p);
         saved[i] = v[q];
       }
       const auto data = quantize_pair(v[0], v[1]);

@@ -370,11 +370,11 @@ def launch(
         if count != (112 if kimi else 96 if qwen else 48):
             release_dw = count == 56 if kimi else qwen or count in (6, 12)
     for i, spec in enumerate(maps):
-        # NN uses bulk copies for A and tensor maps for B. Qwen also packs
-        # the saved inputs of the two weight gradients (maps 5 and 7).
+        # NN uses bulk copies for A and tensor maps for B. Only K3 uses
+        # strided saved inputs for the weight gradients (maps 5 and 7).
         if nn and i % 2 == 0:
             continue
-        descriptor = _map(*spec, packed=nn and (qwen or i in (1, 3)))
+        descriptor = _map(*spec, packed=nn and (not kimi or i in (1, 3)))
         ct.memmove(ct.addressof(descriptors) + i * 128, descriptor.getPtr(), 128)
     argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(descriptors))
     smem = (_NN_SMEM if nn else _SMEM) if maps else 0

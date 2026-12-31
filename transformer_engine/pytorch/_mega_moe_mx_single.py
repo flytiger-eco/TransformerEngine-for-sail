@@ -125,8 +125,8 @@ def _apply(
     n, k = (i, twice_i) if back else (twice_i, i)
     q, sf = _mx(z, rows, h)
     y, sy = _mx(z, rows, k)
-    # NN reserves a padded pitch for dW's strided B reads. Qwen packs B
-    # during quantization, leaving the extra sectors at the end unused.
+    # NN reserves a padded pitch for K3's strided dW B reads. DeepSeek
+    # and Qwen pack B during quantization and leave the padding unused.
     # dZ and dY use contiguous SW128 panels for A in every NN model.
     pad = 128 if nn else 0
     c, sc = _mx(z, k, rows, pad=pad)
