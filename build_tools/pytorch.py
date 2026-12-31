@@ -95,6 +95,8 @@ def setup_pytorch_extension(
         # USE_NCCL. The EP extension shares the symm-mem NCCL comm with torch, so
         # it needs those macros visible.
         cxx_flags.append("-DUSE_NCCL")
+        if os.getenv("NCCL_HOME"):
+            include_dirs.insert(0, Path(os.getenv("NCCL_HOME")) / "include")
 
     library_dirs = []
     libraries = []

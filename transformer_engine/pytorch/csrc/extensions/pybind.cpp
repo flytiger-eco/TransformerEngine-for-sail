@@ -300,6 +300,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "DSquaredReLU + DBias + Quantize", py::arg("grad"), py::arg("fwd_input"),
         py::arg("quantizer"));
 
+  m.def("get_nccl_comm_ptr", &transformer_engine::pytorch::get_nccl_comm_ptr,
+        "Borrow torch's host ncclComm_t from a process group's CUDA backend.",
+        py::arg("process_group"));
 #ifdef NVTE_WITH_NCCL_EP
   transformer_engine::pytorch::register_ep_bindings(m);
 #endif  // NVTE_WITH_NCCL_EP

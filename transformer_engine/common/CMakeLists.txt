@@ -624,43 +624,27 @@ endif()
 option(NVTE_WITH_NCCL_EP "Build NCCL EP into libtransformer_engine.so" ON)
 if(NVTE_WITH_NCCL_EP)
 # SM>=90 and NCCL>=2.30.4 are gated at runtime in EPBackend::initialize.
-# -- NCCL EP headers --------------------------------------------------------
-# Headers + libs are produced by the in-tree 3rdparty/nccl submodule build
-# (auto-built by setup.py via build_nccl_ep_submodule).
-set(NCCL_EP_SUBMODULE_ROOT
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/nccl")
-set(NCCL_EP_INCLUDE_DIR "${NCCL_EP_SUBMODULE_ROOT}/build/include")
+if(NOT NCCL_EP_INCLUDE_DIR)
+  if(DEFINED ENV{NCCL_EP_HOME} AND EXISTS "$ENV{NCCL_EP_HOME}/include/nccl_ep.h")
+    set(NCCL_EP_INCLUDE_DIR "$ENV{NCCL_EP_HOME}/include")
+  else()
+    set(NCCL_EP_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/nccl/build/include")
+  endif()
+endif()
 if(NOT EXISTS "${NCCL_EP_INCLUDE_DIR}/nccl_ep.h")
-  message(FATAL_ERROR
-    "NCCL EP header not found at ${NCCL_EP_INCLUDE_DIR}/nccl_ep.h. "
-    "Run `git submodule update --init --recursive` and rebuild TE.")
+  message(FATAL_ERROR "NCCL EP header not found at ${NCCL_EP_INCLUDE_DIR}/nccl_ep.h.")
 endif()
 message(STATUS "NCCL EP headers: ${NCCL_EP_INCLUDE_DIR}")
 
-# -- libnccl_ep.a -----------------------------------------------------------
-# Statically linked into libtransformer_engine.so. EPBackend::initialize checks
-# NCCL >= 2.30.4 before any nccl_ep call, so the newer NCCL symbols nccl_ep
-# imports stay unresolved (and harmless) under default ELF lazy binding when
-# the gate trips. LD_BIND_NOW environments lose this property.
-set(NCCL_EP_LIB_DIR "${NCCL_EP_SUBMODULE_ROOT}/build/lib")
-find_file(NCCL_EP_LIB
-    NAMES libnccl_ep.a
-    HINTS ${NCCL_EP_LIB_DIR}
-    NO_DEFAULT_PATH
-    REQUIRED)
-
-# -- NCCL core: nccl.h + libnccl.so -----------------------------------------
-# setup.py passes -DNCCL_INCLUDE_DIR; standalone CMake falls back to probing
-# well-known NCCL install prefixes.
 find_path(NCCL_INCLUDE_DIR nccl.h
-    HINTS /opt/nvidia/nccl/include /usr/local/nccl/include)
+    HINTS $ENV{NCCL_HOME}/include /opt/nvidia/nccl/include /usr/local/nccl/include)
 if(NOT NCCL_INCLUDE_DIR)
-  message(FATAL_ERROR
-    "nccl.h not found. Pass -DNCCL_INCLUDE_DIR=<prefix>/include.")
+  message(FATAL_ERROR "nccl.h not found. Pass -DNCCL_INCLUDE_DIR=<prefix>/include.")
 endif()
 if(NOT NCCL_LIB)
   find_library(NCCL_LIB
       NAMES nccl libnccl
+      HINTS $ENV{NCCL_HOME}/lib $ENV{NCCL_HOME}/lib64
       PATH_SUFFIXES lib lib64
       REQUIRED)
 endif()
@@ -669,21 +653,16 @@ target_include_directories(transformer_engine PRIVATE
     ${NCCL_EP_INCLUDE_DIR}
     ${NCCL_INCLUDE_DIR})
 
-# libnccl.so direct symbols (ncclGetVersion etc.) come from libnccl_ep.a's
-# DT_NEEDED chain plus this TU's own references. CUDA::cuda_driver must follow
-# the static archive on the link line so --as-needed records libcuda.so.1.
+# libnccl_ep.so is loaded on demand at runtime by nccl_ep_provider.cpp via dlopen.
 target_link_libraries(transformer_engine PUBLIC ${NCCL_LIB})
-target_link_libraries(transformer_engine PRIVATE
-    -Wl,--whole-archive ${NCCL_EP_LIB} -Wl,--no-whole-archive
-    CUDA::cuda_driver)
 
 target_sources(transformer_engine PRIVATE
     ep/ep_backend.cpp
-    ep/ep_api.cpp)
+    ep/ep_api.cpp
+    ep/nccl_ep_provider.cpp)
 target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_NCCL_EP)
 
-message(STATUS "NCCL EP enabled (static link): ${NCCL_EP_LIB}")
-message(STATUS "NCCL EP include: ${NCCL_EP_INCLUDE_DIR}")
+message(STATUS "NCCL EP enabled (runtime dlopen libnccl_ep.so.0), include=${NCCL_EP_INCLUDE_DIR}, nccl=${NCCL_LIB}")
 else()
   # NCCL EP off: ep_api.cpp's #else branch exports throwing nvte_ep_* stubs.
   target_sources(transformer_engine PRIVATE ep/ep_api.cpp)
