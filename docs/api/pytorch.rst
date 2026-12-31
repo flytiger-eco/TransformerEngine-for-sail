@@ -343,6 +343,8 @@ Operation fuser
 
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_projection
 
+.. autoapifunction:: transformer_engine.pytorch.mhc_projection_backward
+
 Optimizers
 ----------
 

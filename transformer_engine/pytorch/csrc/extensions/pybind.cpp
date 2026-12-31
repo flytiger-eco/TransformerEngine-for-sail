@@ -641,6 +641,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("convert_bshd_to_thd", &transformer_engine::pytorch::convert_bshd_to_thd,
         "Convert a tesnor from BSHD to THD", py::call_guard<py::gil_scoped_release>());
 
+  m.def("mhc_projection_backward", &transformer_engine::pytorch::mhc_projection_backward,
+        "Four-stream mHC projection and ordered input gradient", py::call_guard<py::gil_scoped_release>());
+
   // fused apply rope
   m.def("fused_rope_forward", &transformer_engine::pytorch::fused_rope_forward,
         "Fused Apply RoPE FWD", py::call_guard<py::gil_scoped_release>());
