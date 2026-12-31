@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """Exercise V900 MXFP8 SS through real TE modules and their autograd functions."""
 

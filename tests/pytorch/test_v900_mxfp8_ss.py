@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """CPU layout and adapter tests. Device math is checked by test_v900_mxfp8_ss_device."""
 

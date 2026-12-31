@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """Private V900 MXFP8 GEMM operands. Model parameters retain their native layout."""
 

@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the optional DeepGEMM dense-GEMM backend."""
 

@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """DeepGEMM-for-sail. Older builds expose only the BF16 NT fast path."""
 
