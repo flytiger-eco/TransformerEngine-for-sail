@@ -159,7 +159,7 @@ def ppu_backend():
 
 
 @pytest.mark.usefixtures("ppu_backend")
-@pytest.mark.parametrize("vendor", [None, "", "auto", "ppu", "sail", " SAIL "])
+@pytest.mark.parametrize("vendor", [None, "sail"])
 def test_sail_selection_without_vendor_symbols(vendor):
     if vendor is not None:
         os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
@@ -172,9 +172,8 @@ def test_sail_selection_without_vendor_symbols(vendor):
 
 
 @pytest.mark.usefixtures("ppu_backend")
-@pytest.mark.parametrize("vendor", ["upstream", "nvidia", " NVIDIA "])
-def test_upstream_selection_with_mixed_symbols(vendor):
-    os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
+def test_upstream_selection_with_mixed_symbols():
+    os.environ["NVTE_DEEPGEMM_VENDOR"] = "upstream"
     api = SimpleNamespace(acblaslt_gemm_nt=Mock(), ppu0017_fp8_gemm_nt=Mock(), fp8_gemm_nt=Mock())
     with (
         patch.dict("sys.modules", deep_gemm=api),
@@ -192,11 +191,34 @@ def test_upstream_selection_with_mixed_symbols(vendor):
 
 
 @pytest.mark.usefixtures("ppu_backend")
-@pytest.mark.parametrize(
-    "vendor,capability", [("unknown", (10, 0)), ("nvidia", (9, 0)), ("upstream", None)]
-)
-def test_unsupported_vendor_or_device_does_not_switch_adapters(vendor, capability):
+@pytest.mark.parametrize("vendor", ["", "auto", "ppu", "nvidia", "SAIL", "invalid", " sail "])
+def test_invalid_vendor_is_rejected(vendor):
     os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
+    with pytest.raises(ValueError, match="NVTE_DEEPGEMM_VENDOR must be 'sail' or 'upstream'"):
+        availability._load()
+
+
+@pytest.mark.usefixtures("ppu_backend")
+def test_invalid_vendor_does_not_poison_cache_or_fall_back():
+    inputs = [torch.empty(32, 32, dtype=torch.bfloat16)]
+    with (
+        patch.object(availability, "_backend", None),
+        patch.object(availability, "_checked", False),
+        patch.dict("sys.modules", deep_gemm=SimpleNamespace()),
+    ):
+        os.environ["NVTE_DEEPGEMM_VENDOR"] = "invalid"
+        with pytest.raises(env.InvalidVendorError):
+            availability.backend()
+        with pytest.raises(env.InvalidVendorError):
+            grouped.try_grouped_gemm(inputs, inputs, inputs)
+        del os.environ["NVTE_DEEPGEMM_VENDOR"]
+        assert availability.vendor() == "sail"
+
+
+@pytest.mark.usefixtures("ppu_backend")
+@pytest.mark.parametrize("capability", [(9, 0), None])
+def test_unsupported_upstream_device_does_not_switch_adapters(capability):
+    os.environ["NVTE_DEEPGEMM_VENDOR"] = "upstream"
     with (
         patch.dict("sys.modules", deep_gemm=SimpleNamespace()),
         patch.object(torch.cuda, "is_available", return_value=capability is not None),

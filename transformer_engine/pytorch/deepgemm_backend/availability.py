@@ -27,8 +27,6 @@ def _load():
     if vendor == "upstream":
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
             return None
-    elif vendor != "sail":
-        return None
 
     try:
         import deep_gemm  # pylint: disable=import-outside-toplevel
@@ -56,8 +54,8 @@ def backend():
             return _backend
         if _checked:
             return None
-        _checked = True
         _backend = _load()
+        _checked = True
         return _backend
 
 

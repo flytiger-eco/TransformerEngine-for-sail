@@ -52,13 +52,17 @@ def missing_report_path() -> str:
     return os.getenv("NVTE_DEEPGEMM_MISSING_REPORT", "")
 
 
+class InvalidVendorError(ValueError):
+    """A configuration error that must propagate through optional GEMM dispatch."""
+
+
 def vendor() -> str:
-    """Return the configured adapter name. Legacy auto follows the Sail default."""
-    value = os.getenv("NVTE_DEEPGEMM_VENDOR", "sail").strip().lower()
-    if value in ("", "auto", "ppu"):
-        return "sail"
-    if value == "nvidia":
-        return "upstream"
+    """Use Sail by default and reject unknown adapter names before dispatch."""
+    value = os.getenv("NVTE_DEEPGEMM_VENDOR", "sail")
+    if value not in ("sail", "upstream"):
+        raise InvalidVendorError(
+            f"NVTE_DEEPGEMM_VENDOR must be 'sail' or 'upstream', got {value!r}"
+        )
     return value
 
 

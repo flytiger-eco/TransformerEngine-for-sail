@@ -904,6 +904,8 @@ def try_grouped_gemm(
         )
     except _Rejected:
         return None
+    except env.InvalidVendorError:
+        raise
     except Exception as exc:  # fall back on any layout/shape/kernel mismatch
         if _is_mxfp8_operand(A) and transpose.enabled(grouped=True):
             raise

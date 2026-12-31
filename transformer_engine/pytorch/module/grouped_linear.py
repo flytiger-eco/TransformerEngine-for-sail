@@ -53,6 +53,7 @@ from ..cpp_extensions import (
 )
 from ..constants import DType, GemmParallelModes, dist_group_type
 from ..deepgemm_backend import transpose as _ss
+from ..deepgemm_backend.env import InvalidVendorError
 from ..jit import no_torch_dynamo
 from ..cpu_offload import is_cpu_offload_enabled, mark_not_offload, start_offload
 from ..triton.grouped_dbias_dscales import compute_grouped_dbias
@@ -153,6 +154,8 @@ class _GroupedLinear(torch.autograd.Function):
             recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
             if grouped_path_supported(recipe, activation_dtype):
                 return True
+        except InvalidVendorError:
+            raise
         except Exception:  # pragma: no cover - DeepGEMM is optional
             pass
         device_capability = get_device_compute_capability()
