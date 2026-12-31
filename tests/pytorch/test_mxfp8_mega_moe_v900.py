@@ -754,6 +754,7 @@ def test_v900_dw1_grad_maps(monkeypatch, ep8_group, stacked, e):
 @pytest.mark.parametrize(
     "h,i,top,e",
     [
+        (8192, 2048, 10, 24),
         (8192, 2048, 10, 48),
         (8192, 2048, 10, 96),
         (5120, 2304, 6, 24),
@@ -763,7 +764,7 @@ def test_v900_dw1_grad_maps(monkeypatch, ep8_group, stacked, e):
     ],
 )
 def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
-    """Compare both split weight gradients across empty experts and partial K128 pairs."""
+    """Check split gradients and the fused Qwen dW2 traversal across sparse K128 tails."""
     from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
 
     rank, device = ep8_group
@@ -774,6 +775,7 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
     monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "1")
+    qwen24 = h == 8192 and e == 24
     qwen48 = h == 8192 and e == 48
     kimi56 = h == 3584 and e == 56
     opts = {}
@@ -799,10 +801,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     p = torch.rand(ids.shape, device=device, requires_grad=True)
     cache = {}
 
-    def run(split, mask=None):
-        # With ALL_K48 off, switching dX to mixed K selects the split
-        # launch on these shapes without changing the K32 dH reduction.
-        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(split)))
+    def run(separate_dx, mask=None):
+        # The 24-expert Qwen case keeps dH, dW2 and the dX prefix fused.
+        split = separate_dx and not qwen24
+        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(separate_dx)))
         x.grad = p.grad = None
         for index, w in enumerate((*a, *b)):
             w.grad = None
@@ -823,10 +825,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
         assert bwd[6] and bwd[8] == split
         # Verify the kernel actually selected the expected bulk and early-release paths.
         assert bwd[9] == (accumulate and qwen48 and not split)
-        bulk = (1 if qwen48 else 2 if kimi56 else 3) if accumulate and split else 0
+        bulk = (1 if qwen48 else 2 if kimi56 else 3) if accumulate and separate_dx else 0
         if mask is not None:
             bulk = mask
-        assert bwd[10:] == (bulk, accumulate and (qwen48 or kimi56))
+        assert bwd[10:] == (bulk, accumulate and (qwen24 or qwen48 or kimi56))
         result = []
         for group in (a, b):
             grads = [w.main_grad if accumulate else w.grad for w in group]
@@ -835,7 +837,8 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
         return result
 
     with patch.object(rtc, "_bulk_dw_mask", return_value=0):
-        full = run(False)
+        # Keep mixed-K dW2 in the fused reference so only its traversal changes.
+        full = run(qwen24, 0)
     trimmed = run(True)
     for got, expected in zip(trimmed, full, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
@@ -854,7 +857,7 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     all_k48 = run(True)
     for index, (got, expected) in enumerate(zip(all_k48, full, strict=True)):
         dw2 = index >= len(counts)
-        if dw2 and not accumulate:
+        if dw2 and (not accumulate or qwen24):
             torch.testing.assert_close(got, expected, rtol=0, atol=0)
         else:
             denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)

@@ -511,9 +511,10 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
     constexpr int cols = N / 128;
     const int id = j % panels;
     int m, n;
-    // K3's all-K48 schedule keeps consecutive N panels on the same
-    // A tile. Preserve the paired B-reuse order for the original path.
-    constexpr bool pair_rows = (Second && moe_schedule::qwen_dx) ||
+    // Reuse a single A tile across consecutive N panels for all-K48
+    // Qwen dW2. Short FP32 reductions still benefit from pairing rows.
+    constexpr bool pair_qwen = !NVTE_MOE_ALL_K48 || (NVTE_MOE_ACCUMULATE && split);
+    constexpr bool pair_rows = (Second && moe_schedule::qwen_dx && pair_qwen) ||
                                (NVTE_MOE_KIMI && !NVTE_MOE_ALL_K48 && !NVTE_MOE_ACCUMULATE &&
                                 (!Second || split));
     if constexpr (pair_rows) {

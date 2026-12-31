@@ -431,10 +431,12 @@ over the prepacked 128-byte rows. Qwen packs both dW inputs during
 columnwise quantization. For K3 and DeepSeek the dW input maps apply SW128
 to strided rows. Two consecutive CTAs work on adjacent 256-row tiles
 sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.
-With `NVTE_V900_MOE_ALL_K48=1`, K3 traverses consecutive N panels of a
-single 256-row A tile instead. Qwen uses
-that order for dW2 with both BF16 and FP32 gradients in dX-only mixed K
-mode. This preserves the reduction order within each output tile.
+Qwen dW2 also pairs rows in dX-only mixed K mode for both BF16 and FP32.
+With `NVTE_V900_MOE_ALL_K48=1`, both K3 weight gradients and Qwen dW2
+traverse consecutive N panels of a single 256-row A tile.
+Qwen FP32 dW2 retains paired rows for
+short reductions (48 or 96 local experts). This scheduling choice
+preserves the reduction order within each output tile.
 The Python launcher and RTC header must agree on these maps.
 
 Deploy matching Python modules and RTC headers on all ranks. Use the V900
