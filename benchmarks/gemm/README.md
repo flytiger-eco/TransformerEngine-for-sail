@@ -316,7 +316,13 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   both X and dY.
   Each column still has 32 elements per scale. The stream then launches
   the 384-thread `nvte_mega_moe_fwd_fc2` to write
-  the original BF16 return slots. After the peer barrier each source
+  the original BF16 return slots. In all-K48 mode Qwen uses M128 x N256
+  tickets for FC2, with a 48% dynamic tail at 96 local experts and 12%
+  otherwise. Two adjacent W2 panels share the same A panel. Each warp
+  writes a single 512-byte stripe per row and skips entirely padded M128
+  halves. Warp 8 refills the same
+  four stages, sharing a 288-thread ticket barrier with warps 0-7.
+  Other FC2 shapes retain M256 x N128. After the peer barrier each source
   sums those slots in Top-K order with FP32 accumulators. On these NN
   shapes the local sum assigns each warp a 512-byte BF16 stripe, using
   the original combine for unaligned buffers. The owner retains
@@ -361,6 +367,9 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   dW2 with activation backward, and the dX prefix into three launches
   on that stream. The two stream boundaries replace grid barriers.
   EP32 and EP64 keep the combined launch.
+  For split all-K48 backward without early ring release, aligned FP32
+  dW1 accumulation uses ordinary bulk stores for its single-writer stripes.
+  dW2 retains volatile bulk stores.
   Once all peers have scattered dX, the peer barrier
   releases the staged dY buffer. In `nvte_mega_moe_bwd_wgrad` two helper
   warps return dP through that buffer while one sums the source dX slots

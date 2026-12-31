@@ -34,18 +34,28 @@ __device__ __forceinline__ void project_barrier() {
   }
 }
 
-// FC1 and dH have a named barrier for their consumer and TMA roles.
-// Keep FC2's whole-CTA barrier on one convergent path. For the wider
-// Qwen dH use separate roles only when dW2 has a separate launch.
+// Wide Qwen FC2 reuses each A panel for two adjacent weight panels.
+// Specialize at compile time so the narrow path does not add register pressure.
+template <bool Scatter, bool Back>
+constexpr bool wide_fc2 = Scatter && !Back && NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN;
+
+// Split the TMA and consumer roles only when a named barrier joins them.
 template <bool Scatter, bool Back>
 constexpr bool separate_roles =
-    moe_schedule::overlap && (Scatter ? (Back && NVTE_MOE_DX_ONLY)
-                                     : (!Back || H != 8192 || NVTE_MOE_SPLIT_BACKWARD));
+    wide_fc2<Scatter, Back> ||
+    (moe_schedule::overlap && (Scatter ? (Back && NVTE_MOE_DX_ONLY)
+                                      : (!Back || H != 8192 || NVTE_MOE_SPLIT_BACKWARD)));
 
 template <int N, int K, bool Scatter, bool Back, bool Producer = false, bool Finish = false>
 __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, char* smem) {
   using namespace moe_schedule;
+  constexpr bool wide = wide_fc2<Scatter, Back>;
   constexpr bool separate = separate_roles<Scatter, Back>;
+  // Wide FC2 assigns eight warps to the MMA and one to the TMA ring.
+  // The other three warps rejoin at the final CTA barrier before flush.
+  if constexpr (wide && Producer) {
+    if (threadIdx.x >= 288) return;
+  }
   constexpr bool redistribute = NVTE_MOE_DX_ONLY && Back && Scatter;
   static_assert(!Finish || redistribute);
   // The 288-thread suffix has no helper warps to donate registers.
@@ -72,7 +82,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   e.k = K;
   e.alpha = 1;
   e.d = Scatter ? a.dest : (Back ? a.dh : a.z);
-  constexpr int mode = Scatter ? PG::PeerMatrixStore : PG::LocalBulkStore;
+  constexpr int mode = wide ? PG::WidePeerMatrixStore
+                            : (Scatter ? PG::PeerMatrixStore : PG::LocalBulkStore);
   constexpr int steps = K / 128;
   auto* full = reinterpret_cast<PG::Barrier*>(smem + PG::SharedStorageSize);
   auto* empty = full + 4;
@@ -102,7 +113,9 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
   // Leave more dynamic dX tickets for K3. On the other two shapes
   // both dX launches can use the same small pool for load balancing.
   constexpr int dx_tail = !NVTE_MOE_DX_ONLY ? 16 : (H == 3584 ? (Finish ? 8 : 24) : 4);
-  constexpr int scatter_tail = Back ? dx_tail : 12;
+  // Many small experts leave more entirely padded M128 halves. Hand
+  // out more tickets dynamically to balance their uneven distribution.
+  const int scatter_tail = Back ? dx_tail : (wide && a.experts == 96 ? 48 : 12);
   const int projection_tail = !Back && H == 3584 && a.experts >= 56 ? 6 : tail_percent;
   const int tail_pct = Scatter ? scatter_tail : projection_tail;
   constexpr bool balance = overlap || !Back || Scatter;
@@ -154,9 +167,9 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
           const int initial = Finish || (dh && publish_first(e.m)) ? 0 : grid;
           *next = tail + atomicAdd(counter, 1) - initial;
         }
-        project_barrier<paired, dh || dx>();
+        project_barrier<paired, dh || dx || wide>();
         j = *next;
-        project_barrier<paired, dh || dx>();
+        project_barrier<paired, dh || dx || wide>();
       }
     }
     if (!paired && j >= count) break;
@@ -190,11 +203,19 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
           if (panel >= hi) panel -= hi - lo;
         }
       }
-      const int m = panel * 256;
+      // One M256 panel has the same number of tickets in either layout.
+      // Wide tickets select one M128 half and two adjacent N128 columns.
+      static_assert(!wide || (N == 8192 && group == 1 && cols % 2 == 0));
+      const int m = panel * 256 + (wide && j % cols >= cols / 2 ? 128 : 0);
 #pragma unroll 1
       for (int i = 0; i < group; ++i) {
+        if constexpr (wide) {
+          // Each expert is padded at the end. Both roles skip an empty
+          // half without advancing the TMA cursor or issuing peer stores.
+          if (reinterpret_cast<const int64_t*>(a.route)[m] < 0) continue;
+        }
         // Keep gate and up on the same CTA so SwiGLU needs only a CTA barrier.
-        const int n = (j % cols + i * cols) * 128;
+        const int n = wide ? (j % (cols / 2)) * 256 : (j % cols + i * cols) * 128;
         if (separate ? Producer : threadIdx.x == 256) {
           if constexpr (overlap && !Scatter) {
             const int batch = j / (cols * batch_panels);
@@ -240,10 +261,13 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             full[s].arrive_and_expect_tx(PG::StageBytes + (load_scales ? 3072 : 0));
             // The pack already contains the SW128 permutation. Address a
             // flat sequence of 128-byte rows without a second swizzle.
-            moe_panel::load_b(weights, bar, stage + 32768, 0, (g * steps + q) * N + n);
+            const int b = (g * steps + q) * N + n;
+            moe_panel::load_b(weights, bar, stage + (wide ? 16384 : 32768), 0, b);
+            if constexpr (wide) moe_panel::load_b(weights, bar, stage + 32768, 0, b + 128);
             auto load_a = [&] {
               const auto* src = reinterpret_cast<const char*>(Scatter ? a.act : a.src);
-              cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage, 32768);
+              cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage,
+                                             wide ? 16384 : 32768);
             };
             // FWD benefits from issuing both large panels before the scales.
             // Dgrad has a shorter MMA schedule and prefers Scale before A.
@@ -256,10 +280,19 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
                 sc = smem + PG::prefetched_scale_offset<extra_pair>(cursor + ahead);
               }
               static_assert(K % 256 == 0);
-              const auto* src = sa + (U(m / 128) * steps + 2 * p) * 512;
-              cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
-              cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + p) * 512, bar,
-                                             sc + 2048, 1024);
+              if constexpr (wide) {
+                const auto* w = sb + (U((g * N + n) / 128) * steps + p) * 512;
+                // Each A scale pair is packed as [M half][K step][128].
+                const auto* src = sa + (U(m / 256) * 2 * steps + ((m / 128) & 1) * 2 + 2 * p) * 512;
+                cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 1024);
+                cute::SM90_BULK_COPY_G2S::copy(w, bar, sc + 1024, 1024);
+                cute::SM90_BULK_COPY_G2S::copy(w + steps * 512, bar, sc + 2048, 1024);
+              } else {
+                const auto* src = sa + (U(m / 128) * steps + 2 * p) * 512;
+                cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
+                cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + p) * 512, bar,
+                                               sc + 2048, 1024);
+              }
             }
             if constexpr (Back) {
               load_a();

@@ -764,7 +764,7 @@ def test_v900_dw1_grad_maps(monkeypatch, ep8_group, stacked, e):
     ],
 )
 def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
-    """Check split gradients and the fused Qwen dW2 traversal across sparse K128 tails."""
+    """Check peer output and split gradients across sparse 128-row tails."""
     from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
 
     rank, device = ep8_group
@@ -796,7 +796,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     assert sum(counts) <= ids.shape[0] and len(counts) < e
     start = 0
     for expert, count in enumerate(counts):
-        ids[start : start + count, 0] = ((rank + 1) % 8) * e + expert
+        # Retain the same nonempty experts per owner and exercise both
+        # local and remote FC2 writes on either side of the M128 boundary.
+        owner = (rank + (expert % 2 if h == 8192 else 1)) % 8
+        ids[start : start + count, 0] = owner * e + expert
         start += count
     p = torch.rand(ids.shape, device=device, requires_grad=True)
     cache = {}
@@ -816,9 +819,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
                     w.main_grad.add_((rows[:, None] + index * h) / (1 << 21))
                 w.grad_added_to_main_grad = False
         with patch.object(rtc, "_kernel", wraps=rtc._kernel) as calls:
-            te.mxfp8_mega_moe(
+            y = te.mxfp8_mega_moe(
                 x, ids, p, a, b, ep_group=dist.group.WORLD, weight_cache=cache, **opts
-            ).backward(dy)
+            )
+            y.backward(dy)
         kernels = {c.args[1]: c.args for c in calls.call_args_list}
         assert kernels["nvte_mega_moe_fwd_sum"][0] == kernels["nvte_mega_moe_fwd"][0]
         bwd = kernels["nvte_mega_moe_bwd"]
@@ -834,19 +838,19 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
             grads = [w.main_grad if accumulate else w.grad for w in group]
             assert torch.all(grads[-1] == (0.125 if accumulate else 0))
             result.extend(g.clone() for g in grads[: len(counts)])
-        return result
+        return result, y.detach()
 
     with patch.object(rtc, "_bulk_dw_mask", return_value=0):
         # Keep mixed-K dW2 in the fused reference so only its traversal changes.
-        full = run(qwen24, 0)
-    trimmed = run(True)
+        full, expected_y = run(qwen24, 0)
+    trimmed, _ = run(True)
     for got, expected in zip(trimmed, full, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
     del trimmed, got
     if e == 96 and accumulate:
         for mask in (1, 2):
             with patch.object(rtc, "_bulk_dw_mask", return_value=mask):
-                isolated = run(True, mask)
+                isolated, _ = run(True, mask)
             for got, expected in zip(isolated, full, strict=True):
                 torch.testing.assert_close(got, expected, rtol=0, atol=0)
             del isolated, got
@@ -854,7 +858,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     # Replay every sparse route after checking the legacy masks. dW1 sees
     # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
     monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
-    all_k48 = run(True)
+    all_k48, actual_y = run(True)
+    if h == 8192:
+        # Widening each store must preserve the slot and BF16 rounding.
+        torch.testing.assert_close(actual_y, expected_y, rtol=0, atol=0)
     for index, (got, expected) in enumerate(zip(all_k48, full, strict=True)):
         dw2 = index >= len(counts)
         if dw2 and (not accumulate or qwen24):

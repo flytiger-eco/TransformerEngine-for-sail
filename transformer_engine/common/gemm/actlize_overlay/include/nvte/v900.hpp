@@ -364,6 +364,7 @@ struct Gemm {
   static constexpr int PeerMatrixStore = 15;
   static constexpr int LocalBulkStore = 16;
   static constexpr int RegisterStore = 17;
+  static constexpr int WidePeerMatrixStore = 18;
 
   // DeepGEMM's eight-lane BF16 epilogue for full 16x128 warp tiles.
   // Transpose packed pairs in registers. Each group of eight lanes then
@@ -413,6 +414,29 @@ struct Gemm {
     }
   }
 
+  __device__ static __forceinline__ void stage_bf16_strip(unsigned* tile, const float (&acc)[64],
+                                                          int r) {
+    const int lane = threadIdx.x % 32;
+    // Each group of eight lanes supplies the row addresses for one
+    // 8x8 fragment. Publish four consecutive fragments per instruction.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      unsigned packed[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int off = j * 16 + i * 4 + r * 2;
+        const auto pair = __floats2bfloat162_rn(acc[off], acc[off + 1]);
+        packed[i] = *reinterpret_cast<const unsigned*>(&pair);
+      }
+      auto* dst = tile + (lane % 8) * 68 + j * 16 + (lane / 8) * 4;
+      asm volatile(
+          "ppu.stmatrix.sync.aligned.x4.m8n8.shared.b16 [%0], {%1, %2, %3, %4};" ::"l"(
+              __cvta_generic_to_shared(dst)),
+          "r"(packed[0]), "r"(packed[1]), "r"(packed[2]), "r"(packed[3])
+          : "memory");
+    }
+  }
+
   // Each warp owns sixteen rows. Transpose the accumulator fragments in
   // 32-column strips so adjacent lanes can store a full vector apiece.
   template <int Mode>
@@ -450,24 +474,7 @@ struct Gemm {
         constexpr bool matrix = Mode == PeerMatrixStore;
 #endif
         if constexpr (matrix) {
-          // Each group of eight lanes supplies the row addresses for one
-          // 8x8 fragment. Publish four consecutive fragments per instruction.
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            unsigned packed[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-              const int off = j * 16 + i * 4 + r * 2;
-              const auto pair = __floats2bfloat162_rn(acc[0][off], acc[0][off + 1]);
-              packed[i] = *reinterpret_cast<const unsigned*>(&pair);
-            }
-            auto* dst = tile + (lane % 8) * 68 + j * 16 + (lane / 8) * 4;
-            asm volatile(
-                "ppu.stmatrix.sync.aligned.x4.m8n8.shared.b16 [%0], {%1, %2, %3, %4};" ::"l"(
-                    __cvta_generic_to_shared(dst)),
-                "r"(packed[0]), "r"(packed[1]), "r"(packed[2]), "r"(packed[3])
-                : "memory");
-          }
+          stage_bf16_strip(tile, acc[0], r);
         } else {
 #pragma unroll
           for (int j = 0; j < 16; ++j) {
@@ -1100,7 +1107,16 @@ struct Gemm {
             } else {
               old[i].z = add(old[i].z, v.x);
               old[i].w = add(old[i].w, v.y);
-              __ppu_global_store_bulk_volatile_b32x4(stripe + int64_t(i) * e.n, old[i]);
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
+              // Each aligned dW1 stripe has a single writer. The next
+              // reader is ordered after this kernel by the stream.
+              if constexpr (!Second) {
+                __ppu_global_store_bulk_b32x4(stripe + int64_t(i) * e.n, old[i]);
+              } else
+#endif
+              {
+                __ppu_global_store_bulk_volatile_b32x4(stripe + int64_t(i) * e.n, old[i]);
+              }
             }
           }
           __syncwarp();
@@ -1187,7 +1203,31 @@ struct Gemm {
       if constexpr (ExtraPair != 0) {
         sc = reinterpret_cast<unsigned*>(smem + prefetched_scale_offset<ExtraPair>(cursor));
       }
-      dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
+#if defined(NVTE_MOE_ALL_K48) && NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN && !NVTE_MOE_BACKWARD
+      if constexpr (Mode == WidePeerMatrixStore) {
+        static_assert(MX && MixedK && LaneOrderedB && PairScales && !AcrossN &&
+                      !FP32 && !SplitCommit && !ExtraPair && BM == 256 && BN == 128);
+        // The physical data stage is now A128 B128 B128. Both instructions
+        // read the same 64-row fragment of A and its K32 group exponents.
+        auto* sf = sc + (s & 1) * 128;
+        const unsigned ax = sf[(r & 31) * 4 + (threadIdx.x / 64)];
+        const auto a_desc = descriptor(stage + wg * 8192, false);
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          const auto b_desc = descriptor(stage + (side + 1) * 16384, false);
+          alignas(16) unsigned bx[4];
+          *reinterpret_cast<uint4*>(bx) =
+              *reinterpret_cast<uint4*>(sf + (side + 1) * 256 + lane * 4);
+          mx48<0, 0>(a_desc, b_desc, ax, bx, accum[side][0], k != 0);
+          mx48<0, 3>(a_desc + 3, b_desc + 3, ax, bx, accum[side][0], true);
+          step<3, 0>(a_desc, b_desc, ax, bx, accum[side][0], true);
+        }
+        cute::warpgroup_commit_batch();
+      } else
+#endif
+      {
+        dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
+      }
 #if defined(NVTE_GG_DIRECT_MX) && NVTE_GG_COMMON_K <= 1024
       // Keep paired issues. For four to eight panels retire this batch
       // before recycling its stage, avoiding a live group at the boundary.
@@ -1296,6 +1336,41 @@ struct Gemm {
       store_vector<3>(e, m - wg * 64 + 64, n + wg * 128, smem, accum[1]);
       return;
     }
+#if defined(NVTE_MOE_ALL_K48) && NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN && !NVTE_MOE_BACKWARD
+    if constexpr (Mode == WidePeerMatrixStore) {
+      // Warp-private 8x68 scratch. Preserve the first 128 columns in registers
+      // while the same lanes transpose the second 128 into the same scratch.
+      const int warp = threadIdx.x / 32;
+      const int row = m + 16 * warp;
+      const int64_t addr = reinterpret_cast<const int64_t*>(e.d)[row + lane % 16];
+      auto* tile = reinterpret_cast<unsigned*>(smem + SharedStorageSize + Stages * 16)
+                   + warp * 8 * 68;
+#pragma unroll
+      for (int strip = 0; strip < 2; ++strip) {
+        uint2 rows[2][8];
+#pragma unroll
+        for (int side = 0; side < 2; ++side) {
+          stage_bf16_strip(tile, accum[side][0], strip);
+          __syncwarp();
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            rows[side][i] = __ppu_shared_load_bulk_b32x2(tile + i * 68);
+          __syncwarp();
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const auto ptr = __shfl_sync(0xffffffff, addr, strip * 8 + i);
+          const auto data = make_uint4(rows[0][i].x, rows[0][i].y, rows[1][i].x, rows[1][i].y);
+          if (ptr > 0) {
+            __ppu_remote_store_bulk_volatile_b32x4(reinterpret_cast<Output*>(ptr) + n, data);
+          } else if (ptr < 0) {
+            __ppu_global_store_bulk_volatile_b32x4(reinterpret_cast<Output*>(-ptr) + n, data);
+          }
+        }
+      }
+      return;
+    }
+#endif
     // Both fragments share the same coefficients. Mode >= 2 guarantees
     // complete N panels and setup checks 16-byte alignment of every slice.
 #if NVTE_GG_GROUPED_TENSOR
