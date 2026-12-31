@@ -300,7 +300,9 @@ def try_gemm(
     k = a1 if transa else a0
     m = a0 if transa else a1
     n = b1 if transb else b0
-    if (b0 if transb else b1) != k or k <= 0 or m <= 0 or n <= 0:
+    # B is X or dY. Its leading dimension is N for TN/NN and K for NT.
+    empty_tokens = b0 == 0
+    if (b0 if transb else b1) != k or m <= 0 or b1 <= 0:
         return _reject(f"incompatible dims a={shape_a} b={shape_b}", sig)
 
     out_shape = (n, m) if transb else tuple(shape_b[:-1]) + (m,)
@@ -312,6 +314,8 @@ def try_gemm(
         return _reject(f"out dtype {dtype}", sig)
 
     is_mxfp8 = _is_mxfp8(A) and _is_mxfp8(B)
+    if empty_tokens and not (is_mxfp8 and transpose.enabled()):
+        return _reject("empty tokens outside V900 MXFP8 SS", sig)
     if is_mxfp8:
         is_bf16 = False
     else:
@@ -329,6 +333,8 @@ def try_gemm(
         return _reject("bf16 disabled", sig)
 
     if out is None:
+        if accumulate:
+            raise ValueError("Accumulation requires an output buffer")
         out = torch.empty(out_shape, dtype=dtype, device=device)
     elif (
         tuple(out.shape) != out_shape
@@ -371,6 +377,12 @@ def try_gemm(
                 return _reject("V900 MXFP8 SS unavailable", sig)
             if k_major and not all(_e4m3(t) for t in (A, B)):
                 return _reject("V900 SS requires MXFP8 E4M3", sig)
+            if empty_tokens:
+                # Fprop and Dgrad have no output rows. Wgrad reduces over zero
+                # tokens. Never pass a cached K-major weight to a native kernel.
+                if layout == "NT" and not accumulate:
+                    out.zero_()
+                return out, None, None, None
             a_data, a_scale = _mxfp8_operand(B, usage_b, prepack, k_major=k_major)
             b_data, b_scale = _mxfp8_operand(A, usage_a, prepack, k_major=k_major)
             bk.gemm(

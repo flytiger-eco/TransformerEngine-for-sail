@@ -783,6 +783,7 @@ def quantize_gemm_input(tensor, quantizer, *, allow_transpose):
         and quantizer.internal
         and type(tensor) is torch.Tensor
         and tensor.dtype == torch.bfloat16
+        and tensor.numel() > 0  # Native MXFP8 quantization handles empty activations.
         and _ss.enabled()
     ):
         return _ss.quantize(tensor, quantizer)

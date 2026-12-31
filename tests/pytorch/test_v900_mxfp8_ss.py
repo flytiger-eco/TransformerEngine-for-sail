@@ -158,6 +158,66 @@ def ppu_backend():
         os.environ.update(old)
 
 
+def _dense_ss(layout, a, b, *, out=None, accumulate=False):
+    def operand(shape):
+        return SimpleNamespace(
+            shape=shape,
+            _rowwise_data=torch.zeros(shape, dtype=torch.uint8),
+            _rowwise_scale_inv=torch.zeros(shape[0], shape[1] // 32, dtype=torch.uint8),
+        )
+
+    with (
+        patch.object(dispatch, "_e4m3", return_value=True),
+        patch.object(transpose, "enabled", return_value=True),
+    ):
+        return dispatch.try_gemm(
+            operand(a),
+            operand(b),
+            out=out,
+            out_dtype=torch.float32,
+            quantization_params=None,
+            gelu=False,
+            gelu_in=None,
+            alpha=1.0,
+            beta=None,
+            accumulate=accumulate,
+            layout=layout,
+            bias=None,
+            grad=layout != "TN",
+            ub=None,
+            extra_output=None,
+            bulk_overlap=False,
+        )[0]
+
+
+@pytest.mark.usefixtures("ppu_backend")
+def test_dense_accumulation_requires_existing_output():
+    launch = Mock()
+    bk = SailBackend(SimpleNamespace(ppu0017_fp8_gemm_nt=launch))
+    with patch.object(dispatch, "backend", return_value=bk):
+        with pytest.raises(ValueError, match="Accumulation requires an output buffer"):
+            _dense_ss("TN", (128, 128), (128, 128), accumulate=True)
+        launch.assert_not_called()
+        out = torch.ones(128, 128)
+        assert _dense_ss("TN", (128, 128), (128, 128), out=out, accumulate=True) is out
+        assert launch.call_args.kwargs["c"].data_ptr() == out.data_ptr()
+
+
+@pytest.mark.usefixtures("ppu_backend")
+def test_empty_tokens_skip_dense_ss_launch():
+    launch = Mock()
+    bk = SailBackend(SimpleNamespace(ppu0017_fp8_gemm_nt=launch))
+    with patch.object(dispatch, "backend", return_value=bk):
+        assert _dense_ss("TN", (128, 256), (0, 256)).shape == (0, 128)
+        assert _dense_ss("NN", (128, 256), (0, 128)).shape == (0, 256)
+        assert torch.equal(_dense_ss("NT", (0, 256), (0, 128)), torch.zeros(128, 256))
+        dw = torch.full((128, 256), 7.0)
+        for accumulate in (True, False):
+            assert _dense_ss("NT", (0, 256), (0, 128), out=dw, accumulate=accumulate) is dw
+            assert torch.all(dw == (7.0 if accumulate else 0.0))
+        launch.assert_not_called()
+
+
 @pytest.mark.usefixtures("ppu_backend")
 @pytest.mark.parametrize("vendor", [None, "sail"])
 def test_sail_selection_without_vendor_symbols(vendor):

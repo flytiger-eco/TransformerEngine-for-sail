@@ -169,6 +169,26 @@ def test_ss_training(v900, primary, rows, width, save_input):
                 assert not param._with_gemm_swizzled_scales
 
 
+def test_empty_linear_microbatches(v900):
+    """An empty Dgrad must also work with a cached transposed weight."""
+    from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+
+    recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+    layer = v900.Linear(
+        512, 256, params_dtype=torch.bfloat16, bias=False, fuse_wgrad_accumulation=True
+    )
+    layer.weight.main_grad = torch.empty_like(layer.weight, dtype=torch.float32)
+    for first in (True, False):
+        layer.weight.main_grad.fill_(7)
+        x = torch.empty(0, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with v900.autocast(enabled=True, recipe=recipe):
+            y = layer(x, is_first_microbatch=first)
+        assert y.shape == (0, 256)
+        y.backward(torch.empty_like(y))
+        assert x.grad.shape == x.shape
+        assert torch.all(layer.weight.main_grad == (0 if first else 7))
+
+
 def test_ss_fused_rmsnorm_linear(v900):
     """Compare the same quantized RMSNorm output in native TE and SS training."""
     from transformer_engine.common.recipe import Format, MXFP8BlockScaling
