@@ -120,15 +120,16 @@ when installing the kernels.
 | `NVTE_MOE_MX_QUANT_TRANSPOSE` | Fused activation and gradient packing for MegaMoE, including the weight batching below. |
 | `NVTE_MOE_MX_MULTI_WEIGHT` | Batching 2–32 uniform, contiguous BF16 expert matrices per projection. |
 | `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
-| `NVTE_V900_MX_GROUP_QUANTIZE` | V900 dispatch for public grouped BF16 to MXFP8 E4M3 casts. |
+| `NVTE_V900_MX_GROUP_QUANTIZE` | V900 dispatch for ordinary grouped BF16 to MXFP8 E4M3 casts with `transpose_columnwise=False`. |
 
-The fused MegaMoE path expects at most 32 experts with 128-aligned padded sizes
-and feature dimensions. Weight inputs can have independent allocations.
+Fused MegaMoE activation packing supports up to 64 experts with 128-aligned
+padded sizes and feature dimensions. Weight batching supports up to 32
+independently allocated matrices.
 The projection path also requires 128-aligned token and per-group matrix
 dimensions. Inputs outside these constraints retain the existing dispatch.
 The public `MXFP8Quantizer.multi_quantize` interface is unchanged.
 
-The public `group_quantize` path uses the same warp reductions for rowwise,
+The default `group_quantize` path uses the same warp reductions for rowwise,
 columnwise and dual casts. Both data buffers keep their original matrix
 order. Scales may be plain or GEMM-swizzled. Groups can have different
 128-aligned row counts, including zero, and must share a 128-aligned width.
@@ -136,11 +137,51 @@ This path also handles more than 32 groups. It requires 16-byte aligned
 buffers and 32-bit element indices. Other dtypes, varying widths and casts
 fused with an activation or bias reduction keep the generic dispatch.
 
-Both paths can use `v900_stream_mxfp8` for contiguous, 128-aligned inputs
-with at least 20 × 1024² elements. It requires explicit expert sizes, both
-outputs and GEMM-swizzled scales. A block prefetches two adjacent 64 × 64
-BF16 tiles and looks up the expert once. The MegaMoE path uses `ldmatrix`
-to transpose the columnwise data in shared memory.
+#### Packing a per-expert transpose with `group_quantize`
+
+```python
+import torch
+import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
+
+x = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)
+splits = torch.tensor([128, 0, 384], device=x.device, dtype=torch.int64)
+q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+out = tex.group_quantize(x, q, len(splits), splits, transpose_columnwise=True)
+xq, xt = out.rowwise, out.transposed
+```
+
+The keyword-only flag defaults to `False`, which keeps the single grouped
+result and its original columnwise order. With `True`, the V900 kernel
+returns two grouped operands in one launch. Both expose `rowwise_data`
+and `scale_inv` with GEMM-swizzled scales. The caller's quantizer is unchanged.
+
+| Operand | Expert shape | Split metadata | Use |
+| --- | --- | --- | --- |
+| `out.rowwise` | `[M_i, K]` | `first_dims=splits` | Normal projection |
+| `out.transposed` | `[K, M_i]` | `last_dims=splits` | Weight gradient with the transposed gradient and `layout="TN"` |
+
+The kernel quantizes the two axes independently. The second operand holds
+the physical transpose of each expert's column-quantized data. In this
+example its three matrices have shapes `[256, 128]`, `[256, 0]` and `[256, 384]`.
+For internal quantizers both operands are `GroupedTensorStorage` objects.
+Otherwise they are `GroupedTensor` objects.
+
+Use a nonempty contiguous 2D BF16 matrix on V900, aligned to 16 bytes, with
+both MXFP8 E4M3 axes enabled. Each height and the common width must be a
+multiple of 128. Supply 1–64 contiguous int64 heights on the input device.
+They may be zero and must sum to the input height. The kernel checks the
+heights on device so graph replay can change the splits. Pass `None` for
+`first_dims` to use equal-sized groups. Optional `tensor_offsets` must contain
+the packed element offsets for these same groups. The transpose mode
+does not support `last_dims` or `noop_flag`. Explicit transpose requests
+are independent of `NVTE_V900_MX_GROUP_QUANTIZE`.
+
+#### Benchmarking ordinary grouped casts
+
+Ordinary dual casts can use `v900_stream_mxfp8` with explicit splits,
+GEMM-swizzled scales and at least 20 × 1024² elements. A block prefetches
+two adjacent 64 × 64 BF16 tiles and looks up the expert once.
 
 Compare paired CUDA graph replays using the same inputs. The default timing
 includes computing the offsets from the expert sizes. Use

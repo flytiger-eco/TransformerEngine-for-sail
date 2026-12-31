@@ -23,7 +23,7 @@ from .float8_tensor import Float8Tensor, Float8Quantizer, Float8CurrentScalingQu
 from .mxfp8_tensor import MXFP8Tensor, MXFP8Quantizer
 from .float8_blockwise_tensor import Float8BlockwiseQTensor, Float8BlockQuantizer
 from .nvfp4_tensor import NVFP4Tensor, NVFP4Quantizer
-from .grouped_tensor import GroupedTensor
+from .grouped_tensor import GroupedMXFP8Transpose, GroupedTensor
 from .utils import cast_master_weights_to_fp8, replace_raw_data
 
 __all__ = [
@@ -45,6 +45,7 @@ __all__ = [
     "Float8BlockwiseQTensor",
     "NVFP4Tensor",
     "GroupedTensor",
+    "GroupedMXFP8Transpose",
     "prepare_for_saving",
     "restore_from_saved",
     "restore_from_func_ctx",

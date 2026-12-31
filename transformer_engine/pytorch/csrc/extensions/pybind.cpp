@@ -211,7 +211,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("group_quantize", transformer_engine::pytorch::group_quantize, py::arg("tensor"),
         py::arg("quantizer"), py::arg("num_tensors"), py::arg("first_dims"),
         py::arg("last_dims") = py::none(), py::arg("tensor_offsets") = py::none(),
-        py::arg("noop_flag") = py::none());
+        py::arg("noop_flag") = py::none(), py::kw_only(),
+        py::arg("transpose_columnwise").noconvert() = false,
+        "Return a GroupedTensor by default. On V900, transpose_columnwise=True packs "
+        "dual MXFP8 E4M3 outputs as two grouped GEMM operands (rowwise, transposed) "
+        "with swizzled scales. Each expert is transposed independently.");
+  m.attr("_group_quantize_supports_transpose") = true;
   transformer_engine::pytorch::bind_quantize_with_amax_extensions(m);
   m.def("group_dequantize", transformer_engine::pytorch::group_dequantize,
         "Dequantize group tensor", py::arg("input"), py::arg("otype"));

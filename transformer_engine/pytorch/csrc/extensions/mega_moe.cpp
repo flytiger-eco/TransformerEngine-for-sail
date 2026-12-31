@@ -7,8 +7,10 @@
 #include "common/rtc/mega_moe.h"
 
 #include <ATen/ATen.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAEvent.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
@@ -21,12 +23,11 @@
 #include "transformer_engine/gemm.h"
 
 namespace transformer_engine::pytorch {
-namespace {
 using at::Tensor;
-using Weights = std::vector<Tensor>;
 
-std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
-                                                              const std::optional<Tensor> &splits) {
+// Shared by group_quantize(transpose_columnwise=True) and the legacy binding.
+std::tuple<Tensor, Tensor, Tensor, Tensor> v900_quantize_transpose(
+    const Tensor &x, const std::optional<Tensor> &splits) {
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.numel() > 0 &&
                   x.numel() <= INT_MAX && x.dim() == (splits ? 2 : 3) && x.size(-2) % 128 == 0 &&
                   x.size(-2) / 32 <= 65535 && x.size(-1) % 128 == 0 &&
@@ -42,11 +43,20 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
                 "Expected contiguous group-major or token-major data");
   }
   c10::cuda::CUDAGuard guard(x.device());
-  auto options = x.options().dtype(at::kByte);
-  auto row = at::empty({x.numel()}, options);
-  auto col = at::empty_like(row);
-  auto sr = at::empty({x.numel() / 32}, options);
-  auto sc = at::empty_like(sr);
+  // Allocate independent, contiguous byte buffers on the guarded device. Keep the
+  // regular ATen factory when a dispatch mode needs to observe tensor creation.
+  const auto keys = c10::impl::tls_local_dispatch_key_set().included_;
+  const bool direct = (keys - c10::default_included_set).empty();
+  auto *allocator = at::cuda::getCUDADeviceAllocator();
+  const auto allocate = [&](int64_t n) {
+    if (!direct) return at::empty({n}, x.options().dtype(at::kByte));
+    constexpr c10::DispatchKeySet cuda_keys(c10::DispatchKey::CUDA);
+    return Tensor(at::detail::empty_generic({n}, allocator, cuda_keys, at::kByte, std::nullopt));
+  };
+  auto row = allocate(x.numel());
+  auto col = allocate(x.numel());
+  auto sr = allocate(x.numel() / 32);
+  auto sc = allocate(x.numel() / 32);
   rtc::v900_mxfp8_quantize_transpose(x.data_ptr(), splits ? splits->data_ptr<int64_t>() : nullptr,
                                      splits ? splits->numel() : x.size(0), x.size(-2), x.size(-1),
                                      splits || x.size(0) == 1 ? 0 : x.stride(0), x.stride(-2),
@@ -54,6 +64,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
                                      at::cuda::getCurrentCUDAStream());
   return {row, col, sr, sc};
 }
+
+namespace {
+using Weights = std::vector<Tensor>;
 
 std::tuple<Tensor, Tensor, Tensor, Tensor> multi_quantize(const Weights &weights) {
   TORCH_CHECK(!weights.empty() && weights.size() <= 32, "Expected 1..32 expert weights");
@@ -563,7 +576,7 @@ Tensor combine(const Tensor &slots) {
 void init_mega_moe_bindings(pybind11::module &m) {
   m.def("_v900_mxfp8_multi_quantize", &multi_quantize,
         pybind11::call_guard<pybind11::gil_scoped_release>());
-  m.def("_v900_mxfp8_quantize_transpose", &quantize_transpose, pybind11::arg("x"),
+  m.def("_v900_mxfp8_quantize_transpose", &v900_quantize_transpose, pybind11::arg("x"),
         pybind11::arg("splits") = pybind11::none(),
         pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_bulk_push", &bulk_push, pybind11::call_guard<pybind11::gil_scoped_release>());

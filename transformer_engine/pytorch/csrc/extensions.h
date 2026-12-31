@@ -347,10 +347,13 @@ py::object nvfp4_quantize_with_amax(const at::Tensor &tensor, py::handle quantiz
 
 py::object dequantize(const py::handle &input, DType otype);
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> v900_quantize_transpose(
+    const at::Tensor &x, const std::optional<at::Tensor> &splits);
+
 py::object group_quantize(const at::Tensor &tensor, py::handle quantizer, const size_t num_tensors,
                           std::optional<at::Tensor> first_dims, std::optional<at::Tensor> last_dims,
                           std::optional<at::Tensor> tensor_offsets,
-                          std::optional<at::Tensor> noop_flag);
+                          std::optional<at::Tensor> noop_flag, bool transpose_columnwise);
 
 py::object nvfp4_group_quantize_with_amax(const at::Tensor &tensor, py::handle quantizer,
                                           const size_t num_tensors,

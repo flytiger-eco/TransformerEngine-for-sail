@@ -5,6 +5,7 @@
 
 import os
 from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import triton
@@ -62,6 +63,22 @@ def _quantize(x, splits, *, rowwise=True, columnwise=False):
     q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
     q.optimize_for_gemm = True
     return tex.group_quantize(x, q, splits.numel(), splits)
+
+
+@lru_cache(maxsize=1)
+def _transpose_quantizer():
+    """Device-independent input configuration. Each output gets its own copy."""
+    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.internal = True
+    q.optimize_for_gemm = True
+    return q
+
+
+def _quantize_transpose(x, splits):
+    """Pack rowwise inputs for the projection and transposed inputs for wgrad."""
+    return tex.group_quantize(
+        x, _transpose_quantizer(), splits.numel(), splits, transpose_columnwise=True
+    )
 
 
 def _weights(weights, save_columns):
@@ -136,7 +153,7 @@ def _use_fused_mx(x, width, splits):
     # Both routing paths pad each expert to a full scale panel.
     return (
         os.getenv("NVTE_MOE_MX_QUANT_TRANSPOSE", "1") != "0"
-        and hasattr(tex, "_v900_mxfp8_quantize_transpose")
+        and getattr(tex, "_group_quantize_supports_transpose", False)
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
@@ -150,25 +167,18 @@ def _use_fused_mx(x, width, splits):
     )
 
 
-def _mx_storage(data, scales, splits, width, *, transposed=False):
-    # A transposed expert is a regular rowwise matrix with a variable last
-    # dimension. Never expose this layout as TE's columnwise_data.
-    rows = data.numel() // width
+def _saved_transpose(data, scales, splits, width):
+    """Restore the transposed operand from the two buffers saved for wgrad."""
     return v900_gemm.mx_storage(
-        data,
-        scales,
-        splits.numel(),
-        (width, rows) if transposed else (rows, width),
-        first_dims=None if transposed else splits,
-        last_dims=splits if transposed else None,
+        data, scales, splits.numel(), (width, data.numel() // width), last_dims=splits
     )
 
 
 def _project(x, weights, splits, fused, *, backward=False):
     """Project now and keep only the operand needed for the pending weight gradient."""
     if fused:
-        data, saved, scales, saved_scales = tex._v900_mxfp8_quantize_transpose(x, splits)
-        q = _mx_storage(data, scales, splits, x.size(1))
+        q, transposed = _quantize_transpose(x, splits)
+        saved, saved_scales = transposed.rowwise_data, transposed.scale_inv
     else:
         q = _quantize(x, splits, columnwise=backward)
         saved, saved_scales = (q if backward else x), None
@@ -183,8 +193,8 @@ def _wgrad(x, grad, weights, splits, x_scales=None, grad_scales=None):
     ]
     if x_scales is not None:
         n, k = weights[0].shape
-        xt = _mx_storage(x, x_scales, splits, k, transposed=True)
-        gt = _mx_storage(grad, grad_scales, splits, n, transposed=True)
+        xt = _saved_transpose(x, x_scales, splits, k)
+        gt = _saved_transpose(grad, grad_scales, splits, n)
         grouped_gemm(xt, gt, outputs, layout="TN", accumulate=accumulate)
     else:
         xq = _quantize(x, splits, rowwise=False, columnwise=True)

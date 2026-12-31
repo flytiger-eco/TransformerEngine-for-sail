@@ -6,6 +6,8 @@
 
 #include "transformer_engine/cast.h"
 
+#include <pybind11/stl.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -277,11 +279,49 @@ void compute_grouped_fp8_current_scaling_amax_and_scale(
 py::object group_quantize(const at::Tensor &tensor, py::handle quantizer, const size_t num_tensors,
                           std::optional<at::Tensor> first_dims, std::optional<at::Tensor> last_dims,
                           std::optional<at::Tensor> tensor_offsets,
-                          std::optional<at::Tensor> noop_flag) {
+                          std::optional<at::Tensor> noop_flag, bool transpose_columnwise) {
   using namespace transformer_engine::pytorch::detail;
   init_extension();
 
   NVTE_CHECK(tensor.dim() == 2, "Tensor must be 2D");
+
+  if (transpose_columnwise) {
+    // The packed transpose has a different logical shape. Dispatch before allocating
+    // ordinary columnwise storage or generating offsets for the generic cast.
+    NVTE_CHECK(detail::IsMXFP8Quantizers(quantizer.ptr()) &&
+                   quantizer.attr("dtype").cast<DType>() == DType::kFloat8E4M3,
+               "transpose_columnwise requires an MXFP8 E4M3 quantizer");
+    NVTE_CHECK(quantizer.attr("rowwise_usage").cast<bool>() &&
+                   quantizer.attr("columnwise_usage").cast<bool>(),
+               "transpose_columnwise requires both rowwise and columnwise usage");
+    NVTE_CHECK(!last_dims && !noop_flag,
+               "transpose_columnwise does not support last_dims or noop_flag");
+    NVTE_CHECK(tensor.is_contiguous() && num_tensors > 0,
+               "transpose_columnwise requires contiguous input and a positive group count");
+    at::Tensor input = tensor;
+    if (first_dims) {
+      NVTE_CHECK(static_cast<size_t>(first_dims->numel()) == num_tensors,
+                 "first_dims must contain one height per group");
+    } else {
+      NVTE_CHECK(num_tensors <= 65535 && tensor.size(0) % num_tensors == 0,
+                 "transpose_columnwise requires equal-sized groups without first_dims");
+      input = tensor.view({static_cast<int64_t>(num_tensors),
+                           tensor.size(0) / static_cast<int64_t>(num_tensors), tensor.size(1)});
+    }
+    if (tensor_offsets) {
+      NVTE_CHECK(tensor_offsets->device() == tensor.device() && tensor_offsets->is_contiguous() &&
+                     tensor_offsets->scalar_type() == at::kLong && tensor_offsets->dim() == 1 &&
+                     static_cast<size_t>(tensor_offsets->numel()) == num_tensors + 1,
+                 "tensor_offsets must be a contiguous int64 vector of length num_tensors + 1 "
+                 "on the input device");
+    }
+    std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> buffers;
+    NVTE_SCOPED_GIL_RELEASE({ buffers = v900_quantize_transpose(input, first_dims); });
+    auto grouped = py::handle(reinterpret_cast<PyObject *>(GroupedTensorPythonClass));
+    return grouped.attr("_from_mxfp8_transpose")(quantizer, num_tensors, tensor.size(0),
+                                                 tensor.size(1), first_dims, tensor_offsets,
+                                                 buffers);
+  }
 
   // No-op flag for CUDA graph weight caching (skip_fp8_weight_update).
   std::optional<TensorWrapper> noop_flag_cpp;

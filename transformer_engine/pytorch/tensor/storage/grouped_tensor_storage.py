@@ -155,6 +155,40 @@ class GroupedTensorStorage:
         instance.nvfp4_use_4over6 = nvfp4_use_4over6
         instance.nvfp4_e4m3_max = nvfp4_e4m3_max if nvfp4_use_4over6 else 448
 
+    @staticmethod
+    def _from_swizzled_mxfp8(
+        shape,
+        num_tensors,
+        quantizer,
+        data,
+        scale_inv,
+        first_dims=None,
+        last_dims=None,
+        tensor_offsets=None,
+        wrapper_cls=None,
+    ):
+        """Wrap an already packed, contiguous rowwise MXFP8 operand without shape inference."""
+        if wrapper_cls is None:
+            instance = object.__new__(GroupedTensorStorage)
+        else:
+            instance = torch.Tensor._make_wrapper_subclass(
+                wrapper_cls, shape, dtype=torch.bfloat16, device=data.device
+            )
+        GroupedTensorStorage._initialize_storage_fields(
+            instance,
+            shape,
+            torch.bfloat16,
+            num_tensors,
+            quantizer=quantizer,
+            data=data,
+            scale_inv=scale_inv,
+            first_dims=first_dims,
+            last_dims=last_dims,
+            tensor_offsets=tensor_offsets,
+            with_gemm_swizzled_scales=True,
+        )
+        return instance
+
     def __new__(
         cls,
         shape: Tuple[int, int],
@@ -982,6 +1016,12 @@ class GroupedTensorStorage:
         # edge case: handle the case where tensor_offsets is given but offsets is not set
         if self.offsets is None and self.tensor_offsets is not None:
             self.offsets = self.tensor_offsets.tolist()
+        elif self.offsets is None and (self.first_dims is not None or self.last_dims is not None):
+            # A packed GEMM operand can carry only device sizes. Derive offsets here,
+            # when splitting already needs host shapes, without a separate GPU scan.
+            self.offsets = [0]
+            for member_shape in self.tensor_shapes:
+                self.offsets.append(self.offsets[-1] + math.prod(member_shape))
 
         # Case 1: No quantization - return regular torch tensors
         if no_quantization:
