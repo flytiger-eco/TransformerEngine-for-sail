@@ -377,6 +377,11 @@ def try_gemm(
                 return _reject("V900 MXFP8 SS unavailable", sig)
             if k_major and not all(_e4m3(t) for t in (A, B)):
                 return _reject("V900 SS requires MXFP8 E4M3", sig)
+            if k_major:
+                if out_dtype is not None and out.dtype != out_dtype:
+                    raise ValueError("Output dtype does not match out_dtype")
+                if out.dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f"Unsupported output dtype for V900 SS: {out.dtype}")
             if empty_tokens:
                 # Fprop and Dgrad have no output rows. Wgrad reduces over zero
                 # tokens. Never pass a cached K-major weight to a native kernel.

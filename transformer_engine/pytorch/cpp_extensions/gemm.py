@@ -172,7 +172,12 @@ def general_gemm(
             continue
         col = operand._columnwise_data
         if _ss.required() or (
-            columnwise and col is not None and not col.is_contiguous() and _ss.enabled()
+            columnwise
+            and col is not None
+            and (
+                getattr(operand, "_v900_ss_column", False)
+                or (not col.is_contiguous() and _ss.enabled())
+            )
         ):
             raise RuntimeError(f"V900 SS cannot fall back to native MXFP8 GEMM ({layout})")
 

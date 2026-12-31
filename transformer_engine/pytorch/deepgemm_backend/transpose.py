@@ -90,7 +90,7 @@ def _wrap(x, q, buffers, cache):
     )
     # Preserve logical tensor shape and semantics. The column strides survive
     # save_for_backward and make the transposed GEMM operand a zero-copy view.
-    return cls(
+    result = cls(
         rowwise_data=row.view(x.shape) if q.rowwise_usage else None,
         columnwise_data=col.t().view(x.shape) if q.columnwise_usage else None,
         rowwise_scale_inv=sr if q.rowwise_usage else None,
@@ -100,6 +100,9 @@ def _wrap(x, q, buffers, cache):
         with_gemm_swizzled_scales=True,
         **attrs,
     )
+    # A saved activation or cached weight can outlive the SS dispatch setting.
+    result._v900_ss_column = q.columnwise_usage
+    return result
 
 
 def quantize(x, q, *, cache=False):

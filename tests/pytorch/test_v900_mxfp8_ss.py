@@ -158,7 +158,7 @@ def ppu_backend():
         os.environ.update(old)
 
 
-def _dense_ss(layout, a, b, *, out=None, accumulate=False):
+def _dense_ss(layout, a, b, *, out=None, out_dtype=torch.float32, accumulate=False):
     def operand(shape):
         return SimpleNamespace(
             shape=shape,
@@ -174,7 +174,7 @@ def _dense_ss(layout, a, b, *, out=None, accumulate=False):
             operand(a),
             operand(b),
             out=out,
-            out_dtype=torch.float32,
+            out_dtype=out_dtype,
             quantization_params=None,
             gelu=False,
             gelu_in=None,
@@ -201,6 +201,22 @@ def test_dense_accumulation_requires_existing_output():
         out = torch.ones(128, 128)
         assert _dense_ss("TN", (128, 128), (128, 128), out=out, accumulate=True) is out
         assert launch.call_args.kwargs["c"].data_ptr() == out.data_ptr()
+
+
+@pytest.mark.usefixtures("ppu_backend")
+def test_dense_output_dtype_checked_before_launch():
+    launch = Mock()
+    bk = SailBackend(SimpleNamespace(ppu0017_fp8_gemm_nt=launch))
+    with patch.object(dispatch, "backend", return_value=bk):
+        out = torch.ones(128, 128, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="Output dtype does not match out_dtype"):
+            _dense_ss("TN", (128, 128), (128, 128), out=out)
+        with pytest.raises(ValueError, match="Unsupported output"):
+            _dense_ss("TN", (128, 128), (128, 128), out=out.int(), out_dtype=None)
+        launch.assert_not_called()
+        fp32 = out.float()
+        assert _dense_ss("TN", (128, 128), (128, 128), out=fp32, out_dtype=None) is fp32
+        launch.assert_called_once()
 
 
 @pytest.mark.usefixtures("ppu_backend")

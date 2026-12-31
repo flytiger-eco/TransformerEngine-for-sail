@@ -169,6 +169,20 @@ def test_ss_training(v900, primary, rows, width, save_input):
                 assert not param._with_gemm_swizzled_scales
 
 
+@pytest.mark.parametrize("cache", [False, True])
+def test_private_column_cannot_fall_back_after_opt_out(v900, cache):
+    from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
+    from transformer_engine.pytorch.deepgemm_backend import transpose
+
+    q = v900.MXFP8Quantizer(v900.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    x = torch.ones(128, 256, dtype=torch.bfloat16, device="cuda")
+    w = transpose.quantize(x, q, cache=cache)
+    dy = transpose.quantize(x.T.contiguous(), q)
+    os.environ["NVTE_DEEPGEMM_TRANSPOSE_SS"] = "0"
+    with pytest.raises(RuntimeError, match="V900 SS cannot fall back"):
+        general_gemm(w, dy, layout="NN", grad=True)
+
+
 def test_empty_linear_microbatches(v900):
     """An empty Dgrad must also work with a cached transposed weight."""
     from transformer_engine.common.recipe import Format, MXFP8BlockScaling
