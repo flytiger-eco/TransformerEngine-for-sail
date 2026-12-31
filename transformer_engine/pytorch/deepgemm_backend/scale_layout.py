@@ -1,4 +1,3 @@
-# Copyright (c) 2026, Alibaba Group.
 # SPDX-License-Identifier: Apache-2.0
 """Conversion of TE MXFP8 (E8M0, 1x32) scales into DeepGEMM's FP32 form.
 
