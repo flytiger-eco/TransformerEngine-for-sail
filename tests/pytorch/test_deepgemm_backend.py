@@ -671,7 +671,7 @@ def test_prepacked_columnwise_scale_layouts():
     assert out_sw is not None and torch.equal(out_sw, ref)
 
 
-def test_prepacked_te_scales_detection(monkeypatch):
+def test_prepacked_te_scales_follow_backend(monkeypatch):
     from transformer_engine.pytorch.deepgemm_backend.backends.sail import (  # pylint: disable=import-outside-toplevel
         SailBackend,
     )
@@ -686,7 +686,7 @@ def test_prepacked_te_scales_detection(monkeypatch):
         fp8_gemm_nt = object()
 
     monkeypatch.delenv("NVTE_DEEPGEMM_PREPACKED_SCALES", raising=False)
-    assert UpstreamBackend(_PpuModule()).prepacked_te_scales()
+    assert not UpstreamBackend(_PpuModule()).prepacked_te_scales()
     assert not UpstreamBackend(_UpstreamModule()).prepacked_te_scales()
     assert SailBackend(None).prepacked_te_scales()
 
@@ -891,7 +891,7 @@ def test_upstream_backend_ppu_prepacked_calls_ppu_api(monkeypatch):
         def fp8_gemm_nt(*args, **kwargs):
             calls.append(("fp8", args, kwargs))
 
-    monkeypatch.delenv("NVTE_DEEPGEMM_PREPACKED_SCALES", raising=False)
+    monkeypatch.setenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "1")
     bk = UpstreamBackend(_PpuModule())
     a_data = torch.zeros((256, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
     b_data = torch.zeros((128, 128), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)

@@ -3,12 +3,13 @@
 
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
 from transformer_engine.pytorch.deepgemm_backend import (
+    availability,
     dispatch,
     env,
     grouped,
@@ -155,6 +156,53 @@ def ppu_backend():
             if key.startswith("NVTE_DEEPGEMM_"):
                 os.environ.pop(key)
         os.environ.update(old)
+
+
+@pytest.mark.usefixtures("ppu_backend")
+@pytest.mark.parametrize("vendor", [None, "", "auto", "ppu", "sail", " SAIL "])
+def test_sail_selection_without_vendor_symbols(vendor):
+    if vendor is not None:
+        os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
+    api = SimpleNamespace(use_deterministic_algorithms=Mock())
+    with patch.dict("sys.modules", deep_gemm=api):
+        bk = availability._load()
+    assert isinstance(bk, SailBackend) and bk.prepacked_te_scales()
+    assert not bk.supports(op="nt", dtype="mxfp8", grad=False)
+    api.use_deterministic_algorithms.assert_called_once_with(True)
+
+
+@pytest.mark.usefixtures("ppu_backend")
+@pytest.mark.parametrize("vendor", ["upstream", "nvidia", " NVIDIA "])
+def test_upstream_selection_with_mixed_symbols(vendor):
+    os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
+    api = SimpleNamespace(acblaslt_gemm_nt=Mock(), ppu0017_fp8_gemm_nt=Mock(), fp8_gemm_nt=Mock())
+    with (
+        patch.dict("sys.modules", deep_gemm=api),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+    ):
+        bk = availability._load()
+    assert bk.name == "upstream" and not bk.prepacked_te_scales()
+    operand = (torch.empty(32, 32), torch.empty(32, 1))
+    bk.gemm(op="nt", dtype="mxfp8", a=operand, b=operand, out=torch.empty(32, 32), accumulate=False)
+    api.fp8_gemm_nt.assert_called_once()
+    api.ppu0017_fp8_gemm_nt.assert_not_called()
+    os.environ["NVTE_DEEPGEMM_PREPACKED_SCALES"] = "1"
+    assert bk.prepacked_te_scales()
+
+
+@pytest.mark.usefixtures("ppu_backend")
+@pytest.mark.parametrize(
+    "vendor,capability", [("unknown", (10, 0)), ("nvidia", (9, 0)), ("upstream", None)]
+)
+def test_unsupported_vendor_or_device_does_not_switch_adapters(vendor, capability):
+    os.environ["NVTE_DEEPGEMM_VENDOR"] = vendor
+    with (
+        patch.dict("sys.modules", deep_gemm=SimpleNamespace()),
+        patch.object(torch.cuda, "is_available", return_value=capability is not None),
+        patch.object(torch.cuda, "get_device_capability", return_value=capability),
+    ):
+        assert availability._load() is None
 
 
 @pytest.mark.usefixtures("ppu_backend")

@@ -53,11 +53,17 @@ def missing_report_path() -> str:
 
 
 def vendor() -> str:
-    return os.getenv("NVTE_DEEPGEMM_VENDOR", "auto").lower()
+    """Return the configured adapter name. Legacy auto follows the Sail default."""
+    value = os.getenv("NVTE_DEEPGEMM_VENDOR", "sail").strip().lower()
+    if value in ("", "auto", "ppu"):
+        return "sail"
+    if value == "nvidia":
+        return "upstream"
+    return value
 
 
 def prepacked_scales() -> str:
-    """Whether MXFP8 scales are pre-packed for DeepGEMM (``auto`` detects the PPU build)."""
+    """Whether MXFP8 scales are pre-packed (``auto`` uses the selected adapter's default)."""
     return os.getenv("NVTE_DEEPGEMM_PREPACKED_SCALES", "auto").strip().lower()
 
 

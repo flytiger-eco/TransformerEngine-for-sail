@@ -387,6 +387,19 @@ LayerNorm/RMSNorm SM Margins
 GEMM Configuration
 ^^^^^^^^^^^^^^^^^^
 
+.. envvar:: NVTE_DEEPGEMM_VENDOR
+
+   :Type: ``sail`` or ``upstream``
+   :Default: ``sail``
+   :Description: Select the DeepGEMM adapter before its first use. Enable
+      DeepGEMM separately with ``NVTE_DEEPGEMM_BACKEND=1``. The choice is
+      cached per process and does not depend on the installed library's
+      exported symbols. Use ``upstream`` or ``nvidia`` for NVIDIA SM10x.
+      The legacy values ``ppu``, ``auto`` and an empty value select Sail.
+      Other values leave the backend unavailable. The selected adapter
+      determines the default scale layout. An explicit
+      ``NVTE_DEEPGEMM_PREPACKED_SCALES`` setting takes precedence.
+
 .. envvar:: NVTE_DEEPGEMM_TRANSPOSE_SS
 
    :Type: ``auto``, ``0`` or ``1``
