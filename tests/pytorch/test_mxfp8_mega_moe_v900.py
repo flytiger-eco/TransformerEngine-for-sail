@@ -538,6 +538,7 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
 
     rank, device = ep8_group
     torch.manual_seed(807 + rank)
+    monkeypatch.delenv("NVTE_V900_MOE_ALL_K48", raising=False)
     monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
     monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
@@ -555,12 +556,13 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         torch.nn.Parameter(rand(14, m, n, std=n**-0.5)) for m, n in [(6144, 3584), (3584, 3072)]
     ]
     # Cover the old 18/21/27 and current 15/33 pull boundaries. Even CTAs
-    # without a row must publish the last one-panel batch. At 448 panels
-    # FC2 interleaves stripes. K3 first publishes a dH prefix at nine
+    # without a row must publish the last one-panel batch. For 14 local
+    # experts, K3 FC2 starts interleaving at 448 panels by default and
+    # 224 with all-K48. K3 first publishes a dH prefix at nine
     # panels with 100 compute CTAs and 24 columns per panel.
     if case not in ("random", "direct"):
         panels = {
-            "scatter": (447, 448, 449, 4, 5, 6, 7, 0),
+            "scatter": (447, 448, 449, 223, 224, 225, 7, 0),
             "pull": (20, 21, 22, 26, 27, 28, 1, 0),
             "split": (17, 18, 19, 32, 33, 34, 8, 0),
             "padding": (29, 30, 31, 44, 45, 46, 13, 0),
@@ -649,6 +651,13 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
             assert torch.all(untouched == (0.125 if accumulate else 0))
         return y.detach(), x.grad, p.grad, *dw
 
+    if case in ("padding", "dx_only"):
+        # A cold, sparse route needs less space than the queued launch.
+        # Reserve that launch's full capacity even when running this test alone.
+        from transformer_engine.pytorch._mega_moe_train_route import _scratch
+
+        _scratch(dist.group.WORLD, device, 2 * (ids.numel() + weights[0].size(0) * 256))
+
     ref = step(False)
     result = step(True)
     for got, expected in zip(result, ref, strict=True):
@@ -668,6 +677,25 @@ def test_v900_mx_nn_tail(monkeypatch, ep8_group, accumulate, case):
         for got, expected in zip(mixed[3:], result[3:], strict=True):
             denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
             assert torch.linalg.vector_norm(got.float() - expected.float()) <= 1e-3 * denom
+
+    if case == "scatter":
+        # The new stripe order must write the same local and peer slots.
+        # FWD already uses K48, so every output bit must match.
+        del ref
+        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+        monkeypatch.setenv("NVTE_V900_MOE_EARLY_ROUTE", "0")
+        torch.testing.assert_close(step(True)[0], result[0], rtol=0, atol=0)
+
+    if case == "dx_only":
+        # Reuse both W packs and switch dH and FP32 dW2 without changing
+        # the dX schedule. Disable the independent dX and dW switches.
+        monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "0")
+        monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "0")
+        all_k48 = step(True, guarded=True)
+        for got, expected in zip(all_k48, result, strict=True):
+            denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
+            assert torch.linalg.vector_norm(got.float() - expected.float()) <= 0.01 * denom
 
 
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
@@ -734,19 +762,32 @@ def test_v900_dw1_grad_maps(monkeypatch, ep8_group, stacked, e):
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize(
     "h,i,top,e",
-    [(8192, 2048, 10, 48), (8192, 2048, 10, 96), (5120, 2304, 6, 48), (3584, 3072, 16, 112)],
+    [
+        (8192, 2048, 10, 12),
+        (8192, 2048, 10, 24),
+        (8192, 2048, 10, 48),
+        (8192, 2048, 10, 96),
+        (5120, 2304, 6, 24),
+        (5120, 2304, 6, 48),
+        (3584, 3072, 16, 56),
+        (3584, 3072, 16, 112),
+    ],
 )
 def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
-    """Compare split dW2 against full K with empty experts and partial K128 pairs."""
+    """Check peer output and split gradients across sparse 128-row tails."""
     from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
 
     rank, device = ep8_group
     torch.manual_seed(185 + rank)
+    monkeypatch.delenv("NVTE_V900_MOE_ALL_K48", raising=False)
     for key in ("NVTE_MOE_EP8_FUSED", "NVTE_V900_MAIN_GRAD", "NVTE_V900_MOE_NN"):
         monkeypatch.setenv(key, "1")
+    monkeypatch.setenv("NVTE_V900_MOE_FWD_K48", "1")
     monkeypatch.setenv("NVTE_V900_MOE_FWD_DX_K48", "0")
     monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "1")
+    combined_qwen = h == 8192 and e in (12, 24)
     qwen48 = h == 8192 and e == 48
+    kimi56 = h == 3584 and e == 56
     opts = {}
     if h == 3584:
         opts["activation"] = "k3"
@@ -761,18 +802,39 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     x = sample(2048, h).requires_grad_()
     dy = sample(2048, h, std=0.125)
     ids = torch.full((2048, top), -1, dtype=torch.int32, device=device)
-    counts = (1, 127, 128, 129, 255, 256, 257, 384)
+    counts = (1, 31, 32, 33, 47, 48, 49, 96, 97, 127, 128, 129, 255, 256, 257, 384)
+    if h == 8192 and e == 12:
+        # Exercise empty experts and both odd and even K128 reductions.
+        counts = (1, 32, 33, 127, 128, 129, 255, 256, 257, 384)
+    if h == 8192 and e == 96:
+        # Reach 24 panels so the third static wave swaps adjacent panels.
+        counts += (1, 2, 3, 4, 5, 6)
+    assert sum(counts) <= ids.shape[0] and len(counts) < e
     start = 0
     for expert, count in enumerate(counts):
-        ids[start : start + count, 0] = ((rank + 1) % 8) * e + expert
+        # Retain the same nonempty experts per owner and exercise both
+        # local and remote FC2 writes on either side of the M128 boundary.
+        owner = (rank + (expert % 2 if h == 8192 else 1)) % 8
+        ids[start : start + count, 0] = owner * e + expert
         start += count
+    if h == 8192 and e == 96 and accumulate:
+        # Exercise all three batches of three and the last slot in dX.
+        # The first 32 tokens use experts 0 and 1 in slot zero. Adding 32
+        # rows to experts 2-10 keeps their original 256-row panel counts.
+        for slot in range(1, top):
+            expert = slot + 1
+            ids[:32, slot] = (rank + expert % 2) % 8 * e + expert
     p = torch.rand(ids.shape, device=device, requires_grad=True)
     cache = {}
 
-    def run(split, mask=None):
-        # dH uses the same K32 reduction in both cases. Switching only dX
-        # to mixed K also selects the split launch on these shapes.
-        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(split)))
+    saved_columns = []
+    saved_gate_up = None
+
+    def run(separate_dx, mask=None):
+        nonlocal saved_gate_up
+        # Qwen with 12 or 24 local experts keeps dH, dW2 and the dX prefix fused.
+        split = separate_dx and not combined_qwen
+        monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(separate_dx)))
         x.grad = p.grad = None
         for index, w in enumerate((*a, *b)):
             w.grad = None
@@ -782,41 +844,197 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
                     # Expose a preload from the wrong warp, row or expert.
                     rows = torch.arange(w.size(0), device=device, dtype=torch.float32)
                     w.main_grad.add_((rows[:, None] + index * h) / (1 << 21))
+                    if index >= e:
+                        # Distinguish dW2 half-rows and the two 32-column planes.
+                        cols = torch.arange(w.size(1), device=device, dtype=torch.float32)
+                        w.main_grad.add_(cols / (1 << 18))
                 w.grad_added_to_main_grad = False
         with patch.object(rtc, "_kernel", wraps=rtc._kernel) as calls:
-            te.mxfp8_mega_moe(
+            y = te.mxfp8_mega_moe(
                 x, ids, p, a, b, ep_group=dist.group.WORLD, weight_cache=cache, **opts
-            ).backward(dy)
+            )
+            if h == 8192 and e == 96:
+                # Legacy K48 computes both halves even on a short panel.
+                # Compare gate and up before activation, including padding
+                # that can be invisible in the combined output.
+                route, _, _, _, z, *_ = y.grad_fn.saved_tensors
+                if saved_gate_up is None:
+                    assert torch.any(route[128::256] < 0)
+                    assert torch.any(route[128::256] >= 0)
+                    saved_gate_up = z.clone()
+                else:
+                    torch.testing.assert_close(z, saved_gate_up, rtol=0, atol=0)
+            if h == 3584:
+                # Compare the actual dW2 inputs. The pitch has 128 unused
+                # columns, and early routing can reserve extra rows.
+                route, _, _, _, _, _, _, col, sf, *_ = y.grad_fn.saved_tensors
+                rows = route.numel()
+                saved = (col[:, :rows], sf[: rows * i // 32])
+                if not saved_columns:
+                    saved_columns.extend(t.clone() for t in saved)
+                else:
+                    for got, expected in zip(saved, saved_columns, strict=True):
+                        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+            y.backward(dy)
         kernels = {c.args[1]: c.args for c in calls.call_args_list}
         assert kernels["nvte_mega_moe_fwd_sum"][0] == kernels["nvte_mega_moe_fwd"][0]
+        for call in calls.call_args_list:
+            if call.args[1].startswith("nvte_mega_moe_fwd"):
+                assert call.kwargs["local_experts"] == e
         bwd = kernels["nvte_mega_moe_bwd"]
         assert bwd[6] and bwd[8] == split
         # Verify the kernel actually selected the expected bulk and early-release paths.
         assert bwd[9] == (accumulate and qwen48 and not split)
-        bulk = (1 if qwen48 else 3) if accumulate and split else 0
+        bulk = (1 if qwen48 else 2 if kimi56 else 3) if accumulate and separate_dx else 0
         if mask is not None:
             bulk = mask
-        assert bwd[10:] == (bulk, accumulate and qwen48)
+        assert bwd[10:] == (bulk, accumulate and (combined_qwen or qwen48 or kimi56))
         result = []
         for group in (a, b):
             grads = [w.main_grad if accumulate else w.grad for w in group]
             assert torch.all(grads[-1] == (0.125 if accumulate else 0))
             result.extend(g.clone() for g in grads[: len(counts)])
-        return result
+        return result, y.detach()
 
     with patch.object(rtc, "_bulk_dw_mask", return_value=0):
-        full = run(False)
-    trimmed = run(True)
+        # Keep mixed-K dW2 in the fused reference so only its traversal changes.
+        full, expected_y = run(combined_qwen, 0)
+    trimmed, _ = run(True)
     for got, expected in zip(trimmed, full, strict=True):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    del trimmed, got
     if e == 96 and accumulate:
-        del trimmed, got
         for mask in (1, 2):
             with patch.object(rtc, "_bulk_dw_mask", return_value=mask):
-                isolated = run(True, mask)
+                isolated, _ = run(True, mask)
             for got, expected in zip(isolated, full, strict=True):
                 torch.testing.assert_close(got, expected, rtol=0, atol=0)
             del isolated, got
+
+    # Replay every sparse route after checking the legacy masks. dW1 sees
+    # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
+    monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
+    all_k48, actual_y = run(True)
+    if h == 8192 and e == 96:
+        # Use the same sparse routes and K48 rounding for both schedules.
+        # Drop only the backward launch hint, keeping the actual expert
+        # count, split, gradients and forward weight cache unchanged.
+        resolve = rtc._kernel
+        ref_dx, ref_dp = x.grad, p.grad
+
+        def full_dh(device, name, *args, **kwargs):
+            if name.startswith("nvte_mega_moe_bwd"):
+                assert kwargs.pop("local_experts") == 96
+            return resolve(device, name, *args, **kwargs)
+
+        with patch.object(rtc, "_kernel", full_dh):
+            untrimmed, _ = run(True)
+        torch.testing.assert_close(x.grad, ref_dx, rtol=0, atol=0)
+        torch.testing.assert_close(p.grad, ref_dp, rtol=0, atol=0)
+        for got, expected in zip(all_k48, untrimmed, strict=True):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        del untrimmed, got
+    if accumulate and not (combined_qwen or qwen48):
+        # Only dW2 is eligible on K3 with 56 local experts. Hold K48 rounding
+        # fixed and check the activation work shared with dW2 as well.
+        ref_dx, ref_dp = x.grad, p.grad
+        for mask in ((0,) if kimi56 else (1, 2)):
+            with patch.object(rtc, "_bulk_dw_mask", return_value=mask):
+                isolated, _ = run(True, mask)
+            torch.testing.assert_close(x.grad, ref_dx, rtol=0, atol=0)
+            torch.testing.assert_close(p.grad, ref_dp, rtol=0, atol=0)
+            for got, expected in zip(all_k48, isolated, strict=True):
+                torch.testing.assert_close(got, expected, rtol=0, atol=0)
+            del isolated, got
+    if h in (3584, 8192):
+        # K3 row-pair transposition and Qwen wide stores preserve BF16 output slots.
+        torch.testing.assert_close(actual_y, expected_y, rtol=0, atol=0)
+    for index, (got, expected) in enumerate(zip(all_k48, full, strict=True)):
+        dw2 = index >= len(counts)
+        if dw2 and (not accumulate or combined_qwen):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        else:
+            denom = torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
+            tolerance = 1e-4 if dw2 else 0.01
+            assert torch.linalg.vector_norm(got.float() - expected.float()) <= tolerance * denom
+
+
+def test_v900_all_k48_rtc_key(monkeypatch):
+    """All six NN projections can use K48 without dropping the separate dX launch."""
+    from transformer_engine.pytorch import _mega_moe_mx_rtc as rtc
+
+    monkeypatch.setenv("NVTE_V900_MOE_DX_K48", "0")
+    monkeypatch.setenv("NVTE_V900_MOE_DW_K48", "0")
+    rtc._kernel.cache_clear()
+    try:
+        with patch.object(rtc, "_module") as module, patch.object(
+            rtc.cu, "cuModuleGetFunction", return_value=(0, 1)
+        ):
+            def source(phase, nn, joint, enable):
+                monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", str(int(enable)))
+                rtc._kernel(0, "nvte_mega_moe_" + phase, 0, False, True, joint, nn)
+                return module.call_args.args[-1].decode()
+
+            legacy = source("bwd", True, True, False)
+            assert "NVTE_MOE_DX_ONLY 0" in legacy and "NVTE_MOE_WGRAD_K48 0" in legacy
+            both = source("bwd", True, True, True)
+            assert "NVTE_MOE_DX_ONLY 1" in both and "NVTE_MOE_WGRAD_K48 1" in both
+            assert "NVTE_MOE_ALL_K48 1" in both
+            assert "NVTE_GG_FWD_DX_K48 1" in source("fwd", True, False, True)
+
+            def paired(phase, experts, qwen=True):
+                rtc._kernel(
+                    0, "nvte_mega_moe_" + phase, 0, False, False, True, True, qwen,
+                    local_experts=experts,
+                )
+                return b"NVTE_MOE_PAIR_FC2 1" in module.call_args.args[-1]
+
+            assert not paired("fwd", 49)
+            assert paired("fwd", 48)
+            calls = module.call_count
+            assert paired("fwd", 12) and module.call_count == calls
+            assert paired("fwd_fc2", 48)
+            assert paired("fwd_sum", 48)
+            assert not paired("fwd_fc2", 96)
+            assert not paired("bwd", 48)
+            assert not paired("fwd", 48, qwen=False)
+
+            def release(phase, experts, accumulate=False, split=False):
+                rtc._kernel(
+                    0, "nvte_mega_moe_" + phase, 0, False, accumulate, True, True, True,
+                    split=split, local_experts=experts,
+                )
+                return b"NVTE_MOE_DW_RELEASE 1" in module.call_args.args[-1]
+
+            assert release("bwd_wgrad", 12)
+            assert not release("bwd_wgrad", 24)
+            assert release("bwd", 12)
+            assert not release("bwd", 12, accumulate=True)
+            assert not release("bwd", 12, split=True)
+            assert not release("fwd", 12)
+
+            def short_dh(phase, experts, split=True, qwen=True, accumulate=False):
+                rtc._kernel(
+                    0, "nvte_mega_moe_" + phase, 0, False, accumulate, False, True, qwen,
+                    split=split, local_experts=experts,
+                )
+                return b"NVTE_MOE_SHORT_DH 1" in module.call_args.args[-1]
+
+            assert not short_dh("bwd", 48)
+            assert short_dh("bwd", 96)
+            assert short_dh("bwd_dw2", 96, accumulate=True)
+            assert short_dh("bwd_dx_prefix", 96)
+            assert not short_dh("bwd", 96, split=False)
+            assert not short_dh("bwd", 96, qwen=False)
+            assert not short_dh("fwd", 96)
+            monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "0")
+            assert not short_dh("bwd", 96)
+            assert not paired("fwd_fc2", 48)
+            assert not release("bwd_wgrad", 12)
+            other = source("bwd", False, False, True)
+            assert "NVTE_MOE_ALL_K48 0" in other and "NVTE_MOE_WGRAD_K48 0" in other
+    finally:
+        rtc._kernel.cache_clear()
 
 
 @pytest.mark.parametrize("hidden,top", [(3584, 16), (8192, 10), (5120, 6)])

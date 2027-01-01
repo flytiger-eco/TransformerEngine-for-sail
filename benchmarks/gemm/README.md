@@ -288,7 +288,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   to overlap subsequent pulls with FC1 in batches of 12 panels of 256 rows.
   Its FC2 producer follows the consumer ring across tiles because K=2304 uses
   18 stages. Qwen4-Max uses four 2048-column stripes and 20 panels per
-  batch. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
+  batch by default. With `NVTE_V900_MOE_ALL_K48=1` it uses 12 panels for X
+  and 15 for dY. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
   Starting with the second batch, Qwen rotates the first task among those
   workers so the same CTAs do not always take the extra stripes.
   Only DeepSeek applies the hard clamp and its derivatives.
@@ -309,9 +310,27 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   dynamic work is 6% on K3 with at least 56 local experts, 12% on other
   K3 shapes, 8% on DeepSeek and 17% on Qwen. The static portion rounds
   down to whole waves of compute CTAs.
+  With `NVTE_V900_MOE_ALL_K48=1` and 96 local Qwen experts, FC1
+  checks whether the last 128 rows of a panel are all padding. In
+  that case, both warpgroups share one M128 input. One computes gate
+  and the other computes up. They zero the unused half of the saved
+  BF16 outputs. For six panels per static wave, adjacent panels swap
+  every two waves to spread the shorter tasks across CTAs.
+  With `NVTE_V900_MOE_ALL_K48=1`, two neighboring lanes quantize each
+  group of 32 X values and each writes 16 adjacent bytes to the SW128
+  panel. Qwen splits the four scale stores between the two lanes for
+  both X and dY.
   Each column still has 32 elements per scale. The stream then launches
   the 384-thread `nvte_mega_moe_fwd_fc2` to write
-  the original BF16 return slots. After the peer barrier each source
+  the original BF16 return slots. In all-K48 mode Qwen uses M128 x N256
+  tickets for FC2, with an 8% dynamic tail for 1-48 local experts, 48%
+  at 96 local experts and 12% otherwise. Two adjacent W2 panels share
+  the same A panel. Each warp writes a single 512-byte stripe per row
+  and skips entirely padded M128 halves. Warp 8 refills the same four
+  stages, sharing a 288-thread ticket barrier with warps 0-7. The two
+  consumer groups use 208 registers per thread. The producer group
+  drops to 88 before the three helper warps leave the loop.
+  Other FC2 shapes retain M256 x N128. After the peer barrier each source
   sums those slots in Top-K order with FP32 accumulators. On these NN
   shapes the local sum assigns each warp a 512-byte BF16 stripe, using
   the original combine for unaligned buffers. The owner retains
@@ -330,7 +349,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
 * In the NN backward pass, `nvte_mega_moe_bwd` pulls dY, then distributes
   activation gradient work across dH, dW2 and dX. K3 uses 40 pull CTAs
   for batches of 15 panels, or 20 panels on the combined EP32/64
-  dX-only mixed K path. DeepSeek uses 60 for batches of 18 panels.
+  dX-only mixed K path. DeepSeek uses 60 pull CTAs and batches of
+  15 panels with `NVTE_V900_MOE_ALL_K48=1`, or 18 panels otherwise.
   dH uses separate TMA and consumer code paths on K3 and DeepSeek
   and on Qwen when dH runs in a separate launch. The first nine warps
   synchronize on a named barrier while three warps work on the activation.
@@ -340,8 +360,28 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   the first part of dX while three helper warps finish activation gradients.
   The 288-thread `nvte_mega_moe_bwd_dx` then processes the last
   `floor(0.47 * panels)` panels on Qwen and `floor(0.39 * panels)`
-  elsewhere. The dH helpers take up to 32% of the panels on Qwen
-  and 25% elsewhere, provided the static schedule covers that prefix.
+  elsewhere by default. If the static schedule covers the prefix, the dH
+  helpers take up to 32% of the panels on Qwen and 25% elsewhere. With
+  `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix.
+  When dH, dW2 and the dX prefix share a launch in this mode, DeepSeek
+  uses a 36% dX suffix. In this combined launch, dH releases
+  the last input stage after the MMA wait, before writing its BF16 output.
+  Split Qwen in this mode uses a 35% dH prefix and a 56% dX suffix.
+  Qwen dH loads the next pair of K128 scales one step early. Its third
+  scale buffer occupies 3072 bytes of unused shared memory before the
+  work counter. The four data stages and the total shared memory
+  allocation stay unchanged.
+  In all-K48 mode K3 FC1 transposes two 16x32 activation tiles per
+  warp through the existing 1 KiB scratch area. It preserves the
+  strided columns and scale layout read by dW2. Standalone
+  DeepSeek dH allocates 192 registers per consumer and 120 per producer.
+  In all-K48 mode the three helper warps in each CTA of the dX prefix
+  divide the remaining activation gradients in a grid-stride loop.
+  Each warp owns a 32-row by 32-column tile across all 1024-channel
+  groups, including its routing gradient partials. The dH and dW2
+  helpers keep their dynamic queues because they start at different times.
+  Qwen also keeps the dynamic queue for the dX prefix when accumulating
+  into FP32 in the combined dH, dW2 and dX kernel.
   Both dX launches use the same stream and the original tensor strides
   with separate work counters. In dX-only mixed K mode, each dX launch
   reserves a 4% dynamic tail on Qwen and DeepSeek. K3 uses 24% for the
@@ -350,29 +390,53 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   dW2 with activation backward, and the dX prefix into three launches
   on that stream. The two stream boundaries replace grid barriers.
   EP32 and EP64 keep the combined launch.
+  For split all-K48 backward without early ring release, aligned FP32
+  dW1 accumulation uses ordinary bulk stores for its single-writer stripes.
+  dW2 retains volatile bulk stores.
   Once all peers have scattered dX, the peer barrier
   releases the staged dY buffer. In `nvte_mega_moe_bwd_wgrad` two helper
   warps return dP through that buffer while one sums the source dX slots
   in FP32 in the original Top-K order. The source clones dP after the next peer barrier.
+  For Qwen EP8 with all-K48 and FP32 dW1 bulk stores, warp 9 sums dX
+  in aligned 512-byte stripes, loading up to three top-k slots at a time.
+  Unaligned buffers retain the per-lane load and store path.
   If any rank has dropped slots, every rank uses the original gradient
   return path to keep those slots zero.
-  dW1 skips an all-padding final K128 block and retires a zero-byte TMA
-  stage to preserve the paired scale layout across experts.
-  The short EP8/16 dW2 kernel in the split schedule uses this
-  optimization too. Its FP32 store selection stays independent of padding.
+  dW1 and split dW2 skip an all-padding final K128 block. By default
+  a zero-byte TMA stage then returns the cursor to an even slot.
+  For all-K48 FP32 dW1 on K3 and Qwen EP8, skip that empty stage.
+  Two spare scale pairs above the warp scratch cover odd starting slots.
+  The consumer chooses the half by the K index within the tile. No extra
+  shared memory is requested. The FP32 store selection is unchanged.
+  For split BF16 weight gradients with K48 enabled, the epilogue transposes
+  pairs in registers. Eight neighboring lanes write a contiguous 128-byte
+  segment directly to the gradient tensor. Qwen also uses this store
+  for BF16 dW1 with combined backward when all-K48 is enabled.
+  With 12 local experts, both consumer groups release the final input
+  slot before the store.
+  The other combined reductions and FP32 accumulation retain their stores.
   Eligible MCore weights support in-place FP32 `main_grad` accumulation.
   The launcher validates the destination intervals separately for dW1
   and dW2 on every call. For disjoint, 512-byte aligned rows a warp can
   read eight rows of the old gradient, transpose two 8-by-64 halves in
   its existing 544-word scratch, then update each full row once.
-  In split backward, the last matrix batch can overlap the first four
-  row loads per warp. K3 with 112 experts does this only for dW2.
-  Qwen with 96 experts and DeepSeek with 48 or 24 do it for both
-  projections. The early-release schedule and atomic fallback are unchanged.
+  In split backward without early release, dW2 loads its first four rows
+  per warp while the last MMA batch drains. In all-K48 mode, eligible
+  FP32 dW2 updates then prefetch the next 8 x 64 half-tile during the
+  transpose and write each 256-byte half-row with a volatile bulk store.
+  Eligible all-K48 dW1 calls load the first four rows over the first
+  two K128 issues. A single real K128 loads all four rows before the
+  final wait. With all-K48 disabled, dW1 uses the late loads on
+  Qwen and DeepSeek only.
   With whole-row dW1 or either whole-row K3 projection, the split
   dW1 kernel grants its two consumer groups 208 registers per thread
-  and its producer group 88. The dW2 kernel keeps the original split
-  to preserve overlap with the activation gradient. BF16 dW1 uses
+  and its producer group 88, except for all-K48 DeepSeek with early
+  release off, which uses 224 and 56.
+  In split all-K48 FP32 dW2 with bulk updates enabled, warp 8 issues
+  TMA loads and warps 9-11 process the middle activation queue. The
+  consumer/producer register quotas are 184/136 on K3, 192/120 on
+  DeepSeek and 200/104 on Qwen. BF16, combined launches and dW2
+  without bulk updates keep the original allocation. BF16 dW1 uses
   192 registers per consumer and 120 per producer for all three shapes.
   Both projections use this path for K3 with 112 or 14 local experts,
   Qwen with 96, 24 or 12, and DeepSeek with 48, 24, 12 or 6. K3 with 56 or
@@ -406,6 +470,12 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   FP32 dW2 on the combined Qwen and DeepSeek EP32/64 paths. FP32 dW2
   keeps K32 on K3 and in the split schedule.
   It preserves K32 scaling and the original handling of partial panels.
+  To run all six NN GEMMs with the 48 + 48 + 32 sequence, set
+  `NVTE_V900_MOE_ALL_K48=1`. This optional switch overrides the individual
+  instruction settings for NN only. It keeps the separate dX suffix and
+  the split dH/dW2/dX prefix on short reductions, including when accumulating
+  FP32 gradients. K32 scale groups and weight packs are unchanged. Measure
+  the full step on the target workload before opting in.
   Enable the same options on all eight ranks.
 
 The old two-stage source quantizer, scale-transfer controls and separate
@@ -417,12 +487,51 @@ For six groups, average K at least 12,288 and output shapes 4608 × 5120 or
 
 The V900 NN path uses the PPU 1.7 AIU tensor load with cache policy 2 for
 the B operand of all six GEMMs. Projection weights use an unswizzled map
-over the prepacked 128-byte rows. Qwen packs both dW inputs during
-columnwise quantization. For K3 and DeepSeek the dW input maps apply SW128
-to strided rows. Two consecutive CTAs work on adjacent 256-row tiles
-sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2. Qwen uses
-that order for dW2 with both BF16 and FP32 gradients in dX-only mixed K
-mode. This preserves the reduction order within each output tile.
+over the prepacked 128-byte rows. DeepSeek and Qwen save X and the
+activation as contiguous SW128 panels during columnwise quantization.
+During FC1, each NN activation helper reuses the expert bounds for its
+256-row panel and reads four aligned FP32 routing probabilities at once.
+For K3 with all-K48, FC2 interleaves eight stripes within each expert
+when there are at least 16 padded panels per local expert on average.
+Other modes keep the 32-panel threshold.
+
+Qwen all-K48 NN forward prefetches the first wave of the next X stripe
+during the current row drain. The temporary FC1 and FC2 inputs group
+the K128 packets of each M256 and M128 panel respectively. A short
+FC1 ticket still uses the M256 stride. With 96 local experts, an
+entirely padded upper M128 needs no X quantization, column packing
+or destination pointers. FC1 and FC2 skip this half, and dW1 trims
+the same K128. The drain still prefetches the next stripe. The SW128
+permutation, scale pitches and workspace size stay the same.
+Keep the switches fixed throughout the call on all ranks.
+
+For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
+readiness once per pair of K128 panels. It retains a separate release
+per panel and targets an 8% dynamic tail.
+
+In all-K48 NN backward, DeepSeek and Qwen prefetch the first wave
+of the next 32-row dY stripe during the current row drain. Only
+registers span the column pass.
+The shared tile is reused after the CTA barrier.
+Their packed BF16 reductions use maxNum through the final shuffle, then
+clear any all-NaN halves before converting scales to E8M0.
+
+With 96 local Qwen experts, split all-K48 backward skips dY packing
+for empty upper M128 panels. Each dH warpgroup handles 64 rows of the
+remaining half with the same K128 ring and scale offsets. The activation
+pass clears the matching dZ rows, exponents and probability partials.
+dX retains its full M256 schedule and skips the zero destinations.
+Both weight gradients already omit these empty K128 tails.
+
+The saved activation layout is independent of the K48 switches. K3 uses strided dW
+input maps with hardware SW128. Two consecutive CTAs work on adjacent 256-row tiles
+sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.
+Qwen dW2 also pairs rows in dX-only mixed K mode for both BF16 and FP32.
+With `NVTE_V900_MOE_ALL_K48=1`, both K3 weight gradients and Qwen dW2
+traverse consecutive N panels of a single 256-row A tile. Qwen FP32 dW2
+retains paired rows for short reductions (48 or 96 local experts).
+This scheduling choice
+preserves the reduction order within each output tile.
 The Python launcher and RTC header must agree on these maps.
 
 Deploy matching Python modules and RTC headers on all ranks. Use the V900

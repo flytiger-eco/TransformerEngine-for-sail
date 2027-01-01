@@ -31,6 +31,19 @@ __device__ __forceinline__ U panel_offset_a(int row, int col, int rows) {
   return U(col / 128) * rows * 128 + (offset ^ ((offset >> 3) & 112));
 }
 
+// Only the ephemeral FC1/FC2 row buffers can change major order.
+// Reuse the same SW128 transform within each whole panel.
+template <int Height, int Cols>
+__device__ __forceinline__ auto input_offset(int row, int col, int rows) {
+  if constexpr (moe_schedule::panel_major) {
+    return U(row / Height) * Height * Cols + panel_offset_a(row % Height, col, Height);
+  } else if constexpr (Height == 256) {
+    return int(panel_offset_a(row, col, rows));
+  } else {
+    return panel_offset_a(row, col, rows);
+  }
+}
+
 // Pair the two adjacent M128 scale panels for each pair of K128 steps.
 // This preserves the consumer's in-panel word and byte indices.
 __device__ __forceinline__ int panel_scale_offset_a(int row, int col, int cols) {
@@ -216,23 +229,43 @@ struct QuantizedPair {
   uint2 bytes[2];
   unsigned exponents;
 };
+template <bool Adjacent = false>
 __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
-  // max.bf16x2 ignores a lone NaN. Clear any all-NaN half before
-  // comparing positive BF16 bit patterns as unsigned integers.
-  auto reduce = [](uint4 v) {
-    auto mx = [](unsigned x, unsigned y) {
-      unsigned result;
-      asm("max.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(y));
-      return result;
-    };
+  // max.bf16x2 ignores a lone NaN. If every reduction uses maxNum, we
+  // only need to clear all-NaN halves once, after the final shuffle.
+  constexpr bool defer_clear = NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 && !NVTE_MOE_KIMI;
+  auto mx = [](unsigned x, unsigned y) {
+    unsigned result;
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(x), "r"(y));
+    return result;
+  };
+  auto reduce = [&](uint4 v) {
     constexpr unsigned mask = 0x7fff7fffu;
-    return mx(mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask)), 0u);
+    const unsigned m = mx(mx(v.x & mask, v.y & mask), mx(v.z & mask, v.w & mask));
+    return defer_clear ? m : mx(m, 0u);
+  };
+  auto merge = [&](unsigned x, unsigned y) {
+    return defer_clear ? mx(x, y) : amax2(x, y);
   };
   const unsigned x = reduce(a), y = reduce(b);
-  // Collapse even and odd lanes locally, then shuffle both groups together.
-  unsigned u = amax2((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
-  u = amax2(u, __shfl_xor_sync(0xffffffff, u, 1));
-  u = amax2(u, __shfl_xor_sync(0xffffffff, u, 2));
+  unsigned u;
+  if constexpr (Adjacent) {
+    // Two adjacent lanes cover one K32 group. Replicate its maximum
+    // in both halves for the packed E8M0 conversion and BF16 multiply.
+    u = merge(x, y);
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = merge(u, __byte_perm(u, u, 0x1032));
+  } else {
+    // Four lanes cover two independent K32 groups.
+    if constexpr (defer_clear) {
+      u = merge(__byte_perm(x, y, 0x5410), __byte_perm(x, y, 0x7632));
+    } else {
+      u = merge((x & 0xffffu) | (y << 16), (x >> 16) | (y & 0xffff0000u));
+    }
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 1));
+    u = merge(u, __shfl_xor_sync(0xffffffff, u, 2));
+  }
+  if constexpr (defer_clear) u = mx(u, 0u);
   const unsigned e = scale_pair(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000));
   // Neither exponent exceeds 254 after maxNum and satfinite. Subtracting
   // both at once therefore cannot borrow from the high byte.
@@ -243,6 +276,7 @@ __device__ __forceinline__ QuantizedPair quantize_pair(uint4 a, uint4 b) {
     return make_uint2(convert_pair(v.x, f) | (convert_pair(v.y, f) << 16),
                       convert_pair(v.z, f) | (convert_pair(v.w, f) << 16));
   };
+  if constexpr (Adjacent) return {{quant(a, pair), quant(b, pair)}, e};
   return {{quant(a, __byte_perm(pair, pair, 0x1010)), quant(b, __byte_perm(pair, pair, 0x3232))},
           e};
 }
@@ -275,9 +309,9 @@ __device__ __forceinline__ void encode_columns(const uint4* panel, Byte* col, By
       const int i = k + q;
       const int c = x0 + i * 8 + lane / 4;
       const int y = y0 + (lane & 3) * 8;
-      // Qwen also saves X and the activation in SW128 panels. That turns
-      // both later dW reads into contiguous copies, even with a padded pitch.
-      constexpr bool packed = NVTE_MOE_BACKWARD || NVTE_MOE_QWEN;
+      // dY and dZ always use SW128 panels. Saved X and H must match
+      // the dW1 and dW2 maps selected by the launcher.
+      constexpr bool packed = NVTE_MOE_BACKWARD || moe_schedule::pack_saved;
       const U dst = packed ? panel_offset_a(c, y, Cols) : c * column_stride(rows) + y;
       *reinterpret_cast<uint2*>(col + dst) = data.bytes[q];
       if ((lane & 3) == i) scale = data.exponents >> (q * 8);
@@ -397,22 +431,37 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
                                         int end, int stride) {
   const int lane = threadIdx.x % 32;
   constexpr int tiles = Width / 32;
+#if NVTE_MOE_NN
+  // Each FC1 helper stays within one aligned M256 panel. Its 32-row
+  // squares share the same expert, scale base and column stride.
+  static_assert(Width == 128);
+  const int expert = reinterpret_cast<const int*>(args.tiles)[m / 256];
+  const auto* offsets = reinterpret_cast<const int*>(args.offsets);
+  const int first = offsets[expert], height = offsets[expert + 1] - first;
+  auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32 - 9) * HalfPanelBytes);
+  auto* row = reinterpret_cast<Byte*>(args.act);
+  auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+  auto* col = reinterpret_cast<Byte*>(args.act_col);
+  auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
+#endif
   for (int j = begin; j < end; j += stride) {
     int x0 = n + j % tiles * 32, y0 = m + j / tiles * 32;
     const int x = x0 + lane % 4 * 8, y = y0 + lane / 4 * 4;
     const auto* gate = reinterpret_cast<const B*>(args.z);
     const auto* probs = reinterpret_cast<const float*>(args.prob);
 #if NVTE_MOE_NN
+    // Packed probabilities are aligned and each lane starts at a
+    // multiple of four rows, including in the last padded panel.
+    const float4 p = *reinterpret_cast<const float4*>(probs + y);
+    const float weights[4] = {p.x, p.y, p.z, p.w};
     // Keep the rounded BF16 values until both column halves are encoded.
-    const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
-    const auto* offsets = reinterpret_cast<const int*>(args.offsets);
-    const int first = offsets[expert], height = offsets[expert + 1] - first;
-    auto* panel = reinterpret_cast<uint4*>(smem + (threadIdx.x / 32 - 9) * HalfPanelBytes);
-    auto* row = reinterpret_cast<Byte*>(args.act);
-    auto* sr = reinterpret_cast<Byte*>(args.act_sf);
-    auto* col = reinterpret_cast<Byte*>(args.act_col);
-    auto* sc = reinterpret_cast<Byte*>(args.act_csf) + first * (I / 32);
     Byte scale = 0;
+    constexpr bool row_pairs = NVTE_MOE_ALL_K48 && H == 3584 && !NVTE_MOE_BACKWARD;
+    static_assert(!row_pairs || !moe_schedule::pack_saved);
+    // K3 streams two 16x32 halves through the same 1 KiB as a 32x16
+    // tile. All lanes write two vectors per pass. The XORs distribute
+    // adjacent sectors across banks without changing the column layout.
+    auto offset = [](int r, int v) { return (r ^ ((r >> 1) & 1)) * 4 + (v ^ (r >> 2)); };
     uint4 saved[4];
 #pragma unroll
     for (int k = 0; k < 4; k += 2) {
@@ -420,27 +469,68 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
-        v[q] = activation(gate + U(y + i) * (2 * I) + x, probs[y + i]);
-        saved[i] = v[q];
+        v[q] = activation(gate + U(y + i) * (2 * I) + x, weights[i]);
+        if constexpr (row_pairs) {
+          panel[offset(lane / 4 * 2 + q, lane & 3)] = v[q];
+        } else {
+          saved[i] = v[q];
+        }
       }
       const auto data = quantize_pair(v[0], v[1]);
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
-        *reinterpret_cast<uint2*>(row + panel_offset_a(y + i, x, args.rows)) = data.bytes[q];
+        *reinterpret_cast<uint2*>(row + input_offset<128, I>(y + i, x, args.rows)) = data.bytes[q];
         if ((lane & 3) == i) scale = data.exponents >> (q * 8);
+      }
+      if constexpr (row_pairs) {
+        __syncwarp();
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const int r = (lane & 6) * 2 + (lane & 1) + ((lane & 8) >> 2);
+          const int c = p * 2 + lane / 16;
+          const unsigned ptr = static_cast<unsigned>(__cvta_generic_to_shared(panel + offset(r, c)));
+          auto& fragment = saved[k + p];
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                       : "=r"(fragment.x), "=r"(fragment.y), "=r"(fragment.z), "=r"(fragment.w)
+                       : "r"(ptr)
+                       : "memory");
+        }
+        __syncwarp();
       }
     }
     sr[panel_scale_offset_a(y + (lane & 3), x0, I)] = scale;
+    if constexpr (row_pairs) {
+      // Gather rows 0,1,4,5 and 2,3,6,7 from the two passes. Reassemble
+      // the original eight-row vector before the K32 scale reduction.
+      Byte column_scale = 0;
 #pragma unroll
-    for (int phase = 0; phase < 4; phase += 2) {
-      if ((lane & 2) == phase) {
+      for (int p = 0; p < 2; ++p) {
+        const auto lo = saved[p], hi = saved[p + 2];
+        const auto a = make_uint4(lo.x, hi.x, lo.y, hi.y);
+        const auto b = make_uint4(lo.z, hi.z, lo.w, hi.w);
+        const auto data = quantize_pair(a, b);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) panel[(lane / 4 * 4 + i) * 2 + lane % 2] = saved[i];
+        for (int t = 0; t < 2; ++t) {
+          const int i = p * 2 + t;
+          const int c = x0 + i * 8 + lane / 4;
+          const U dst = c * column_stride(int(args.rows)) + y0 + (lane & 3) * 8;
+          *reinterpret_cast<uint2*>(col + dst) = data.bytes[t];
+          if ((lane & 3) == i) column_scale = data.exponents >> (t * 8);
+        }
       }
-      __syncwarp();
-      encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height, phase);
-      __syncwarp();
+      sc[scale_off_b(x0 + (lane & 3) * 8 + lane / 4, y0 - first, height)] = column_scale;
+    } else {
+#pragma unroll
+      for (int phase = 0; phase < 4; phase += 2) {
+        if ((lane & 2) == phase) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) panel[(lane / 4 * 4 + i) * 2 + lane % 2] = saved[i];
+        }
+        __syncwarp();
+        encode_columns<I>(panel, col, sc, x0, y0, int(args.rows), first, height, phase);
+        __syncwarp();
+      }
     }
 #else
     uint4 in[4];
@@ -468,10 +558,25 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
   const int end = last ? int(args.rows) : (early ? prefix : limit);
   const int slot = last ? suffix_queue : (early ? early_queue : late_queue);
   auto* counter = reinterpret_cast<int*>(args.sync) + slot;
+  // Every CTA starts three helpers together in the dX prefix. Stripe
+  // the deferred work across warps 9-11 without competing for a ticket.
+  // dH and dW2 workers join at different times and still use the queues.
+  // With FP32 accumulation, the combined Qwen kernel is faster when
+  // the helpers claim work dynamically after dW2.
+  constexpr bool dynamic_qwen = H == 8192 && NVTE_MOE_ACCUMULATE && !NVTE_MOE_SPLIT_BACKWARD;
+  const bool striped = NVTE_MOE_ALL_K48 && NVTE_MOE_DX_ONLY && !dynamic_qwen && last;
+  const int helper = int(threadIdx.x / 32) - 9;
+  int ticket = start + int(blockIdx.x) * late_helpers + helper;
   while (true) {
-    int j = lane == 0 ? atomicAdd(counter, 1) : 0;
-    j = __shfl_sync(0xffffffff, j, 0) - (last ? int(gridDim.x) : 0);
-    j += start;
+    int j;
+    if (striped) {
+      j = ticket;
+      ticket += int(gridDim.x) * late_helpers;
+    } else {
+      j = lane == 0 ? atomicAdd(counter, 1) : 0;
+      j = __shfl_sync(0xffffffff, j, 0) - (last ? int(gridDim.x) : 0);
+      j += start;
+    }
     if (j >= end) break;
 #else
   for (int j = warp_id(); j < int(args.rows) / 32 * tiles; j += warp_count()) {
@@ -483,6 +588,29 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
     const auto* dh = reinterpret_cast<const B*>(args.dh);
     auto* sums = reinterpret_cast<float*>(args.sums);
 #if NVTE_MOE_NN
+#if NVTE_MOE_SHORT_DH
+    if ((y0 & 128) && reinterpret_cast<const int64_t*>(args.route)[y0 & ~127] < 0) {
+      // No dH was produced here. dW1 omits the K128 tail, but dX and
+      // the probability reduction still read complete row panels.
+      static_assert(I == 2048 && NVTE_MOE_SPLIT_BACKWARD);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sums[(y + i) * 128 + x / 8] = 0;
+      auto* row = reinterpret_cast<Byte*>(args.act);
+      auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+      const Byte zero = Byte(scale_pair(0.f, 0.f));
+#pragma unroll
+      for (int c = x0; c < 2 * I; c += 1024) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = y0 + 16 * i + lane / 2;
+          const auto dst = panel_offset_a(r, c + (lane & 1) * 16, int(args.rows));
+          *reinterpret_cast<uint4*>(row + dst) = make_uint4(0, 0, 0, 0);
+        }
+        sr[panel_scale_offset_a(y0 + lane, c, 2 * I)] = zero;
+      }
+      continue;
+    }
+#endif
     const int warp = threadIdx.x / 32;
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
     const auto* offsets = reinterpret_cast<const int*>(args.offsets);

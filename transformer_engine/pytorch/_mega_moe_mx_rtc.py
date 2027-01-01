@@ -102,14 +102,17 @@ def _module(device, header, source=None):
     return _checked(cu.cuModuleLoadData(_compile(header, source)))
 
 
-def _dx_only(name, enabled, mixed_k):
-    # The joint switch takes precedence. A separate choice keeps dH and
-    # both weight gradients on K32 while changing only the final dX dot.
+def _all_k48(nn):
+    return nn and os.getenv("NVTE_V900_MOE_ALL_K48") == "1"
+
+
+def _separate_dx(name, kimi, nn, mixed_k):
+    # Keep the dX suffix and the short-expert split when all six NN
+    # projections use K48. Otherwise preserve the legacy switch precedence.
     return (
-        enabled
+        (kimi or nn)
         and name.startswith("nvte_mega_moe_bwd")
-        and not mixed_k
-        and os.getenv("NVTE_V900_MOE_DX_K48") == "1"
+        and (_all_k48(nn) or (not mixed_k and os.getenv("NVTE_V900_MOE_DX_K48") == "1"))
     )
 
 
@@ -126,11 +129,37 @@ def _kernel(
     mapped_dw1=False,
     bulk_dw=0,
     release_dw=False,
+    local_experts=0,
 ):
+    all_k48 = _all_k48(nn) and name.startswith("nvte_mega_moe_")
     mixed_dw = (
-        nn and name.startswith("nvte_mega_moe_bwd") and os.getenv("NVTE_V900_MOE_DW_K48") == "1"
+        nn
+        and name.startswith("nvte_mega_moe_bwd")
+        and (all_k48 or os.getenv("NVTE_V900_MOE_DW_K48") == "1")
     )
-    dx_only = _dx_only(name, kimi or nn, mixed_k)
+    dx_only = _separate_dx(name, kimi, nn, mixed_k)
+    # Qwen FC2 can share the full barrier of two K128 panels on longer
+    # expert runs. Cache by schedule so FC1 and FC2 share a single module.
+    pair_fc2 = (
+        all_k48
+        and qwen
+        and name.startswith("nvte_mega_moe_fwd")
+        and 0 < local_experts <= 48
+    )
+    # Only the 96-expert split has enough vacant M128 tails to shorten dH.
+    # All backward entry points must agree on which saved rows are live.
+    short_dh = all_k48 and qwen and split and local_experts == 96 and dx_only
+    # With 12 local experts Qwen has longer dW1 reductions. Return the
+    # last TMA slot before the register transpose on this BF16 path.
+    if (
+        all_k48
+        and qwen
+        and not accumulate
+        and not split
+        and local_experts == 12
+        and name.startswith("nvte_mega_moe_bwd")
+    ):
+        release_dw = True
     return _kernel_for_mode(
         device,
         name,
@@ -146,6 +175,9 @@ def _kernel(
         mapped_dw1,
         bulk_dw,
         release_dw,
+        all_k48,
+        pair_fc2,
+        short_dh,
     )
 
 
@@ -165,10 +197,14 @@ def _kernel_for_mode(
     mapped_dw1=False,
     bulk_dw=0,
     release_dw=False,
+    all_k48=False,
+    pair_fc2=False,
+    short_dh=False,
 ):
     backward = name.startswith("nvte_mega_moe_bwd")
     source = (
-        f"#define NVTE_GG_FWD_DX_K48 {int(mixed_k or dx_only)}\n"
+        f"#define NVTE_GG_FWD_DX_K48 {int(all_k48 or mixed_k or dx_only)}\n"
+        f"#define NVTE_MOE_ALL_K48 {int(all_k48)}\n"
         f"#define NVTE_MOE_DX_ONLY {int(dx_only)}\n"
         f"#define NVTE_MOE_WGRAD_K48 {int(mixed_dw)}\n"
         f"#define NVTE_MOE_SPLIT_BACKWARD {int(split)}\n"
@@ -182,6 +218,10 @@ def _kernel_for_mode(
         f"#define NVTE_MOE_ACCUMULATE {int(accumulate)}\n"
         "#include <nvte/v900_moe.hpp>\n"
     )
+    if pair_fc2:
+        source = "#define NVTE_MOE_PAIR_FC2 1\n" + source
+    if short_dh:
+        source = "#define NVTE_MOE_SHORT_DH 1\n" + source
     module = _module(device, "v900_moe", source.encode())
     fn = _checked(cu.cuModuleGetFunction(module, name.encode()))
     if smem:
@@ -278,7 +318,7 @@ def _fwd_mixed_k():
     return os.getenv("NVTE_V900_MOE_FWD_K48", joint) == "1"
 
 
-def combine_nn(slots):
+def combine_nn(slots, local_experts=0):
     """Launch the ordered local sum, or return None for the generic combine."""
     tokens, top, h = slots.shape
     if (
@@ -294,7 +334,8 @@ def combine_nn(slots):
         return None
     # Reuse the FC1/FC2 module, including the forward K mode in its key.
     func = _kernel(
-        slots.device.index, "nvte_mega_moe_fwd_sum", 0, h == 3584, False, _fwd_mixed_k(), True, h == 8192
+        slots.device.index, "nvte_mega_moe_fwd_sum", 0, h == 3584, False, _fwd_mixed_k(), True,
+        h == 8192, local_experts=local_experts,
     )
     args = (_U64 * 3)(slots.data_ptr(), out.data_ptr(), tokens)
     argv = (ct.c_void_p * 3)(*(ct.addressof(args) + i * ct.sizeof(_U64) for i in range(3)))
@@ -361,11 +402,11 @@ def launch(
         if count != (112 if kimi else 96 if qwen else 48):
             release_dw = count == 56 if kimi else qwen or count in (6, 12)
     for i, spec in enumerate(maps):
-        # NN uses bulk copies for A and tensor maps for B. Qwen also packs
-        # the saved inputs of the two weight gradients (maps 5 and 7).
+        # NN uses bulk copies for A and tensor maps for B. Only K3 uses
+        # strided saved inputs for the weight gradients (maps 5 and 7).
         if nn and i % 2 == 0:
             continue
-        descriptor = _map(*spec, packed=nn and (qwen or i in (1, 3)))
+        descriptor = _map(*spec, packed=nn and (not kimi or i in (1, 3)))
         ct.memmove(ct.addressof(descriptors) + i * 128, descriptor.getPtr(), 128)
     argv = (ct.c_void_p * 2)(ct.addressof(args), ct.addressof(descriptors))
     smem = (_NN_SMEM if nn else _SMEM) if maps else 0
@@ -383,14 +424,14 @@ def launch(
     split = (
         nn
         and backward
-        and _dx_only(name, True, mixed_k)
+        and _separate_dx(name, kimi, nn, mixed_k)
         and args.experts >= (56 if kimi else 48 if qwen else 24)
     )
 
     def resolve(suffix=""):
         return _kernel(
             device, name + suffix, smem, kimi, accumulate, mixed_k, nn, qwen, split, mapped_dw1,
-            bulk_dw, release_dw,
+            bulk_dw, release_dw, local_experts=args.experts,
         )
 
     func = resolve()
@@ -410,7 +451,7 @@ def launch(
             raise ValueError("NN backward needs a peer barrier before dW1")
         suffix = "_wgrad" if backward else "_fc2"
         tail = resolve(suffix)
-        if _dx_only(name, kimi or nn, mixed_k):
+        if _separate_dx(name, kimi, nn, mixed_k):
             finish_dx = resolve("_dx")
     middle = (resolve("_dw2"), resolve("_dx_prefix")) if split else ()
     # The paired gate/up projection uses eight consumer warps, one TMA

@@ -125,8 +125,8 @@ def _apply(
     n, k = (i, twice_i) if back else (twice_i, i)
     q, sf = _mx(z, rows, h)
     y, sy = _mx(z, rows, k)
-    # NN reserves a padded pitch for dW's strided B reads. Qwen packs B
-    # during quantization, leaving the extra sectors at the end unused.
+    # NN reserves a padded pitch for K3's strided dW B reads. DeepSeek
+    # and Qwen pack B during quantization and leave the padding unused.
     # dZ and dY use contiguous SW128 panels for A in every NN model.
     pad = 128 if nn else 0
     c, sc = _mx(z, k, rows, pad=pad)
@@ -247,8 +247,8 @@ def _trim(saved, rows):
     return saved[0][:rows], *saved[1:]
 
 
-def _combine(slots, nn):
-    combined = combine_nn(slots) if nn else None
+def _combine(slots, nn, local_experts=0):
+    combined = combine_nn(slots, local_experts) if nn else None
     return tex.mega_moe_combine(slots) if combined is None else combined
 
 
@@ -270,7 +270,7 @@ class MXTrain(torch.autograd.Function):
                 route, tiles, offsets, prob, *_trim(plan.queued, route.numel()), *weights
             )
             plan.queued = None
-            return _combine(slots, nn)
+            return _combine(slots, nn, offsets.numel() - 1)
         w1, t1, s1, st1 = _pack(weights[:half], cache, "fc1", kimi, nn=nn)
         w2, t2, s2, st2 = _pack(weights[half:], cache, "fc2", kimi, nn=nn)
         z = x.new_empty(route.numel(), weights[0].size(-2))
@@ -278,7 +278,7 @@ class MXTrain(torch.autograd.Function):
         _workspace(plan.group).handle.barrier(channel=2)
         ctx.plan = plan
         ctx.save_for_backward(route, tiles, offsets, prob, z, *inputs, t1, st1, t2, st2, *weights)
-        return _combine(slots, nn)
+        return _combine(slots, nn, offsets.numel() - 1)
 
     @staticmethod
     def backward(ctx, dy):
