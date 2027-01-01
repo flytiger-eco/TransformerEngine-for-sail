@@ -1255,7 +1255,16 @@ struct Gemm {
     // its own K128 panel through the last dependent MMA.
     static_assert(!PairFull || (Stages == 4 && PairScales && LaneOrderedB && !SplitCommit &&
                                 !PadStage && !ClipK));
-    constexpr bool release = NVTE_MOE_DW_RELEASE && FP32 && LaneOrderedB && !SplitCommit;
+    // Retire the last panel after wait<0>, before writing the output.
+    // The first issue of the next tile must not release it a second time.
+    constexpr bool weight_release = NVTE_MOE_DW_RELEASE && (FP32 || Mode == RegisterStore);
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && !NVTE_MOE_SPLIT_BACKWARD
+    constexpr bool dh_release =
+        !NVTE_MOE_KIMI && !NVTE_MOE_QWEN && Mode == LocalBulkStore;
+#else
+    constexpr bool dh_release = false;
+#endif
+    constexpr bool release = LaneOrderedB && !SplitCommit && (weight_release || dh_release);
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
     auto* empty = full + Stages;
     const int wg = threadIdx.x / 128, lane = threadIdx.x % 32;

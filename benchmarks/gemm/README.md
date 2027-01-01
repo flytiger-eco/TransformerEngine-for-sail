@@ -288,7 +288,7 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   to overlap subsequent pulls with FC1 in batches of 12 panels of 256 rows.
   Its FC2 producer follows the consumer ring across tiles because K=2304 uses
   18 stages. Qwen4-Max uses four 2048-column stripes and 20 panels per
-  batch by default. With `NVTE_V900_MOE_ALL_K48=1` it uses 14 panels for X
+  batch by default. With `NVTE_V900_MOE_ALL_K48=1` it uses 12 panels for X
   and 15 for dY. It dedicates 45 CTAs to pulling X and 61 to pulling dY.
   Starting with the second batch, Qwen rotates the first task among those
   workers so the same CTAs do not always take the extra stripes.
@@ -364,7 +364,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   helpers take up to 32% of the panels on Qwen and 25% elsewhere. With
   `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix.
   When dH, dW2 and the dX prefix share a launch in this mode, DeepSeek
-  uses a 36% dX suffix.
+  uses a 36% dX suffix. In this combined launch, dH releases
+  the last input stage after the MMA wait, before writing its BF16 output.
   Split Qwen in this mode uses a 35% dH prefix and a 56% dX suffix.
   Qwen dH loads the next pair of K128 scales one step early. Its third
   scale buffer occupies 3072 bytes of unused shared memory before the
@@ -404,8 +405,11 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   optimization too. Its FP32 store selection stays independent of padding.
   For split BF16 weight gradients with K48 enabled, the epilogue transposes
   pairs in registers. Eight neighboring lanes write a contiguous 128-byte
-  segment directly to the gradient tensor. The FP32 accumulation path and
-  the combined schedule retain their original stores.
+  segment directly to the gradient tensor. Qwen also uses this store
+  for BF16 dW1 with combined backward when all-K48 is enabled.
+  With 12 local experts, both consumer groups release the final input
+  slot before the store.
+  The other combined reductions and FP32 accumulation retain their stores.
   Eligible MCore weights support in-place FP32 `main_grad` accumulation.
   The launcher validates the destination intervals separately for dW1
   and dW2 on every call. For disjoint, 512-byte aligned rows a warp can

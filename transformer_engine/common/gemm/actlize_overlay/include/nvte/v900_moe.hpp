@@ -239,7 +239,9 @@ constexpr int qwen_bwd_batch = NVTE_MOE_ALL_K48 ? 15 : 20;
 constexpr int bwd_batch =
     H == 3584 ? (long_k3 ? 20 : 15) : (H == 8192 ? qwen_bwd_batch : ds_bwd_batch);
 // A smaller first pull shortens the wait before DeepSeek's FC1 can start.
-constexpr int qwen_fwd_batch = NVTE_MOE_ALL_K48 ? 14 : 20;
+// At 12 panels the initial Qwen pull needs three waves of 141 CTAs.
+// Later batches contain two complete six-panel FC1 waves.
+constexpr int qwen_fwd_batch = NVTE_MOE_ALL_K48 ? 12 : 20;
 constexpr int fwd_batch = H == 5120 ? 12 : (H == 8192 ? qwen_fwd_batch : 33);
 constexpr int batch_panels = NVTE_MOE_BACKWARD ? bwd_batch : fwd_batch;
 // The pull CTAs join the first projection at its dynamic tail. With
@@ -674,8 +676,10 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
         }
       }
     } else {
-      // These short BF16 reductions always write complete tiles with beta zero.
-      constexpr bool direct = split && NVTE_MOE_WGRAD_K48 && !NVTE_MOE_ACCUMULATE;
+      // Qwen dW1 writes complete BF16 tiles in both schedules. The
+      // combined dW2 stays on the shared-memory path with the helpers.
+      constexpr bool direct = NVTE_MOE_WGRAD_K48 && !NVTE_MOE_ACCUMULATE &&
+                              (split || (NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN && !Second));
       constexpr int mode = direct ? WG::RegisterStore : 3;
       WG::template dual_consumer<mode, false, true, true, trim, Second>(e, m, n, smem, cursor);
     }

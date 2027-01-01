@@ -146,6 +146,17 @@ def _kernel(
         and name.startswith("nvte_mega_moe_fwd")
         and 0 < local_experts <= 48
     )
+    # With 12 local experts Qwen has longer dW1 reductions. Return the
+    # last TMA slot before the register transpose on this BF16 path.
+    if (
+        all_k48
+        and qwen
+        and not accumulate
+        and not split
+        and local_experts == 12
+        and name.startswith("nvte_mega_moe_bwd")
+    ):
+        release_dw = True
     return _kernel_for_mode(
         device,
         name,

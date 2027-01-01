@@ -195,7 +195,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
     }
     if (!paired && j >= count) break;
 #if NVTE_MOE_FC1_TAIL
-    static_assert(!paired || cols == 16);
+    static_assert(!paired || (cols == 16 && batch_panels % 2 == 0));
     const bool compact = paired && a.experts == 96;
     // Six panels per static wave repeat the same panel parity. Swap
     // adjacent panels every two waves to distribute short tiles evenly.
