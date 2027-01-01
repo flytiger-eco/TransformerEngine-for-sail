@@ -20,6 +20,9 @@
 #define NVTE_GG_STAGES 4
 #include <cuda_fp8.h>
 
+#if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_QWEN && !NVTE_MOE_PAIR_FC2 && !NVTE_MOE_BACKWARD
+#define NVTE_MOE_FC1_TAIL 1
+#endif
 #include <nvte/v900.hpp>
 using namespace transformer_engine::v900;
 using B = __nv_bfloat16;
@@ -275,7 +278,10 @@ constexpr bool qwen_dx = H == 8192 && NVTE_MOE_DX_ONLY;
 constexpr bool split_qwen = qwen_dx && NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD;
 constexpr int qwen_prefix = split_qwen ? 35 : 32;
 constexpr int prefix_percent = qwen_dx ? qwen_prefix : (NVTE_MOE_ALL_K48 && H == 5120 ? 21 : 25);
-constexpr int suffix_percent = split_qwen ? 56 : (qwen_dx ? 47 : 39);
+// Leave more activation panels with dW2 when it shares the DeepSeek launch.
+constexpr bool combined_ds =
+    H == 5120 && NVTE_MOE_ALL_K48 && NVTE_MOE_DX_ONLY && !NVTE_MOE_SPLIT_BACKWARD;
+constexpr int suffix_percent = split_qwen ? 56 : (qwen_dx ? 47 : (combined_ds ? 36 : 39));
 static_assert(prefix_percent + suffix_percent <= 100);
 
 // Publish whole 256-row panels only. Every compute CTA must have at

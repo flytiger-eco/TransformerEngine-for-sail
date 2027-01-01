@@ -310,6 +310,12 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   dynamic work is 6% on K3 with at least 56 local experts, 12% on other
   K3 shapes, 8% on DeepSeek and 17% on Qwen. The static portion rounds
   down to whole waves of compute CTAs.
+  With `NVTE_V900_MOE_ALL_K48=1` and 96 local Qwen experts, FC1
+  checks whether the last 128 rows of a panel are all padding. In
+  that case, both warpgroups share one M128 input. One computes gate
+  and the other computes up. They zero the unused half of the saved
+  BF16 outputs. For six panels per static wave, adjacent panels swap
+  every two waves to spread the shorter tasks across CTAs.
   With `NVTE_V900_MOE_ALL_K48=1`, two neighboring lanes quantize each
   group of 32 X values and each writes 16 adjacent bytes to the SW128
   panel. Qwen splits the four scale stores between the two lanes for
@@ -357,6 +363,8 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   elsewhere by default. If the static schedule covers the prefix, the dH
   helpers take up to 32% of the panels on Qwen and 25% elsewhere. With
   `NVTE_V900_MOE_ALL_K48=1`, DeepSeek uses 21% for the dH prefix.
+  When dH, dW2 and the dX prefix share a launch in this mode, DeepSeek
+  uses a 36% dX suffix.
   Split Qwen in this mode uses a 35% dH prefix and a 56% dX suffix.
   Qwen dH loads the next pair of K128 scales one step early. Its third
   scale buffer occupies 3072 bytes of unused shared memory before the

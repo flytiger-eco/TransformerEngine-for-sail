@@ -802,6 +802,9 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     dy = sample(2048, h, std=0.125)
     ids = torch.full((2048, top), -1, dtype=torch.int32, device=device)
     counts = (1, 31, 32, 33, 47, 48, 49, 96, 97, 127, 128, 129, 255, 256, 257, 384)
+    if h == 8192 and e == 96:
+        # Reach 24 panels so the third static wave swaps adjacent panels.
+        counts += (1, 2, 3, 4, 5, 6)
     assert sum(counts) <= ids.shape[0] and len(counts) < e
     start = 0
     for expert, count in enumerate(counts):
@@ -814,8 +817,10 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     cache = {}
 
     saved_columns = []
+    saved_gate_up = None
 
     def run(separate_dx, mask=None):
+        nonlocal saved_gate_up
         # The 24-expert Qwen case keeps dH, dW2 and the dX prefix fused.
         split = separate_dx and not qwen24
         monkeypatch.setenv("NVTE_V900_MOE_DX_K48", str(int(separate_dx)))
@@ -837,6 +842,17 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
             y = te.mxfp8_mega_moe(
                 x, ids, p, a, b, ep_group=dist.group.WORLD, weight_cache=cache, **opts
             )
+            if h == 8192 and e == 96:
+                # Legacy K48 computes both halves even on a short panel.
+                # Compare gate and up before activation, including padding
+                # that can be invisible in the combined output.
+                route, _, _, _, z, *_ = y.grad_fn.saved_tensors
+                if saved_gate_up is None:
+                    assert torch.any(route[128::256] < 0)
+                    assert torch.any(route[128::256] >= 0)
+                    saved_gate_up = z.clone()
+                else:
+                    torch.testing.assert_close(z, saved_gate_up, rtol=0, atol=0)
             if h == 3584:
                 # Compare the actual dW2 inputs. The pitch has 128 unused
                 # columns, and early routing can reserve extra rows.

@@ -739,8 +739,17 @@ struct Gemm {
 #endif
 
   __device__ static __forceinline__ void dual_step(char* stage, int k, int wg, unsigned* sc,
+#if NVTE_MOE_FC1_TAIL
+                                                   int ia, int ib, float (&accum)[2][1][64],
+                                                   bool pair_n = false) {
+#else
                                                    int ia, int ib, float (&accum)[2][1][64]) {
-    const auto b = descriptor(stage + (BM + (AcrossN ? wg * 128 : 0)) * 128, !MX && !TB);
+    constexpr bool pair_n = false;
+#endif
+    // A short FC1 tile uses one M128 activation and two N128 weights.
+    // The shared stage still holds three 128-by-128 byte panels.
+    const int b_row = AcrossN || pair_n ? (1 + wg) * 128 : BM;
+    const auto b = descriptor(stage + b_row * 128, !MX && !TB);
     unsigned sa = 0;
     alignas(16) unsigned sb[4]{};
     if constexpr (MX) {
@@ -752,7 +761,7 @@ struct Gemm {
       *reinterpret_cast<uint4*>(sb) = *reinterpret_cast<uint4*>(sc + ib);
       sa = sc[ia];
     }
-    const auto a = descriptor(stage + (AcrossN ? 0 : wg * 128 * 128), !MX && TA);
+    const auto a = descriptor(stage + (AcrossN || pair_n ? 0 : wg * 128 * 128), !MX && TA);
 #if NVTE_GG_VECTOR_MODE == 12 || NVTE_GG_VECTOR_MODE == 13 || NVTE_GG_FWD_DX_K48 || \
     NVTE_MOE_WGRAD_K48
     if constexpr (MixedK) {
@@ -1234,7 +1243,13 @@ struct Gemm {
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
             bool PadStage = false, bool SecondWeight = false, int ExtraPair = 0,
             bool PairFull = false>
+#if NVTE_MOE_FC1_TAIL
+  __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor,
+                                       bool pair_n = false) {
+#else
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor) {
+    constexpr bool pair_n = false;
+#endif
     static_assert(DualM && Mode >= 2);
     // Two full slots share one arrival. Each empty slot still protects
     // its own K128 panel through the last dependent MMA.
@@ -1247,7 +1262,7 @@ struct Gemm {
     const int blocks = (e.k + BK - 1) / BK;
     const int r = (threadIdx.x / 32 % 4) * 16 + lane / 4 + lane % 2 * 8 + (lane % 4 / 2) * 64;
     constexpr int factor = PairScales ? 2 : 1;
-    const int ia = (AcrossN ? 0 : wg) * (128 * factor) + (r % 32) * 4 + r / 32;
+    const int ia = (AcrossN || pair_n ? 0 : wg) * (128 * factor) + (r % 32) * 4 + r / 32;
 #if NVTE_GG_PACK_B_SCALES
     // The K-major conversion has put each 16-byte B vector at its consumer lane.
     static_assert(MX && !TB && DualM);
@@ -1255,7 +1270,8 @@ struct Gemm {
 #else
     // MegaMoE can store the B scale vector in lane order at quantization.
     const int index = LaneOrderedB ? lane : lane % 4 * 8 + lane / 4;
-    const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + index * 4;
+    const int b_row = AcrossN || pair_n ? (1 + wg) * 128 : BM;
+    const int ib = b_row * factor + index * 4;
 #endif
     float accum[2][1][64]{};
     uint4 prior[4];
@@ -1300,7 +1316,11 @@ struct Gemm {
       } else
 #endif
       {
+#if NVTE_MOE_FC1_TAIL
+        dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum, pair_n);
+#else
         dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
+#endif
       }
 #if defined(NVTE_GG_DIRECT_MX) && NVTE_GG_COMMON_K <= 1024
       // Keep paired issues. For four to eight panels retire this batch
@@ -1479,9 +1499,12 @@ struct Gemm {
       return;
     }
 #endif
-    // store_tile adds wg * 64 to the base of each 64-row fragment.
-    store_tile<Mode>(e, m + wg * 64, n, smem, accum[0]);
-    store_tile<Mode>(e, m + wg * 64 + 64, n, smem, accum[1]);
+    // store_vector already advances each warpgroup by 64 rows. Undo
+    // that advance when both groups cover the same rows of gate and up.
+    const int row = m + (pair_n ? -64 : 64) * wg;
+    const int column = n + (pair_n ? wg * (e.n / 2) : 0);
+    store_tile<Mode>(e, row, column, smem, accum[0]);
+    store_tile<Mode>(e, row + 64, column, smem, accum[1]);
   }
 
   // Each warpgroup writes a 64x128 strip of a shared A panel and its own B panel.

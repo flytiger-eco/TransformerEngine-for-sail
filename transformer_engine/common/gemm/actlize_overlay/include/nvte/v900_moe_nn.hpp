@@ -194,6 +194,15 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       }
     }
     if (!paired && j >= count) break;
+#if NVTE_MOE_FC1_TAIL
+    static_assert(!paired || cols == 16);
+    const bool compact = paired && a.experts == 96;
+    // Six panels per static wave repeat the same panel parity. Swap
+    // adjacent panels every two waves to distribute short tiles evenly.
+    // The shared tail and the next queue position use the original order.
+    const int next_ticket = j + compute;
+    if (compact && compute == 6 * cols && j < tail && ((j / (6 * cols)) & 2)) j ^= cols;
+#endif
     if (j < count && (separate ? !Producer || threadIdx.x == 256 : threadIdx.x <= 256)) {
       int panel = j / cols + (Finish ? mid : 0);
       if constexpr (overlap && Scatter && !Back) {
@@ -232,8 +241,23 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
       // Wide tickets select one M128 half and two adjacent N128 columns.
       static_assert(!wide || (N == 8192 && group == 1 && cols % 2 == 0));
       const int m = panel * 256 + (wide && j % cols >= cols / 2 ? 128 : 0);
+#if NVTE_MOE_FC1_TAIL
+      const bool pair_n = compact && reinterpret_cast<const int64_t*>(a.route)[m + 128] < 0;
+      if (pair_n && !Producer) {
+        // Both activation passes can still read all 256 rows of Z.
+        auto* z = reinterpret_cast<B*>(a.z) + U(m + 128 + threadIdx.x / 32 * 16) * N +
+                  (j % cols) * 128;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+          __ppu_global_store_bulk_volatile_b32x2(z + r * N, make_uint2(0, 0));
+          __ppu_global_store_bulk_volatile_b32x2(z + r * N + N / 2, make_uint2(0, 0));
+        }
+      }
+#else
+      constexpr bool pair_n = false;
+#endif
 #pragma unroll 1
-      for (int i = 0; i < group; ++i) {
+      for (int i = 0; i < (pair_n ? 1 : group); ++i) {
         if constexpr (wide) {
           // Each expert is padded at the end. Both roles skip an empty
           // half without advancing the TMA cursor or issuing peer stores.
@@ -294,12 +318,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             // The pack already contains the SW128 permutation. Address a
             // flat sequence of 128-byte rows without a second swizzle.
             const int b = (g * steps + q) * N + n;
-            moe_panel::load_b(weights, bar, stage + (wide ? 16384 : 32768), 0, b);
-            if constexpr (wide) moe_panel::load_b(weights, bar, stage + 32768, 0, b + 128);
+            moe_panel::load_b(weights, bar, stage + ((wide || pair_n) ? 16384 : 32768), 0, b);
+            if (wide || pair_n) {
+              moe_panel::load_b(weights, bar, stage + 32768, 0, b + (wide ? 128 : N / 2));
+            }
             auto load_a = [&] {
               const auto* src = reinterpret_cast<const char*>(Scatter ? a.act : a.src);
               cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage,
-                                             wide ? 16384 : 32768);
+                                             (wide || pair_n) ? 16384 : 32768);
             };
             // FWD benefits from issuing both large panels before the scales.
             // Dgrad has a shorter MMA schedule and prefers Scale before A.
@@ -312,13 +338,14 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
                 sc = smem + PG::prefetched_scale_offset<extra_pair>(cursor + ahead);
               }
               static_assert(K % 256 == 0);
-              if constexpr (wide) {
+              if (wide || pair_n) {
                 const auto* w = sb + (U((g * N + n) / 128) * steps + p) * 512;
                 // Each A scale pair is packed as [M half][K step][128].
                 const auto* src = sa + (U(m / 256) * 2 * steps + ((m / 128) & 1) * 2 + 2 * p) * 512;
                 cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 1024);
                 cute::SM90_BULK_COPY_G2S::copy(w, bar, sc + 1024, 1024);
-                cute::SM90_BULK_COPY_G2S::copy(w + steps * 512, bar, sc + 2048, 1024);
+                const auto* second = w + (wide ? 1 : N / 256) * steps * 512;
+                cute::SM90_BULK_COPY_G2S::copy(second, bar, sc + 2048, 1024);
               } else {
                 const auto* src = sa + (U(m / 128) * steps + 2 * p) * 512;
                 cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
@@ -333,7 +360,11 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
         } else {
           ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true, false, false,
                                                          extra_pair, pair_full>(
+#if NVTE_MOE_FC1_TAIL
+              e, m, n, smem, cursor, pair_n);
+#else
               e, m, n, smem, cursor);
+#endif
         }
       }
     }
@@ -360,7 +391,11 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
         if (!threadIdx.x) atomicAdd(counter + prefix_ready, 1);
       }
     }
+#if NVTE_MOE_FC1_TAIL
+    j = next_ticket;
+#else
     j += compute;
+#endif
   }
 }
 
