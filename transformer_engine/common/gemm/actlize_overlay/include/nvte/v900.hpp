@@ -1238,6 +1238,24 @@ struct Gemm {
     return pair == 2 ? ExtraPair : Stages * StageBytes + pair * 2 * ScaleBytes;
   }
 
+  // dW1 can use four independent scale pairs, one per possible
+  // starting slot. Odd starts use the spare space above the eight
+  // warp-private FP32 transpose buffers. Keep all barriers in place.
+#if NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 && NVTE_MOE_SPLIT_BACKWARD && \
+    NVTE_MOE_ACCUMULATE && (NVTE_MOE_QWEN || NVTE_MOE_KIMI) && !NVTE_MOE_DW_RELEASE && \
+    (NVTE_MOE_BULK_DW & 1)
+  static constexpr bool DenseDW1 = true;
+#else
+  static constexpr bool DenseDW1 = false;
+#endif
+  __device__ static __forceinline__ unsigned dw1_scale_offset(unsigned slot) {
+    constexpr unsigned base = Stages * StageBytes;
+    constexpr unsigned scratch_end = SharedStorageSize + Stages * 16 + 8 * 544 * 4;
+    constexpr unsigned extra = (scratch_end + 511) / 512 * 512;
+    static_assert(Stages == 4 && ScaleBytes == 1536 && extra + 4 * ScaleBytes <= 231424);
+    return base + (slot & 1) * (extra - base) + (slot & 2) * ScaleBytes;
+  }
+
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
@@ -1257,6 +1275,7 @@ struct Gemm {
                                 !PadStage && !ClipK));
     // Retire the last panel after wait<0>, before writing the output.
     // The first issue of the next tile must not release it a second time.
+    constexpr bool dense = DenseDW1 && PadStage && !SecondWeight;
     constexpr bool weight_release = NVTE_MOE_DW_RELEASE && (FP32 || Mode == RegisterStore);
 #if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && !NVTE_MOE_SPLIT_BACKWARD
     constexpr bool dh_release =
@@ -1299,6 +1318,11 @@ struct Gemm {
       static_assert(ExtraPair == 0 || (PairScales && LaneOrderedB));
       const int first = s / factor * factor;
       auto* sc = reinterpret_cast<unsigned*>(smem + Stages * StageBytes + first * ScaleBytes);
+      if constexpr (dense) {
+        // K starts again at zero even when this tile starts in slot 1 or 3.
+        const unsigned start = (cursor - (k & 1)) % Stages;
+        sc = reinterpret_cast<unsigned*>(smem + dw1_scale_offset(start));
+      }
       if constexpr (ExtraPair != 0) {
         sc = reinterpret_cast<unsigned*>(smem + prefetched_scale_offset<ExtraPair>(cursor));
       }
@@ -1325,10 +1349,11 @@ struct Gemm {
       } else
 #endif
       {
+        const int half = dense ? (k & 1) : s % factor;
 #if NVTE_MOE_FC1_TAIL
-        dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum, pair_n);
+        dual_step(stage, k, wg, sc + half * 128, ia, ib, accum, pair_n);
 #else
-        dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
+        dual_step(stage, k, wg, sc + half * 128, ia, ib, accum);
 #endif
       }
 #if defined(NVTE_GG_DIRECT_MX) && NVTE_GG_COMMON_K <= 1024
@@ -1346,7 +1371,7 @@ struct Gemm {
 #if NVTE_MOE_ALL_K48 && NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ACCUMULATE && \
     NVTE_MOE_SPLIT_BACKWARD && !NVTE_MOE_DW_RELEASE
       // Issue two dW1 main_grad reads per K128. A single real panel
-      // must load all four rows before the terminal dummy arrival.
+      // must load all four rows before the final wait.
       if constexpr (stagger) {
         if (k < 2 && e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
           const int row = m + wg * 64 + 16 * (threadIdx.x / 32);
@@ -1394,7 +1419,7 @@ struct Gemm {
     if (k < blocks) {
       issue(k);
       prefetch();
-      if constexpr (PadStage) {
+      if constexpr (PadStage && !dense) {
         // NN dW may end a pair after the first K128. Consume the
         // producer's zero-byte arrival to keep both phases aligned.
         static_assert(PairScales && LaneOrderedB && Stages == 4 && !SplitCommit);

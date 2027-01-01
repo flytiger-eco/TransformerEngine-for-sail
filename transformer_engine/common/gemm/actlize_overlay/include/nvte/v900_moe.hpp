@@ -572,6 +572,7 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
   // The paired scale pitch stays fixed for both weight gradients.
   constexpr bool split = NVTE_MOE_SPLIT_BACKWARD;
   constexpr bool trim = !Second || split;
+  constexpr bool dense = WG::DenseDW1 && !Second;
   if constexpr (Producer) {
     // dP partials are visible after the barrier preceding dX.
     if (!Second && threadIdx.x >= 320) moe_swiglu::reduce_prob(a);
@@ -659,14 +660,15 @@ __device__ __forceinline__ void wgrad_tiles(const Args& a, const Maps& maps, cha
         const int y = moe_schedule::pack_saved ? (base / 128 + q) * N + n : n;
         moe_panel::load_b(maps.map[Second ? 7 : 5], bar, stage + 32768, x, y);
         if (q % 2 == 0) {
-          auto* sc = smem + 4 * WG::StageBytes + s * WG::ScaleBytes;
+          auto* sc = smem + (dense ? WG::dw1_scale_offset(s)
+                                   : 4 * WG::StageBytes + s * WG::ScaleBytes);
           cute::SM90_BULK_COPY_G2S::copy(sa + (U(m / 128) * steps + 2 * q) * 512, bar, sc, 2048);
           cute::SM90_BULK_COPY_G2S::copy(sb + (U(n / 128) * steps + q) * 512, bar, sc + 2048, 1024);
         }
         const U offset = (U(base / 128 + q) * M + m) * 128;
         cute::SM90_BULK_COPY_G2S::copy(src + offset, bar, stage, 32768);
       }
-      if constexpr (trim) {
+      if constexpr (trim && !dense) {
         // Advance the empty stage without reading either padded operand.
         // Every expert starts on an even stage with two scale panels.
         if (cursor & 1) {
@@ -851,26 +853,65 @@ extern "C" __global__ __launch_bounds__(384, 1) void nvte_mega_moe_bwd_wgrad(
     wgrad_tiles<false, false>(a, maps, smem);
   }
   if (threadIdx.x >= 288 && threadIdx.x < 320) {
-    constexpr int width = 8, cols = H / width;
-    const auto* slots = reinterpret_cast<const uint4*>(a.input);
-    auto* dx = reinterpret_cast<uint4*>(a.out);
-    const int start = blockIdx.x * 32 + threadIdx.x - 288;
-    for (U i = start; i < a.k * cols; i += gridDim.x * 32) {
-      float sum[width] = {};
-      const U offset = i / cols * Top * cols + i % cols;
-      // Expose the six or ten independent slot loads to the scheduler.
-      // Keep the FP32 additions in slot order. Full unrolling on K3
-      // would put pressure on the producer warpgroup's register budget.
-#pragma unroll (Top == 16 ? 4 : Top)
-      for (int k = 0; k < Top; ++k) {
-        uint4 v = __ldcg(slots + offset + k * cols);
+#if NVTE_MOE_NN && NVTE_MOE_QWEN
+    static_assert(H % 256 == 0 && sizeof(B) == 2);
+    if (WeightGemm<false>::DenseDW1 && ((a.input | a.out) & 511u) == 0) {
+      // Only warp 9 enters here. Give all lanes the same aligned
+      // stripe base, matching the forward sum's planar bulk layout.
+      constexpr int stripes = H / 256;
+      constexpr int batch = 3;
+      const auto* slots = reinterpret_cast<const B*>(a.input);
+      auto* out = reinterpret_cast<B*>(a.out);
+      for (U t = blockIdx.x; t < a.k * stripes; t += gridDim.x) {
+        const U first = t / stripes * (Top * H) + t % stripes * 256;
+        float acc[8] = {};
+        auto consume = [&](uint4 words) {
 #pragma unroll
-        for (int j = 0; j < width; ++j) sum[j] += float(reinterpret_cast<const B*>(&v)[j]);
+          for (int j = 0; j < 8; ++j) acc[j] += float(reinterpret_cast<const B*>(&words)[j]);
+        };
+        // Limit live input vectors without changing the source slot
+        // addition order. Never issue a load past the last valid slot.
+#pragma unroll 1
+        for (int k = 0; k < Top / batch * batch; k += batch) {
+          uint4 packet[batch];
+#pragma unroll
+          for (int q = 0; q < batch; ++q)
+            packet[q] = __ppu_global_ldcg_bulk_b32x4(slots + first + (k + q) * H);
+#pragma unroll
+          for (int q = 0; q < batch; ++q) consume(packet[q]);
+        }
+#pragma unroll
+        for (int k = Top / batch * batch; k < Top; ++k)
+          consume(__ppu_global_ldcg_bulk_b32x4(slots + first + k * H));
+        uint4 result;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) reinterpret_cast<B*>(&result)[j] = B(acc[j]);
+        __ppu_global_store_bulk_volatile_b32x4(out + t * 256, result);
       }
-      uint4 output;
+    } else
+#endif
+    {
+      constexpr int width = 8, cols = H / width;
+      const auto* slots = reinterpret_cast<const uint4*>(a.input);
+      auto* dx = reinterpret_cast<uint4*>(a.out);
+      const int start = blockIdx.x * 32 + threadIdx.x - 288;
+      for (U i = start; i < a.k * cols; i += gridDim.x * 32) {
+        float sum[width] = {};
+        const U offset = i / cols * Top * cols + i % cols;
+        // Expose the six or ten independent slot loads to the scheduler.
+        // Keep the FP32 additions in slot order. Full unrolling on K3
+        // would put pressure on the producer warpgroup's register budget.
+#pragma unroll (Top == 16 ? 4 : Top)
+        for (int k = 0; k < Top; ++k) {
+          uint4 v = __ldcg(slots + offset + k * cols);
 #pragma unroll
-      for (int j = 0; j < width; ++j) reinterpret_cast<B*>(&output)[j] = B(sum[j]);
-      dx[i] = output;
+          for (int j = 0; j < width; ++j) sum[j] += float(reinterpret_cast<const B*>(&v)[j]);
+        }
+        uint4 output;
+#pragma unroll
+        for (int j = 0; j < width; ++j) reinterpret_cast<B*>(&output)[j] = B(sum[j]);
+        dx[i] = output;
+      }
     }
   }
 #else

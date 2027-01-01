@@ -817,6 +817,13 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
         owner = (rank + (expert % 2 if h == 8192 else 1)) % 8
         ids[start : start + count, 0] = owner * e + expert
         start += count
+    if h == 8192 and e == 96 and accumulate:
+        # Exercise all three batches of three and the last slot in dX.
+        # The first 32 tokens use experts 0 and 1 in slot zero. Adding 32
+        # rows to experts 2-10 keeps their original 256-row panel counts.
+        for slot in range(1, top):
+            expert = slot + 1
+            ids[:32, slot] = (rank + expert % 2) % 8 * e + expert
     p = torch.rand(ids.shape, device=device, requires_grad=True)
     cache = {}
 

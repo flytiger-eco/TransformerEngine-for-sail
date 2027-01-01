@@ -397,12 +397,17 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   releases the staged dY buffer. In `nvte_mega_moe_bwd_wgrad` two helper
   warps return dP through that buffer while one sums the source dX slots
   in FP32 in the original Top-K order. The source clones dP after the next peer barrier.
+  For Qwen EP8 with all-K48 and FP32 dW1 bulk stores, warp 9 sums dX
+  in aligned 512-byte stripes, loading up to three top-k slots at a time.
+  Unaligned buffers retain the per-lane load and store path.
   If any rank has dropped slots, every rank uses the original gradient
   return path to keep those slots zero.
-  dW1 skips an all-padding final K128 block and retires a zero-byte TMA
-  stage to preserve the paired scale layout across experts.
-  The short EP8/16 dW2 kernel in the split schedule uses this
-  optimization too. Its FP32 store selection stays independent of padding.
+  dW1 and split dW2 skip an all-padding final K128 block. By default
+  a zero-byte TMA stage then returns the cursor to an even slot.
+  For all-K48 FP32 dW1 on K3 and Qwen EP8, skip that empty stage.
+  Two spare scale pairs above the warp scratch cover odd starting slots.
+  The consumer chooses the half by the K index within the tile. No extra
+  shared memory is requested. The FP32 store selection is unchanged.
   For split BF16 weight gradients with K48 enabled, the epilogue transposes
   pairs in registers. Eight neighboring lanes write a contiguous 128-byte
   segment directly to the gradient tensor. Qwen also uses this store
@@ -421,7 +426,7 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   transpose and write each 256-byte half-row with a volatile bulk store.
   Eligible all-K48 dW1 calls load the first four rows over the first
   two K128 issues. A single real K128 loads all four rows before the
-  dummy arrival. With all-K48 disabled, dW1 uses the late loads on
+  final wait. With all-K48 disabled, dW1 uses the late loads on
   Qwen and DeepSeek only.
   With whole-row dW1 or either whole-row K3 projection, the split
   dW1 kernel grants its two consumer groups 208 registers per thread
