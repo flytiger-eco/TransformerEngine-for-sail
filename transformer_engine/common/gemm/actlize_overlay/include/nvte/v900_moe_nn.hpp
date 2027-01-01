@@ -256,6 +256,13 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
 #else
       constexpr bool pair_n = false;
 #endif
+#if NVTE_MOE_SHORT_DH
+      // Keep every N128 ticket and the K128 ring phase. The upper half of
+      // dH is dead only when the entire matching activation strip is skipped.
+      const bool short_m = !Scatter && reinterpret_cast<const int64_t*>(a.route)[m + 128] < 0;
+#else
+      constexpr bool short_m = false;
+#endif
 #pragma unroll 1
       for (int i = 0; i < (pair_n ? 1 : group); ++i) {
         if constexpr (wide) {
@@ -313,7 +320,8 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
               static_assert(!pair_full || !prefetch);
               if (!(s & 1)) full[s].arrive_and_expect_tx(2 * PG::StageBytes + 3072);
             } else {
-              full[s].arrive_and_expect_tx(PG::StageBytes + (load_scales ? 3072 : 0));
+              const int bytes = short_m ? 32768 : PG::StageBytes;
+              full[s].arrive_and_expect_tx(bytes + (load_scales ? (short_m ? 2048 : 3072) : 0));
             }
             // The pack already contains the SW128 permutation. Address a
             // flat sequence of 128-byte rows without a second swizzle.
@@ -329,7 +337,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
               const U offset = panel_major ? U(m) * K + q * height * 128
                                            : (U(q) * e.m + m) * 128;
               cute::SM90_BULK_COPY_G2S::copy(src + offset, bar, stage,
-                                             (wide || pair_n) ? 16384 : 32768);
+                                             (wide || pair_n || short_m) ? 16384 : 32768);
             };
             // FWD benefits from issuing both large panels before the scales.
             // Dgrad has a shorter MMA schedule and prefers Scale before A.
@@ -352,7 +360,7 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
                 cute::SM90_BULK_COPY_G2S::copy(second, bar, sc + 2048, 1024);
               } else {
                 const auto* src = sa + (U(m / 128) * steps + 2 * p) * 512;
-                cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, 2048);
+                cute::SM90_BULK_COPY_G2S::copy(src, bar, sc, short_m ? 1024 : 2048);
                 cute::SM90_BULK_COPY_G2S::copy(sb + (U((g * N + n) / 128) * steps + p) * 512, bar,
                                                sc + 2048, 1024);
               }
@@ -362,6 +370,16 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             }
           }
         } else {
+#if NVTE_MOE_SHORT_DH
+          if constexpr (!Scatter) {
+            if (short_m) {
+              ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true, false,
+                                                              false, extra_pair, false, true>(
+                  e, m, n, smem, cursor);
+              continue;
+            }
+          }
+#endif
           ProjectionGemm<Scatter>::template dual_consumer<mode, false, true, true, false, false,
                                                          extra_pair, pair_full>(
 #if NVTE_MOE_FC1_TAIL

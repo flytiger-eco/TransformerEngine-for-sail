@@ -516,6 +516,13 @@ The shared tile is reused after the CTA barrier.
 Their packed BF16 reductions use maxNum through the final shuffle, then
 clear any all-NaN halves before converting scales to E8M0.
 
+With 96 local Qwen experts, split all-K48 backward skips dY packing
+for empty upper M128 panels. Each dH warpgroup handles 64 rows of the
+remaining half with the same K128 ring and scale offsets. The activation
+pass clears the matching dZ rows, exponents and probability partials.
+dX retains its full M256 schedule and skips the zero destinations.
+Both weight gradients already omit these empty K128 tails.
+
 The saved activation layout is independent of the K48 switches. K3 uses strided dW
 input maps with hardware SW128. Two consecutive CTAs work on adjacent 256-row tiles
 sharing a B panel for K3 BF16 dW1 and the split K3 BF16 dW2 by default.

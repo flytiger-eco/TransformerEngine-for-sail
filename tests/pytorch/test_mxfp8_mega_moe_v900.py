@@ -915,6 +915,25 @@ def test_v900_split_dw2_tail(monkeypatch, ep8_group, h, i, top, e, accumulate):
     # the new dH rounding. Only FP32 dW2 changes its reduction from K32.
     monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "1")
     all_k48, actual_y = run(True)
+    if h == 8192 and e == 96:
+        # Use the same sparse routes and K48 rounding for both schedules.
+        # Drop only the backward launch hint, keeping the actual expert
+        # count, split, gradients and forward weight cache unchanged.
+        resolve = rtc._kernel
+        ref_dx, ref_dp = x.grad, p.grad
+
+        def full_dh(device, name, *args, **kwargs):
+            if name.startswith("nvte_mega_moe_bwd"):
+                assert kwargs.pop("local_experts") == 96
+            return resolve(device, name, *args, **kwargs)
+
+        with patch.object(rtc, "_kernel", full_dh):
+            untrimmed, _ = run(True)
+        torch.testing.assert_close(x.grad, ref_dx, rtol=0, atol=0)
+        torch.testing.assert_close(p.grad, ref_dp, rtol=0, atol=0)
+        for got, expected in zip(all_k48, untrimmed, strict=True):
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        del untrimmed, got
     if accumulate and not (combined_qwen or qwen48):
         # Only dW2 is eligible on K3 with 56 local experts. Hold K48 rounding
         # fixed and check the activation work shared with dW2 as well.
@@ -993,7 +1012,23 @@ def test_v900_all_k48_rtc_key(monkeypatch):
             assert not release("bwd", 12, accumulate=True)
             assert not release("bwd", 12, split=True)
             assert not release("fwd", 12)
+
+            def short_dh(phase, experts, split=True, qwen=True, accumulate=False):
+                rtc._kernel(
+                    0, "nvte_mega_moe_" + phase, 0, False, accumulate, False, True, qwen,
+                    split=split, local_experts=experts,
+                )
+                return b"NVTE_MOE_SHORT_DH 1" in module.call_args.args[-1]
+
+            assert not short_dh("bwd", 48)
+            assert short_dh("bwd", 96)
+            assert short_dh("bwd_dw2", 96, accumulate=True)
+            assert short_dh("bwd_dx_prefix", 96)
+            assert not short_dh("bwd", 96, split=False)
+            assert not short_dh("bwd", 96, qwen=False)
+            assert not short_dh("fwd", 96)
             monkeypatch.setenv("NVTE_V900_MOE_ALL_K48", "0")
+            assert not short_dh("bwd", 96)
             assert not paired("fwd_fc2", 48)
             assert not release("bwd_wgrad", 12)
             other = source("bwd", False, False, True)

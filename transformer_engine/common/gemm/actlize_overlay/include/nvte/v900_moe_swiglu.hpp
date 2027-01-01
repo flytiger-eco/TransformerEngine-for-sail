@@ -588,6 +588,29 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
     const auto* dh = reinterpret_cast<const B*>(args.dh);
     auto* sums = reinterpret_cast<float*>(args.sums);
 #if NVTE_MOE_NN
+#if NVTE_MOE_SHORT_DH
+    if ((y0 & 128) && reinterpret_cast<const int64_t*>(args.route)[y0 & ~127] < 0) {
+      // No dH was produced here. dW1 omits the K128 tail, but dX and
+      // the probability reduction still read complete row panels.
+      static_assert(I == 2048 && NVTE_MOE_SPLIT_BACKWARD);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sums[(y + i) * 128 + x / 8] = 0;
+      auto* row = reinterpret_cast<Byte*>(args.act);
+      auto* sr = reinterpret_cast<Byte*>(args.act_sf);
+      const Byte zero = Byte(scale_pair(0.f, 0.f));
+#pragma unroll
+      for (int c = x0; c < 2 * I; c += 1024) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int r = y0 + 16 * i + lane / 2;
+          const auto dst = panel_offset_a(r, c + (lane & 1) * 16, int(args.rows));
+          *reinterpret_cast<uint4*>(row + dst) = make_uint4(0, 0, 0, 0);
+        }
+        sr[panel_scale_offset_a(y0 + lane, c, 2 * I)] = zero;
+      }
+      continue;
+    }
+#endif
     const int warp = threadIdx.x / 32;
     const int expert = reinterpret_cast<const int*>(args.tiles)[y0 / 256];
     const auto* offsets = reinterpret_cast<const int*>(args.offsets);

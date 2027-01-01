@@ -364,10 +364,9 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
     // row, except for wave zero if it was already fetched by the drain.
     constexpr int drain = moe_schedule::overlap ? 1 : 0;
     const int rounds = (32 + warps - 1) / warps;
-#if NVTE_MOE_FC1_TAIL
-    // FC1, FC2 and dW1 all skip an empty upper M128. No consumer
-    // needs its X, saved X columns or destination pointers. Still
-    // drain the first packet of the next task, even across empty tasks.
+#if NVTE_MOE_FC1_TAIL || NVTE_MOE_SHORT_DH
+    // FC1 and dH each skip an empty upper M128, as do the respective
+    // dW reductions. Still prefetch the next task, even across empty tasks.
     static_assert(prefetch && drain && H == 8192);
     const bool skip = a.experts == 96 && (y & 128) &&
                       reinterpret_cast<const int64_t*>(a.route)[y & ~127] < 0;
@@ -481,7 +480,15 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
       }
       if constexpr (moe_schedule::overlap) __syncwarp();
     }
-    if (skip) continue;
+    if (skip) {
+#if NVTE_MOE_SHORT_DH
+      // dX still scatters complete M256 panels. The preceding drain wrote
+      // the first wave's destinations unless this task started the batch.
+      if (!x && !warp && (task == initial || lane >= warps))
+        reinterpret_cast<int64_t*>(a.dest)[y + lane] = 0;
+#endif
+      continue;
+    }
     __syncthreads();
 #if NVTE_MOE_NN
     // X or dY already resides in shared memory for all 32 rows, so both

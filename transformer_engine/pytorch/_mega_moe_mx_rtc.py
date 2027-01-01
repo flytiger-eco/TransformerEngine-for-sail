@@ -146,6 +146,9 @@ def _kernel(
         and name.startswith("nvte_mega_moe_fwd")
         and 0 < local_experts <= 48
     )
+    # Only the 96-expert split has enough vacant M128 tails to shorten dH.
+    # All backward entry points must agree on which saved rows are live.
+    short_dh = all_k48 and qwen and split and local_experts == 96 and dx_only
     # With 12 local experts Qwen has longer dW1 reductions. Return the
     # last TMA slot before the register transpose on this BF16 path.
     if (
@@ -174,6 +177,7 @@ def _kernel(
         release_dw,
         all_k48,
         pair_fc2,
+        short_dh,
     )
 
 
@@ -195,6 +199,7 @@ def _kernel_for_mode(
     release_dw=False,
     all_k48=False,
     pair_fc2=False,
+    short_dh=False,
 ):
     backward = name.startswith("nvte_mega_moe_bwd")
     source = (
@@ -215,6 +220,8 @@ def _kernel_for_mode(
     )
     if pair_fc2:
         source = "#define NVTE_MOE_PAIR_FC2 1\n" + source
+    if short_dh:
+        source = "#define NVTE_MOE_SHORT_DH 1\n" + source
     module = _module(device, "v900_moe", source.encode())
     fn = _checked(cu.cuModuleGetFunction(module, name.encode()))
     if smem:

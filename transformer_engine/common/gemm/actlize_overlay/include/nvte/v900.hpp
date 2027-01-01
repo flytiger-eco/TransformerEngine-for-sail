@@ -1260,7 +1260,7 @@ struct Gemm {
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales, bool LaneOrderedB = false,
             bool PadStage = false, bool SecondWeight = false, int ExtraPair = 0,
-            bool PairFull = false>
+            bool PairFull = false, bool ShortM = false>
 #if NVTE_MOE_FC1_TAIL
   __device__ static void dual_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor,
                                        bool pair_n = false) {
@@ -1326,21 +1326,23 @@ struct Gemm {
       if constexpr (ExtraPair != 0) {
         sc = reinterpret_cast<unsigned*>(smem + prefetched_scale_offset<ExtraPair>(cursor));
       }
-#if defined(NVTE_MOE_ALL_K48) && NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN && !NVTE_MOE_BACKWARD
-      if constexpr (Mode == WidePeerMatrixStore) {
+#if (NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN && !NVTE_MOE_BACKWARD) || NVTE_MOE_SHORT_DH
+      if constexpr (Mode == WidePeerMatrixStore || ShortM) {
         static_assert(MX && MixedK && LaneOrderedB && PairScales && !AcrossN &&
-                      !FP32 && !SplitCommit && !ExtraPair && BM == 256 && BN == 128);
-        // The physical data stage is now A128 B128 B128. Both instructions
-        // read the same 64-row fragment of A and its K32 group exponents.
+                      !FP32 && !SplitCommit && BM == 256 && BN == 128);
+        static_assert(ShortM ? (Mode == LocalBulkStore && ExtraPair) : !ExtraPair);
+        // Each warpgroup owns 64 rows of A. FC2 reads both B panels.
+        // Short dH keeps the regular B and scale offsets and reads only B1.
         auto* sf = sc + (s & 1) * 128;
         const unsigned ax = sf[(r & 31) * 4 + (threadIdx.x / 64)];
         const auto a_desc = descriptor(stage + wg * 8192, false);
 #pragma unroll
-        for (int side = 0; side < 2; ++side) {
-          const auto b_desc = descriptor(stage + (side + 1) * 16384, false);
+        for (int side = 0; side < (ShortM ? 1 : 2); ++side) {
+          const int panel = ShortM ? 2 : side + 1;
+          const auto b_desc = descriptor(stage + panel * 16384, false);
           alignas(16) unsigned bx[4];
           *reinterpret_cast<uint4*>(bx) =
-              *reinterpret_cast<uint4*>(sf + (side + 1) * 256 + lane * 4);
+              *reinterpret_cast<uint4*>(sf + panel * 256 + lane * 4);
           mx48<0, 0>(a_desc, b_desc, ax, bx, accum[side][0], k != 0);
           mx48<0, 3>(a_desc + 3, b_desc + 3, ax, bx, accum[side][0], true);
           step<3, 0>(a_desc, b_desc, ax, bx, accum[side][0], true);
@@ -1524,6 +1526,10 @@ struct Gemm {
       return;
     }
 #endif
+    if constexpr (ShortM) {
+      store_vector<Mode>(e, m, n, smem, accum[0]);
+      return;
+    }
     // Both fragments share the same coefficients. Mode >= 2 guarantees
     // complete N panels and setup checks 16-byte alignment of every slice.
 #if NVTE_GG_GROUPED_TENSOR
