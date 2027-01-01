@@ -498,8 +498,11 @@ Other modes keep the 32-panel threshold.
 Qwen all-K48 NN forward prefetches the first wave of the next X stripe
 during the current row drain. The temporary FC1 and FC2 inputs group
 the K128 packets of each M256 and M128 panel respectively. A short
-FC1 ticket still uses the M256 stride. The SW128 permutation inside
-each packet, the saved columns and the workspace size stay the same.
+FC1 ticket still uses the M256 stride. With 96 local experts, an
+entirely padded upper M128 needs no X quantization, column packing
+or destination pointers. FC1 and FC2 skip this half, and dW1 trims
+the same K128. The drain still prefetches the next stripe. The SW128
+permutation, scale pitches and workspace size stay the same.
 Keep the switches fixed throughout the call on all ranks.
 
 For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
