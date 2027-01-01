@@ -366,6 +366,13 @@ EP8 layout. Other SwiGLU shapes retain TE's general routing implementation.
   warp through the existing 1 KiB scratch area. It preserves the
   strided columns and scale layout read by dW2. Standalone
   DeepSeek dH allocates 192 registers per consumer and 120 per producer.
+  In all-K48 mode the three helper warps in each CTA of the dX prefix
+  divide the remaining activation gradients in a grid-stride loop.
+  Each warp owns a 32-row by 32-column tile across all 1024-channel
+  groups, including its routing gradient partials. The dH and dW2
+  helpers keep their dynamic queues because they start at different times.
+  Qwen also keeps the dynamic queue for the dX prefix when accumulating
+  into FP32 in the combined dH, dW2 and dX kernel.
   Both dX launches use the same stream and the original tensor strides
   with separate work counters. In dX-only mixed K mode, each dX launch
   reserves a 4% dynamic tail on Qwen and DeepSeek. K3 uses 24% for the

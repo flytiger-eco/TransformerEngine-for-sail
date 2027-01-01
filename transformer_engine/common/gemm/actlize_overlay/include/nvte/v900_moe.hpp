@@ -212,9 +212,10 @@ __device__ __forceinline__ int warp_count() { return gridDim.x * (blockDim.x / 3
 // The first pull batch reserves no low ready slot.
 // In NN backward, slots 4, 5 and 6 hold the dH prefix completion
 // count, middle activation tickets and early activation tickets. After
-// grid_sync(+2), slot 1 no longer has any waiters. It then counts suffix
-// tickets with an initial value of gridDim.x. Slot 4 continues counting
-// from the number of dH publishers to include each dX helper warp.
+// grid_sync(+2), slot 1 no longer has any waiters. The dynamic suffix
+// queue reuses it with an initial value of gridDim.x. The static dX
+// helpers leave it untouched. Without a separate dX launch,
+// slot 4 counts dH publishers followed by dX helper warps.
 namespace moe_schedule {
 constexpr bool overlap = NVTE_MOE_NN;
 // Wider rows require more pull workers to keep FC1 fed.

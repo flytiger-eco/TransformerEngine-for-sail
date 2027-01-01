@@ -545,10 +545,25 @@ __device__ __forceinline__ void backward(const Args& args, char* smem, Part part
   const int end = last ? int(args.rows) : (early ? prefix : limit);
   const int slot = last ? suffix_queue : (early ? early_queue : late_queue);
   auto* counter = reinterpret_cast<int*>(args.sync) + slot;
+  // Every CTA starts three helpers together in the dX prefix. Stripe
+  // the deferred work across warps 9-11 without competing for a ticket.
+  // dH and dW2 workers join at different times and still use the queues.
+  // With FP32 accumulation, the combined Qwen kernel is faster when
+  // the helpers claim work dynamically after dW2.
+  constexpr bool dynamic_qwen = H == 8192 && NVTE_MOE_ACCUMULATE && !NVTE_MOE_SPLIT_BACKWARD;
+  const bool striped = NVTE_MOE_ALL_K48 && NVTE_MOE_DX_ONLY && !dynamic_qwen && last;
+  const int helper = int(threadIdx.x / 32) - 9;
+  int ticket = start + int(blockIdx.x) * late_helpers + helper;
   while (true) {
-    int j = lane == 0 ? atomicAdd(counter, 1) : 0;
-    j = __shfl_sync(0xffffffff, j, 0) - (last ? int(gridDim.x) : 0);
-    j += start;
+    int j;
+    if (striped) {
+      j = ticket;
+      ticket += int(gridDim.x) * late_helpers;
+    } else {
+      j = lane == 0 ? atomicAdd(counter, 1) : 0;
+      j = __shfl_sync(0xffffffff, j, 0) - (last ? int(gridDim.x) : 0);
+      j += start;
+    }
     if (j >= end) break;
 #else
   for (int j = warp_id(); j < int(args.rows) / 32 * tiles; j += warp_count()) {
