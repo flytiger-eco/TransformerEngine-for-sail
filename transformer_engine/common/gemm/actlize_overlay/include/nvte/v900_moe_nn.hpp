@@ -324,7 +324,11 @@ __device__ __forceinline__ void project_tiles(const Args& a, const Maps& maps, c
             }
             auto load_a = [&] {
               const auto* src = reinterpret_cast<const char*>(Scatter ? a.act : a.src);
-              cute::SM90_BULK_COPY_G2S::copy(src + (U(q) * e.m + m) * 128, bar, stage,
+              // A short FC1 ticket still starts on an M256 boundary.
+              constexpr int height = wide ? 128 : 256;
+              const U offset = panel_major ? U(m) * K + q * height * 128
+                                           : (U(q) * e.m + m) * 128;
+              cute::SM90_BULK_COPY_G2S::copy(src + offset, bar, stage,
                                              (wide || pair_n) ? 16384 : 32768);
             };
             // FWD benefits from issuing both large panels before the scales.

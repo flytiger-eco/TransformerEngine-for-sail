@@ -495,6 +495,13 @@ For K3 with all-K48, FC2 interleaves eight stripes within each expert
 when there are at least 16 padded panels per local expert on average.
 Other modes keep the 32-panel threshold.
 
+Qwen all-K48 NN forward prefetches the first wave of the next X stripe
+during the current row drain. The temporary FC1 and FC2 inputs group
+the K128 packets of each M256 and M128 panel respectively. A short
+FC1 ticket still uses the M256 stride. The SW128 permutation inside
+each packet, the saved columns and the workspace size stay the same.
+Keep the switches fixed throughout the call on all ranks.
+
 For Qwen all-K48 NN forward with up to 48 local experts, FC2 signals
 readiness once per pair of K128 panels. It retains a separate release
 per panel and targets an 8% dynamic tail.

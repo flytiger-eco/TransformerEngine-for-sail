@@ -301,6 +301,12 @@ __device__ __forceinline__ int early_panels(int rows) {
 // in _mega_moe_mx_rtc.py independently of the instruction mode.
 constexpr bool pack_saved = NVTE_MOE_NN && !NVTE_MOE_KIMI;
 
+// The two temporary row inputs are consumed once per N tile. Keep
+// the K128 packets of a Qwen input panel contiguous through the sweep.
+// FC1 reads M256 and wide FC2 reads M128. Saved columns do not change.
+constexpr bool panel_major = NVTE_MOE_NN && NVTE_MOE_ALL_K48 && NVTE_MOE_QWEN &&
+                             !NVTE_MOE_BACKWARD;
+
 constexpr int late_helpers = 3, suffix_queue = 1;
 // Fewer than three panels never defer any rows.
 __device__ __forceinline__ int suffix_start(int rows) {
@@ -337,11 +343,11 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
     first_task -= start % workers;
     if (first_task < 0) first_task += workers;
   }
-  // During the drain, prefetch the first dY wave of the next stripe.
-  // The packet stays private until this stripe's column pass releases
-  // shared memory. K3 keeps its wider packets local to a single wave.
-  constexpr bool prefetch = NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 &&
-                            !NVTE_MOE_KIMI;
+  // During the drain, fetch the next stripe's first wave into private
+  // registers. Keep it there until the column pass releases the tile.
+  constexpr bool prefetch = moe_schedule::panel_major ||
+                            (NVTE_MOE_NN && NVTE_MOE_BACKWARD && NVTE_MOE_ALL_K48 &&
+                             !NVTE_MOE_KIMI);
   const int initial = start + first_task, stop = end / 32 * parts;
   uint4 packet[stride / 256];
   for (int task = initial; task < stop; task += workers) {
@@ -371,6 +377,12 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
           const int next = task + workers;
           load = next < stop;
           row = next / parts * 32 + warp;
+          if constexpr (moe_schedule::panel_major) {
+            // Match the rotation above, even in the last partial batch.
+            const int groups = (end - begin) / 32;
+            row += (int(a.rank) * groups / 8) * 32;
+            if (row >= end) row -= end - begin;
+          }
           col = next % parts * stride;
         }
       }
@@ -405,7 +417,8 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
         const int out_row = y + prev;
         constexpr bool wide = NVTE_MOE_ALL_K48 && (!NVTE_MOE_BACKWARD || H == 8192);
         constexpr int width = wide ? 16 : 8;
-        const int first = int(moe_swiglu::panel_offset_a(out_row, x + lane * width, int(a.rows)));
+        const auto first =
+            moe_swiglu::input_offset<256, H>(out_row, x + lane * width, int(a.rows));
         const int first_scale = moe_swiglu::panel_scale_offset_a(out_row, x + lane * width, H);
         // On Qwen, both lanes know the K32 scale. Each lane writes
         // two of the four stripes after the data stores.
@@ -419,7 +432,7 @@ __device__ __forceinline__ void pull_rows(const Args& a, char* smem, int begin, 
           const auto data = moe_swiglu::quantize_pair<wide>(left, right);
           if constexpr (wide) {
             // A 16-byte vector never crosses a SW128 permutation unit.
-            const int dst = first + pair * 512 * int(a.rows);
+            const auto dst = first + pair * 512 * (moe_schedule::panel_major ? 256 : int(a.rows));
             *reinterpret_cast<uint4*>(bytes + dst) =
                 make_uint4(data.bytes[0].x, data.bytes[0].y, data.bytes[1].x, data.bytes[1].y);
             if constexpr (paired_scale) {

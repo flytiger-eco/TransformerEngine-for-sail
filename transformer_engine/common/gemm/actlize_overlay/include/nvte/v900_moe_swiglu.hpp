@@ -31,6 +31,19 @@ __device__ __forceinline__ U panel_offset_a(int row, int col, int rows) {
   return U(col / 128) * rows * 128 + (offset ^ ((offset >> 3) & 112));
 }
 
+// Only the ephemeral FC1/FC2 row buffers can change major order.
+// Reuse the same SW128 transform within each whole panel.
+template <int Height, int Cols>
+__device__ __forceinline__ auto input_offset(int row, int col, int rows) {
+  if constexpr (moe_schedule::panel_major) {
+    return U(row / Height) * Height * Cols + panel_offset_a(row % Height, col, Height);
+  } else if constexpr (Height == 256) {
+    return int(panel_offset_a(row, col, rows));
+  } else {
+    return panel_offset_a(row, col, rows);
+  }
+}
+
 // Pair the two adjacent M128 scale panels for each pair of K128 steps.
 // This preserves the consumer's in-panel word and byte indices.
 __device__ __forceinline__ int panel_scale_offset_a(int row, int col, int cols) {
@@ -467,7 +480,7 @@ __device__ __forceinline__ void forward(const Args& args, char* smem, int m, int
 #pragma unroll
       for (int q = 0; q < 2; ++q) {
         const int i = k + q;
-        *reinterpret_cast<uint2*>(row + panel_offset_a(y + i, x, args.rows)) = data.bytes[q];
+        *reinterpret_cast<uint2*>(row + input_offset<128, I>(y + i, x, args.rows)) = data.bytes[q];
         if ((lane & 3) == i) scale = data.exponents >> (q * 8);
       }
       if constexpr (row_pairs) {
